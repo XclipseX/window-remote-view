@@ -181,6 +181,12 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     if a.width > 0 && !explicit_mode {
         a.display_mode.width = a.width;
         a.display_mode.height = a.height;
+    } else if a.width == 0 && !explicit_mode {
+        // "Theo thiết bị nhận": size the virtual display like the last connected client.
+        if let Some((w, h)) = read_client_mode() {
+            a.display_mode.width = w;
+            a.display_mode.height = h;
+        }
     }
     Ok(a)
 }
@@ -580,6 +586,47 @@ fn hw_gave_up(kind: EncoderKind, uses_d3d: bool, hevc_ok: bool, reason: &str) {
 /// Near-identical aspect ratios (< 1% difference, e.g. 2800x1752 -> 2560x1600)
 /// snap to the exact requested dimensions so hardware decoders receive clean
 /// 16-px aligned resolutions instead of odd sizes like 2556x1600.
+static VDD_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn client_mode_path() -> Option<std::path::PathBuf> {
+    crate::control::shared_data_dir().map(|d| d.join("client_mode.txt"))
+}
+
+fn read_client_mode() -> Option<(u32, u32)> {
+    let t = std::fs::read_to_string(client_mode_path()?).ok()?;
+    let (w, h) = t.trim().split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    ((640..=7680).contains(&w) && (480..=4320).contains(&h)).then_some((w & !1, h & !1))
+}
+
+/// Auto-resolution: remember the client's native size; if the virtual display was built for a
+/// different size, restart the worker (the service respawns it) so SudoVDA matches the client.
+fn adopt_client_mode(sh: &Shared, max_w: u32, max_h: u32) {
+    if !VDD_ACTIVE.load(Ordering::Relaxed)
+        || sh.width.load(Ordering::Relaxed) != 0
+        || sh.height.load(Ordering::Relaxed) != 0
+        || !(640..=7680).contains(&max_w)
+        || !(480..=4320).contains(&max_h)
+    {
+        return;
+    }
+    let want = (max_w & !1, max_h & !1);
+    let have = read_client_mode().unwrap_or((2800, 1752));
+    if want == have {
+        return;
+    }
+    if let Some(p) = client_mode_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if std::fs::write(&p, format!("{}x{}", want.0, want.1)).is_ok() {
+            info!("auto resolution: client {}x{} != virtual display {}x{}; restarting host", want.0, want.1, have.0, have.1);
+            std::thread::sleep(Duration::from_millis(300));
+            std::process::exit(0);
+        }
+    }
+}
+
 fn fit_size(nw: u32, nh: u32, rw: u32, rh: u32) -> (u32, u32) {
     if rw == 0 || rh == 0 || nw == 0 || nh == 0 || (rw >= nw && rh >= nh) {
         return (nw, nh);
@@ -1737,6 +1784,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         ctx.sh.bump();
                     }
                     info!("client Hello: codecs mask {codecs:#x} (hevc={hevc}), max {max_w}x{max_h}@{max_fps}");
+                    adopt_client_mode(&ctx.sh, max_w as u32, max_h as u32);
                 }
                 HostSessionEvent::Control(ControlMessage::DeviceInfo { name }) => {
                     info!("client DeviceInfo: {name:?}");
@@ -2003,6 +2051,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
                 Ok((guard, out)) => {
                     vdd_guard = Some(Arc::new(Mutex::new(guard)));
                     vdd_output = Some(out);
+                    VDD_ACTIVE.store(true, Ordering::Relaxed);
                     break;
                 }
                 Err(e) => {
