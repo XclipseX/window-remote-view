@@ -684,13 +684,6 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                crate::tray::TrayAction::ToggleShare => {
-                    if self.running {
-                        self.stop();
-                    } else {
-                        self.start();
-                    }
-                }
                 crate::tray::TrayAction::Quit => {
                     self.really_quit = true;
                     self.host = None;

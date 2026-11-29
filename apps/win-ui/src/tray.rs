@@ -9,7 +9,6 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayAction {
     Show,
-    ToggleShare,
     Quit,
 }
 
@@ -28,7 +27,7 @@ mod imp {
         NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        AppendMenuW, CreatePopupMenu, FindWindowW, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW,
         PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
         TranslateMessage, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE,
@@ -43,7 +42,6 @@ mod imp {
     const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
 
     const CMD_SHOW: usize = 1001;
-    const CMD_TOGGLE_SHARE: usize = 1002;
     const CMD_QUIT: usize = 1003;
 
     static NEXT_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
@@ -318,16 +316,9 @@ mod imp {
         };
 
         let lbl_show = encode_wide("Mở RemoteView");
-        let lbl_toggle = encode_wide("Bắt đầu / Dừng chia sẻ");
         let lbl_quit = encode_wide("Thoát");
 
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW, PCWSTR(lbl_show.as_ptr()));
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            CMD_TOGGLE_SHARE,
-            PCWSTR(lbl_toggle.as_ptr()),
-        );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, PCWSTR(lbl_quit.as_ptr()));
 
@@ -352,7 +343,6 @@ mod imp {
 
         match selected.0 as usize {
             CMD_SHOW => emit_action(state, TrayAction::Show),
-            CMD_TOGGLE_SHARE => emit_action(state, TrayAction::ToggleShare),
             CMD_QUIT => emit_action(state, TrayAction::Quit),
             _ => {}
         }
@@ -360,6 +350,23 @@ mod imp {
 
     fn emit_action(state: &TrayState, action: TrayAction) {
         let _ = state.tx.send(action);
+        // eframe stops running `update()` while the window is hidden, so a plain
+        // request_repaint never reaches it. Wake the native window directly.
+        unsafe {
+            let title = encode_wide("RemoteView");
+            if let Ok(main) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                match action {
+                    TrayAction::Show => {
+                        let _ = ShowWindow(main, SW_SHOW);
+                        let _ = ShowWindow(main, SW_RESTORE);
+                        let _ = SetForegroundWindow(main);
+                    }
+                    TrayAction::Quit => {
+                        let _ = ShowWindow(main, SW_SHOWMINNOACTIVE);
+                    }
+                }
+            }
+        }
         state.ctx.request_repaint();
     }
 
