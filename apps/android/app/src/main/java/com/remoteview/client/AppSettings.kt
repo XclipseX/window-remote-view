@@ -38,8 +38,8 @@ data class StreamSettings(
     val showFpsHud: Boolean = true,
     /** Loại bàn phím hiện khi chạm ô nhập chữ trên Windows. */
     val keyboardMode: KeyboardMode = KeyboardMode.SYSTEM_PLUS_BAR,
-    /** Tự bật bàn phím khi host báo ô nhập chữ nhận focus. */
-    val autoKeyboard: Boolean = true,
+    /** Tự bật bàn phím khi host báo ô nhập chữ nhận focus (mặc định tắt: chỉ nhấp nháy bong bóng bàn phím). */
+    val autoKeyboard: Boolean = false,
     /** Không tự bật bàn phím ảo khi Android hoặc laptop có bàn phím rời. */
     val noAutoKbWithExternal: Boolean = true,
 ) {
@@ -79,7 +79,7 @@ class SettingsRepository(context: Context) {
             showFpsHud = prefs.getBoolean("fps_hud", d.showFpsHud),
             keyboardMode = runCatching { KeyboardMode.valueOf(prefs.getString("kb_mode", null) ?: "") }
                 .getOrDefault(d.keyboardMode),
-            autoKeyboard = prefs.getBoolean("kb_auto", d.autoKeyboard),
+            autoKeyboard = prefs.getBoolean("kb_auto_v2", d.autoKeyboard),
             noAutoKbWithExternal = prefs.getBoolean("kb_no_auto_ext", d.noAutoKbWithExternal),
         )
     }
@@ -104,7 +104,7 @@ class SettingsRepository(context: Context) {
             .putBoolean("log_auto_send", s.autoSendLogOnError)
             .putBoolean("fps_hud", s.showFpsHud)
             .putString("kb_mode", s.keyboardMode.name)
-            .putBoolean("kb_auto", s.autoKeyboard)
+            .putBoolean("kb_auto_v2", s.autoKeyboard)
             .putBoolean("kb_no_auto_ext", s.noAutoKbWithExternal)
             .apply()
     }

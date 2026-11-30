@@ -28,11 +28,10 @@ import androidx.compose.ui.unit.IntOffset
 
 // UNBUILT: chưa biên dịch.
 
-/** Thanh phím nổi, kéo được: Win, Alt+Tab, Ctrl+Alt+Del, Esc, PrtSc và nút bật bàn phím ảo. */
+/** Thanh phím nổi, kéo được: Win, Alt+Tab, Ctrl+Alt+Del, Esc, PrtSc (bàn phím ảo nay là bong bóng nổi KeyboardBubble). */
 @Composable
 fun ModifierBar(
     keyboard: KeyboardBridge,
-    onToggleSoftKeyboard: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var dx by remember { mutableFloatStateOf(0f) }
@@ -64,7 +63,6 @@ fun ModifierBar(
             Key(stringResource(R.string.mod_ctrl_alt_del)) { keyboard.sendSecureAttention() }
             Key(stringResource(R.string.mod_esc)) { keyboard.tap(ScanCodeMap.ESC) }
             Key(stringResource(R.string.mod_prtsc)) { keyboard.tap(ScanCodeMap.PRTSC) }
-            Key(stringResource(R.string.mod_keyboard), onToggleSoftKeyboard)
         }
     }
 }

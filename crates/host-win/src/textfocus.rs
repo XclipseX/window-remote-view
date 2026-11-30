@@ -23,7 +23,8 @@ pub const EXT_KEYBOARD_POLL: Duration = Duration::from_secs(3);
 
 /// Classifies a raw-input keyboard device name (`RIDI_DEVICENAME`) as a detached keyboard.
 /// Virtual (RDP / TeamViewer / `Root#`) and built-in (ACPI / i8042 / I2C-SPI HID) devices are not;
-/// USB (`HID#VID_`) and Bluetooth (`BTHENUM`, `BTHLE`, `{00001124`) ones are.
+/// USB (`HID#VID_`, `USB#VID_`) and Bluetooth (`BTHENUM`, `BTHLE`, `BTHLEDevice`, classic HID
+/// `{00001124`, HOGP `{00001812`) ones are.
 pub fn is_external_keyboard_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     if n.contains("ROOT#") || n.contains("RDP_") || n.contains("TERMINPUT") || n.contains("TEAMVIEWER") || n.contains("VIRTUAL") {
@@ -32,7 +33,50 @@ pub fn is_external_keyboard_name(name: &str) -> bool {
     if n.contains("ACPI#") || n.contains("ACPI\\") || n.contains("*PNP0303") || n.contains("I8042") || n.contains("HID#ACPI") {
         return false;
     }
-    n.contains("BTHENUM") || n.contains("BTHLE") || n.contains("{00001124") || n.contains("HID#VID_")
+    n.contains("BTHENUM")
+        || n.contains("BTHLE")
+        || n.contains("{00001124")
+        || n.contains("{00001812")
+        || n.contains("HID#VID_")
+        || n.contains("USB#VID_")
+        || n.contains("HID#{0000") // BT HID-over-GATT/HID profile enumerated as HID#{uuid}_VID&...
+        || (n.contains("VID_") && n.contains("PID_"))
+}
+
+/// One raw-input keyboard device (`GetRawInputDeviceList` + `RIDI_DEVICENAME` / `RIDI_DEVICEINFO`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbDevice {
+    pub name: String,
+    /// `dwNumberOfKeysTotal` (0 = unknown).
+    pub keys: u32,
+    pub subtype: u32,
+    pub mode: u32,
+}
+
+/// Real keyboard (not a consumer-control / precision-touchpad collection that is reported as a keyboard):
+/// `keys == 0` (unknown) is given the benefit of the doubt, otherwise needs a full key set.
+pub fn is_external_keyboard(d: &KbDevice) -> bool {
+    (d.keys == 0 || d.keys >= 30) && is_external_keyboard_name(&d.name)
+}
+
+/// Compact one-line description for the log.
+fn describe_devices(devs: &[KbDevice]) -> String {
+    if devs.is_empty() {
+        return "(không có thiết bị bàn phím nào)".to_string();
+    }
+    devs.iter()
+        .map(|d| {
+            format!(
+                "[{} keys={} sub={} mode={} => {}]",
+                d.name,
+                d.keys,
+                d.subtype,
+                d.mode,
+                if is_external_keyboard(d) { "RỜI" } else { "nội bộ/ảo" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A focused text field, rectangle normalised over the captured display.
@@ -127,6 +171,7 @@ pub fn run(
     let mut det = imp::Detector::new();
     let mut ext_last: Option<bool> = None;
     let mut ext_at: Option<Instant> = None;
+    let mut ext_devs: Option<Vec<KbDevice>> = None;
     while !stop() {
         if !ready() {
             tracker.reset();
@@ -137,7 +182,16 @@ pub fn run(
         // connects later learns it too; logged on change only.
         if ext_at.map_or(true, |t| t.elapsed() >= EXT_KEYBOARD_POLL) {
             ext_at = Some(Instant::now());
-            let present = imp::external_keyboard_names().iter().any(|n| is_external_keyboard_name(n));
+            let devs = imp::keyboard_devices();
+            let present = devs.iter().any(is_external_keyboard);
+            // Log every enumerated keyboard once at startup and whenever the device set changes.
+            if ext_devs.as_ref() != Some(&devs) {
+                crate::control::log(
+                    crate::control::Level::Info,
+                    &format!("input: bàn phím phát hiện {} thiết bị: {}", devs.len(), describe_devices(&devs)),
+                );
+                ext_devs = Some(devs);
+            }
             if ext_last != Some(present) {
                 crate::control::log(
                     crate::control::Level::Info,
@@ -179,10 +233,11 @@ mod imp {
         FindWindowW, GetGUIThreadInfo, PostMessageW, GUITHREADINFO, SC_CLOSE, WM_SYSCOMMAND,
     };
 
-    /// Device names of all raw-input keyboards (`GetRawInputDeviceList` + `RIDI_DEVICENAME`).
-    pub fn external_keyboard_names() -> Vec<String> {
+    /// All raw-input keyboards (`GetRawInputDeviceList`, `RIDI_DEVICENAME`, `RIDI_DEVICEINFO`).
+    pub fn keyboard_devices() -> Vec<KbDevice> {
         use windows::Win32::UI::Input::{
-            GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RIDI_DEVICENAME, RIM_TYPEKEYBOARD,
+            GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RIDI_DEVICEINFO, RIDI_DEVICENAME, RID_DEVICE_INFO,
+            RIM_TYPEKEYBOARD,
         };
         let mut out = Vec::new();
         unsafe {
@@ -215,9 +270,28 @@ mod imp {
                     continue;
                 }
                 let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                out.push(String::from_utf16_lossy(&buf[..end]));
+                let name = String::from_utf16_lossy(&buf[..end]);
+
+                let mut info = RID_DEVICE_INFO::default();
+                info.cbSize = std::mem::size_of::<RID_DEVICE_INFO>() as u32;
+                let mut isz = info.cbSize;
+                let (mut keys, mut subtype, mut mode) = (0u32, 0u32, 0u32);
+                if GetRawInputDeviceInfoW(
+                    Some(d.hDevice),
+                    RIDI_DEVICEINFO,
+                    Some(&mut info as *mut RID_DEVICE_INFO as *mut core::ffi::c_void),
+                    &mut isz,
+                ) != u32::MAX
+                {
+                    let k = info.Anonymous.keyboard;
+                    keys = k.dwNumberOfKeysTotal;
+                    subtype = k.dwSubType;
+                    mode = k.dwKeyboardMode;
+                }
+                out.push(KbDevice { name, keys, subtype, mode });
             }
         }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
@@ -340,7 +414,7 @@ mod imp {
 
     pub fn set_windows_keyboard(_show: bool) {}
 
-    pub fn external_keyboard_names() -> Vec<String> {
+    pub fn keyboard_devices() -> Vec<KbDevice> {
         Vec::new()
     }
 }
@@ -363,6 +437,12 @@ mod tests {
         assert!(!is_external_keyboard_name(r"\\?\HID#ACPI&VEN_ASUE&DEV_1208#5&1#{884b}"));
         assert!(!is_external_keyboard_name(r"\\?\ROOT#RDP_KBD#0000#{884b96c3}"));
         assert!(!is_external_keyboard_name(r"\\?\HID#VID_046D&PID_C52B#TeamViewer_virtual"));
+        assert!(is_external_keyboard_name(r"\\?\USB#VID_04D9&PID_0169#6&1#{884b96c3}"));
+        assert!(is_external_keyboard_name(r"\\?\HID#{00001812-0000-1000-8000-00805f9b34fb}_DEV_VID&02046d_PID&b35b#9&1"));
+        let kb = |name: &str, keys| KbDevice { name: name.to_string(), keys, subtype: 0, mode: 0 };
+        assert!(is_external_keyboard(&kb(r"\\?\HID#VID_046D&PID_C52B&MI_00#7&2a", 104)));
+        assert!(is_external_keyboard(&kb(r"\\?\HID#VID_046D&PID_C52B&MI_00#7&2a", 0)));
+        assert!(!is_external_keyboard(&kb(r"\\?\HID#VID_046D&PID_C52B&MI_01#7&2a", 12)));
     }
 
     #[test]

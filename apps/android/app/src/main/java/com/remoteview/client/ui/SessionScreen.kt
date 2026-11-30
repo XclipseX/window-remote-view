@@ -297,15 +297,6 @@ fun SessionScreen(
                         .padding(vertical = 6.dp),
                 )
                 Text(
-                    stringResource(R.string.mod_keyboard),
-                    color = Color(0xFF80CBC4),
-                    fontSize = 13.sp,
-                    modifier = Modifier
-                        .padding(top = 4.dp)
-                        .clickable { controller.toggleSoftKeyboard() }
-                        .padding(vertical = 6.dp),
-                )
-                Text(
                     stringResource(R.string.log_upload),
                     color = Color(0xFFFFB74D),
                     fontSize = 13.sp,
@@ -355,10 +346,17 @@ fun SessionScreen(
         if (showModifierBar) {
             ModifierBar(
                 keyboard = controller.keyboard,
-                onToggleSoftKeyboard = { controller.toggleSoftKeyboard() },
                 modifier = Modifier.align(Alignment.TopCenter),
             )
         }
+        val oskOpen by controller.oskOpen.collectAsState()
+        KeyboardBubble(
+            expanded = kbPanel != KbPanel.NONE || oskOpen,
+            pulse = textFocus.active,
+            rootW = rootW,
+            rootH = rootH,
+            onToggle = { controller.toggleSoftKeyboard() },
+        )
     }
     DisposableEffect(controller) { onDispose { controller.release() } }
 }

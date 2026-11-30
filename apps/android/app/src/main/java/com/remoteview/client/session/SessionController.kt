@@ -517,7 +517,12 @@ class SessionController(
 
     /** true nếu bàn phím hiện hiện tại do host tự bật (chỉ khi đó mới tự ẩn). */
     private var kbAutoShown = false
-    private var oskShown = false
+    private val _oskOpen = MutableStateFlow(false)
+    /** Windows OSK (chế độ WINDOWS_OSK) đang mở trên laptop. */
+    val oskOpen: StateFlow<Boolean> = _oskOpen
+    private var oskShown: Boolean
+        get() = _oskOpen.value
+        set(v) { _oskOpen.value = v }
 
     private fun kbModeForShow(): KeyboardMode =
         if (settings.keyboardMode == KeyboardMode.OFF) KeyboardMode.SYSTEM_PLUS_BAR else settings.keyboardMode
