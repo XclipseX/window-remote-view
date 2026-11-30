@@ -31,7 +31,7 @@ pub const STOP_GRACE: Duration = Duration::from_secs(3);
 const FLAGS: &[&str] = &["--usb", "--adb", "--lan", "--json-status"];
 /// Flags with exactly one value.
 const VALUE_FLAGS: &[&str] = &[
-    "--display", "--mode", "--fps", "--width", "--height", "--quality", "--codec", "--encoder",
+    "--display", "--mode", "--fps", "--idle-fps", "--width", "--height", "--quality", "--codec", "--encoder",
     "--bitrate-mbps", "--otp", "--monitor",
 ];
 
@@ -49,7 +49,7 @@ fn value_ok(flag: &str, v: &str) -> bool {
         "--display" => matches!(v, "extend" | "mirror" | "virtual"),
         "--codec" => matches!(v, "auto" | "hevc" | "h265" | "h264"),
         "--encoder" => matches!(v, "auto" | "hw" | "sw"),
-        "--fps" | "--width" | "--height" | "--quality" | "--bitrate-mbps" => digits(v, 6),
+        "--fps" | "--idle-fps" | "--width" | "--height" | "--quality" | "--bitrate-mbps" => digits(v, 6),
         "--otp" => (6..=9).contains(&v.len()) && digits(v, 9),
         "--mode" => v.len() <= 24 && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'x' | b'X' | b'@')) && crate::vdisplay::DisplayMode::parse(v).is_some(),
         "--monitor" => gdi_name(v),
@@ -227,6 +227,8 @@ pub fn default_boot_args() -> Vec<String> {
         "--usb",
         "--fps",
         "120",
+        "--idle-fps",
+        "10",
         "--quality",
         "85",
         "--codec",

@@ -31,6 +31,7 @@ use rv_session::{slider_to_bitrate, DatagramIo, HostSession, HostSessionEvent};
 use rv_usb_link::{adb, aoa, UsbDatagramLink};
 
 const USAGE: &str = "rv-host [--usb | --adb | --lan] [--otp N] [--width W --height H] [--fps F]
+        [--idle-fps N (0 = off, default 10)]
         [--quality 1-100] [--codec auto|hevc|h264] [--encoder auto|hw|sw]
         [--display mirror|extend] [--json-status]
         [--mode WxH@Hz] [--output N] [--monitor NAME] [--bitrate-mbps N] [--bind ADDR:PORT]
@@ -45,11 +46,29 @@ const USAGE: &str = "rv-host [--usb | --adb | --lan] [--otp N] [--width W --heig
 macro_rules! info {
     ($($a:tt)*) => { control::log(Level::Info, &format!($($a)*)) };
 }
+/// Debug lines go to the log file only (no stdout `log` event, no GUI spam).
+macro_rules! debug {
+    ($($a:tt)*) => { crate::logfile::write_line("debug", &format!($($a)*)) };
+}
 macro_rules! warn {
     ($($a:tt)*) => { control::log(Level::Warn, &format!($($a)*)) };
 }
 macro_rules! error {
     ($($a:tt)*) => { control::log(Level::Error, &format!($($a)*)) };
+}
+
+/// Default idle frame rate (`--idle-fps`).
+const DEFAULT_IDLE_FPS: u32 = 10;
+/// No screen change and no input for this long -> idle pacing.
+const IDLE_AFTER_MS: u64 = 500;
+/// Two captured frames closer than this are "continuous change" (leave idle); a lone frame
+/// (e.g. a blinking caret) is sent at once but does not end idle mode.
+const IDLE_BURST: Duration = Duration::from_millis(250);
+
+/// Milliseconds since the first call (monotonic, shared by the input and video threads).
+fn mono_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -70,6 +89,8 @@ struct Args {
     /// GDI device name of the output to share in mirror mode (None = auto: internal panel).
     monitor: Option<String>,
     fps: u32,
+    /// Adaptive frame rate cap while the screen is static and there is no input (0 = off).
+    idle_fps: u32,
     width: u32,
     height: u32,
     quality: u8,
@@ -97,6 +118,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         output: None,
         monitor: None,
         fps: 60,
+        idle_fps: DEFAULT_IDLE_FPS,
         width: 0,
         height: 0,
         quality: rv_session::DEFAULT_QUALITY,
@@ -133,6 +155,12 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 a.fps = val("--fps")?.parse().map_err(|_| "bad --fps")?;
                 if !(1..=240).contains(&a.fps) {
                     return Err("--fps must be 1..=240".into());
+                }
+            }
+            "--idle-fps" => {
+                a.idle_fps = val("--idle-fps")?.parse().map_err(|_| "bad --idle-fps")?;
+                if a.idle_fps > 240 {
+                    return Err("--idle-fps must be 0..=240".into());
                 }
             }
             "--width" => a.width = val("--width")?.parse().map_err(|_| "bad --width")?,
@@ -493,6 +521,10 @@ struct Shared {
     usb_present: AtomicBool,
     quality: AtomicU32,
     fps: AtomicU32,
+    /// Idle frame-rate cap (0 = off); applied live, does not rebuild the encoder.
+    idle_fps: AtomicU32,
+    /// `mono_ms()` of the last client input event (keystroke / pointer).
+    last_input_ms: AtomicU64,
     /// 0 = native capture size.
     width: AtomicU32,
     height: AtomicU32,
@@ -690,6 +722,10 @@ fn video_thread(
     let mut last_encode = Instant::now() - Duration::from_secs(1);
     let mut last_frame: Option<CapturedFrame> = None;
     let mut dirty = false;
+    // idle pacing state
+    let mut idle = false;
+    let mut last_change = Instant::now();
+    let mut last_acq: Option<Instant> = None;
     // stats window
     let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
 
@@ -715,7 +751,6 @@ fn video_thread(
             fps = fps.min(client_max_fps);
         }
         let fps = if sw_mode { fps.min(crate::encode::SW_MAX_FPS) } else { fps };
-        let min_interval = Duration::from_micros(1_000_000 / fps as u64);
 
         let locked = sh.locked.load(Ordering::Relaxed);
         let acquired = if locked {
@@ -736,9 +771,33 @@ fn video_thread(
             sh.idr.store(true, Ordering::Relaxed);
         }
         if let Some(f) = acquired {
+            // A lone frame while idle (caret blink) does not end idle; a second one within
+            // IDLE_BURST does. Outside idle every frame counts as activity.
+            let burst = last_acq.is_some_and(|t| t.elapsed() < IDLE_BURST);
+            if !idle || burst {
+                last_change = Instant::now();
+            }
+            last_acq = Some(Instant::now());
             last_frame = Some(f);
             dirty = true;
         }
+        // Idle fps: static screen and no input for IDLE_AFTER_MS -> cap capture/encode pacing.
+        // Any input event / continuous change drops back to full fps on this very iteration.
+        let idle_fps = sh.idle_fps.load(Ordering::Relaxed);
+        let input_recent = mono_ms().saturating_sub(sh.last_input_ms.load(Ordering::Relaxed)) < IDLE_AFTER_MS;
+        let want_idle = idle_fps > 0
+            && idle_fps < fps
+            && !input_recent
+            && last_change.elapsed() >= Duration::from_millis(IDLE_AFTER_MS);
+        if want_idle != idle {
+            idle = want_idle;
+            if idle {
+                debug!("video: idle pacing on ({idle_fps} fps, screen static + no input)");
+            } else {
+                debug!("video: idle pacing off (back to {fps} fps)");
+            }
+        }
+        let min_interval = Duration::from_micros(1_000_000 / (if idle { idle_fps } else { fps }) as u64);
         let r = cap.desktop_rect();
         if let Ok(mut g) = sh.cap_rect.lock() {
             if *g != r && r.width() > 0 && r.height() > 0 {
@@ -1359,6 +1418,10 @@ impl Ctx {
                 sh.bump();
                 info!("fps -> {f}");
             }
+            Command::SetIdleFps(f) => {
+                sh.idle_fps.store(f, Ordering::Relaxed);
+                info!("idle fps -> {}", if f == 0 { "off".to_string() } else { f.to_string() });
+            }
             Command::SetResolution { width, height } => {
                 sh.width.store(width, Ordering::Relaxed);
                 sh.height.store(height, Ordering::Relaxed);
@@ -1738,6 +1801,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     }
                 }
                 HostSessionEvent::Input { event, .. } => {
+                    ctx.sh.last_input_ms.store(mono_ms(), Ordering::Relaxed);
                     if matches!(event, rv_proto::InputEvent::SecureAttention)
                         && control::json_mode()
                         && crate::session_state::running_as_system()
@@ -2036,6 +2100,8 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         usb_present: AtomicBool::new(false),
         quality: AtomicU32::new(a.quality as u32),
         fps: AtomicU32::new(a.fps),
+        idle_fps: AtomicU32::new(a.idle_fps),
+        last_input_ms: AtomicU64::new(0),
         width: AtomicU32::new(a.width),
         height: AtomicU32::new(a.height),
         bitrate_override_bps: AtomicU32::new(a.bitrate_mbps.map_or(0, |m| m * 1_000_000)),
@@ -2341,6 +2407,8 @@ mod tests {
             usb_present: AtomicBool::new(false),
             quality: AtomicU32::new(80),
             fps: AtomicU32::new(60),
+            idle_fps: AtomicU32::new(0),
+            last_input_ms: AtomicU64::new(0),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             bitrate_override_bps: AtomicU32::new(0),

@@ -91,6 +91,8 @@ pub struct Config {
     /// None = follow the receiving device.
     pub resolution: Option<(u32, u32)>,
     pub fps: u32,
+    /// Frame-rate cap while the screen is static and there is no input (0 = off).
+    pub idle_fps: u32,
     pub quality: u8,
     pub codec: Codec,
     pub encoder: Encoder,
@@ -115,6 +117,7 @@ impl Default for Config {
             mode: Mode::Usb,
             resolution: None,
             fps: Preset::Auto.fps(),
+            idle_fps: DEFAULT_IDLE_FPS,
             quality: Preset::Auto.quality(),
             codec: Codec::Auto,
             encoder: Encoder::Auto,
@@ -196,6 +199,9 @@ pub const RESOLUTIONS: &[(Option<(u32, u32)>, &str)] = &[
     (Some((1280, 720)), "1280 × 720"),
 ];
 pub const FPS_OPTIONS: &[u32] = &[30, 60, 90, 120, 144];
+/// Idle FPS choices (0 = off).
+pub const IDLE_FPS_OPTIONS: &[u32] = &[0, 5, 10, 15, 30];
+pub const DEFAULT_IDLE_FPS: u32 = 10;
 
 impl Config {
     pub fn path() -> Option<PathBuf> {
@@ -238,6 +244,8 @@ impl Config {
         a.extend([
             "--fps".into(),
             self.fps.to_string(),
+            "--idle-fps".into(),
+            self.idle_fps.min(240).to_string(),
             "--quality".into(),
             self.quality.clamp(1, 100).to_string(),
             "--codec".into(),
@@ -267,6 +275,7 @@ mod tests {
         // partial / older files still load
         let p: Config = serde_json::from_str(r#"{"fps":120}"#).unwrap();
         assert_eq!(p.fps, 120);
+        assert_eq!(p.idle_fps, 10);
         assert_eq!(p.quality, 85);
     }
 

@@ -1468,6 +1468,16 @@ impl App {
                     });
                     ui.end_row();
 
+                    ui.label("FPS khi màn hình đứng yên (Idle FPS)");
+                    let idle_txt = if self.cfg.idle_fps == 0 { "Tắt".to_string() } else { format!("{} FPS", self.cfg.idle_fps) };
+                    egui::ComboBox::from_id_salt("idle_fps").selected_text(idle_txt).width(220.0).show_ui(ui, |ui| {
+                        for f in IDLE_FPS_OPTIONS {
+                            let n = if *f == 0 { "Tắt".to_string() } else { format!("{f} FPS") };
+                            ui.selectable_value(&mut self.cfg.idle_fps, *f, n);
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Chất lượng");
                     let q_resp = ui.add(egui::Slider::new(&mut self.cfg.quality, 1..=100).suffix("%"));
                     quality_dragged = q_resp.dragged();
@@ -1631,6 +1641,9 @@ impl App {
         }
         if self.cfg.fps != before.fps {
             self.send(HostCmd::SetFps { fps: self.cfg.fps });
+        }
+        if self.cfg.idle_fps != before.idle_fps {
+            self.send(HostCmd::SetIdleFps { fps: self.cfg.idle_fps });
         }
         if self.cfg.resolution != before.resolution {
             let (width, height) = self.cfg.resolution.unwrap_or((0, 0));

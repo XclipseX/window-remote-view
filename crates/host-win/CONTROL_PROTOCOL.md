@@ -58,6 +58,7 @@ Human logs go to stderr. Closing stdin makes the host exit.
 ```json
 {"cmd":"set_quality","quality":80}
 {"cmd":"set_fps","fps":60}
+{"cmd":"set_idle_fps","fps":10}
 {"cmd":"set_resolution","width":1920,"height":1080}
 {"cmd":"request_idr"}
 {"cmd":"request_log"}
@@ -67,6 +68,10 @@ Human logs go to stderr. Closing stdin makes the host exit.
 {"cmd":"stop"}
 ```
 
+`set_idle_fps` (0 = off, else 1..=240; host arg `--idle-fps N`, default 10) caps capture/encode pacing
+while the screen is static and no input arrived for 500 ms; any input event or continuous screen
+change (two captured frames within 250 ms) returns to the full `fps` at once, and it never rebuilds
+the encoder. Transitions are logged at debug level (log file only).
 `connect` clears the USB retry backoff so the link is attempted immediately (device card button).
 Invalid lines produce a `log` warn event and are otherwise ignored. `set_quality` changes the
 bitrate live (no re-init when the encoder supports it); `set_fps` / `set_resolution` rebuild

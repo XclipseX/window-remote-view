@@ -80,6 +80,8 @@ impl State {
 pub enum Command {
     SetQuality(u8),
     SetFps(u32),
+    /// Idle frame-rate cap while the screen is static and there is no input (0 = off).
+    SetIdleFps(u32),
     SetResolution { width: u32, height: u32 },
     RequestIdr,
     RequestLog,
@@ -119,6 +121,13 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 return Err("fps must be in 1..=240".into());
             }
             Ok(Command::SetFps(f as u32))
+        }
+        "set_idle_fps" => {
+            let f = get_u64(&v, "fps")?;
+            if f > 240 {
+                return Err("fps must be in 0..=240 (0 = off)".into());
+            }
+            Ok(Command::SetIdleFps(f as u32))
         }
         "set_resolution" => {
             let (w, h) = (get_u64(&v, "width")?, get_u64(&v, "height")?);
@@ -358,6 +367,9 @@ mod tests {
     fn parses_all_commands() {
         assert_eq!(parse_command(r#"{"cmd":"set_quality","quality":80}"#), Ok(Command::SetQuality(80)));
         assert_eq!(parse_command(r#"{"cmd":"set_fps","fps":60}"#), Ok(Command::SetFps(60)));
+        assert_eq!(parse_command(r#"{"cmd":"set_idle_fps","fps":0}"#), Ok(Command::SetIdleFps(0)));
+        assert_eq!(parse_command(r#"{"cmd":"set_idle_fps","fps":10}"#), Ok(Command::SetIdleFps(10)));
+        assert!(parse_command(r#"{"cmd":"set_idle_fps","fps":241}"#).is_err());
         assert_eq!(
             parse_command(r#" {"cmd":"set_resolution","width":1920,"height":1080} "#),
             Ok(Command::SetResolution { width: 1920, height: 1080 })
