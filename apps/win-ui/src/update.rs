@@ -46,6 +46,10 @@ pub enum UpdateMsg {
     Checked { manual: bool, result: CheckResult },
     Progress { done: u64, total: u64 },
     Downloaded(PathBuf),
+    /// Background stage text ("Đang kiểm tra…", "Đang dừng host…").
+    Stage(String),
+    /// New exe is in place and launched: the UI thread may exit now.
+    Exit,
     Failed(String),
 }
 
@@ -341,6 +345,8 @@ fn download(info: &UpdateInfo, tx: &Sender<UpdateMsg>, ctx: &eframe::egui::Conte
     f.flush().map_err(|e| e.to_string())?;
     drop(f);
     let _ = tx.send(UpdateMsg::Progress { done, total: done });
+    let _ = tx.send(UpdateMsg::Stage("Đang kiểm tra…".into()));
+    ctx.request_repaint();
     if info.size > 0 && done != info.size {
         let _ = std::fs::remove_file(&dest);
         return Err(format!("tải thiếu dữ liệu ({done}/{} byte)", info.size));
@@ -522,4 +528,50 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(OLD_NAME)).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Runs OFF the UI thread: stop host (max 3 s, then abandoned), swap exe, relaunch, exit.
+pub fn spawn_install(
+    new_exe: PathBuf,
+    host: Option<crate::host::HostProcess>,
+    tx: Sender<UpdateMsg>,
+    ctx: eframe::egui::Context,
+) {
+    std::thread::spawn(move || {
+        let stage = |t: &str| {
+            let _ = tx.send(UpdateMsg::Stage(t.into()));
+            ctx.request_repaint();
+        };
+        if let Some(h) = host {
+            stage("Đang dừng host…");
+            // Dropping joins the supervisor; do it in a throw-away thread so a hang cannot block us.
+            let (dtx, drx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                h.detach(); // service worker keeps running; child process is stopped cleanly
+                drop(h);
+                let _ = dtx.send(());
+            });
+            let _ = drx.recv_timeout(std::time::Duration::from_secs(3));
+        }
+        stage("Đang thay thế bản cũ…");
+        let exe = match replace_self(&new_exe) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = tx.send(UpdateMsg::Failed(e));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        stage("Đang khởi động lại…");
+        if let Err(e) = relaunch(&exe) {
+            let _ = tx.send(UpdateMsg::Failed(format!("không mở lại được: {e}")));
+            ctx.request_repaint();
+            return;
+        }
+        let _ = tx.send(UpdateMsg::Exit);
+        ctx.request_repaint();
+        // If the UI thread is wedged it cannot handle Exit: leave on our own.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::process::exit(0);
+    });
 }

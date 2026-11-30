@@ -160,6 +160,8 @@ enum UpdateState {
     UpToDate,
     Available(crate::update::UpdateInfo),
     Downloading(u64, u64),
+    /// Verify / stop host / replace / relaunch running on a background thread.
+    Installing(String),
     Inaccessible,
     Error(String),
 }
@@ -722,21 +724,21 @@ impl App {
                 UpdateMsg::Progress { done, total } => self.upd = UpdateState::Downloading(done, total),
                 UpdateMsg::Failed(e) => self.upd = UpdateState::Error(e),
                 UpdateMsg::Downloaded(path) => {
-                    // Stop the worker first so no child process holds locks on the exe before swap.
-                    self.host = None;
+                    // Nothing blocking on the UI thread: host stop + swap + relaunch run in a worker.
+                    let host = self.host.take();
                     self.running = false;
-                    match crate::update::replace_self(&path) {
-                        Ok(exe) => {
-                            self.tray = None;
-                            match crate::update::relaunch(&exe) {
-                                Ok(()) => std::process::exit(0),
-                                Err(e) => self.upd = UpdateState::Error(format!("không mở lại được: {e}")),
-                            }
-                        }
-                        Err(e) => self.upd = UpdateState::Error(e),
-                    }
+                    self.upd = UpdateState::Installing("Đang kiểm tra…".into());
+                    crate::update::spawn_install(path, host, self.upd_tx.clone(), self.ctx.clone());
+                }
+                UpdateMsg::Stage(t) => self.upd = UpdateState::Installing(t),
+                UpdateMsg::Exit => {
+                    self.tray = None;
+                    std::process::exit(0);
                 }
             }
+        }
+        if matches!(self.upd, UpdateState::Installing(_) | UpdateState::Downloading(..)) {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -755,6 +757,12 @@ impl App {
             UpdateState::Downloading(d, t) => {
                 let f = if *t > 0 { *d as f32 / *t as f32 } else { 0.0 };
                 ui.add(egui::ProgressBar::new(f).show_percentage().text(format!("Đang tải {:.1} / {:.1} MB", *d as f64 / 1e6, *t as f64 / 1e6)));
+            }
+            UpdateState::Installing(t) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(t.as_str());
+                });
             }
             UpdateState::Inaccessible => {
                 ui.horizontal(|ui| {
@@ -1414,7 +1422,7 @@ impl App {
 
     fn page_home(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if matches!(self.upd, UpdateState::Available(_) | UpdateState::Downloading(..) | UpdateState::Inaccessible) {
+            if matches!(self.upd, UpdateState::Available(_) | UpdateState::Downloading(..) | UpdateState::Installing(_) | UpdateState::Inaccessible) {
                 card(ui, |ui| self.update_ui(ui, true));
             }
             if self.svc_needs_refresh {
@@ -1617,7 +1625,7 @@ impl App {
             card(ui, |ui| {
                 ui.label(RichText::new("Giới thiệu").strong());
                 ui.label(format!("RemoteView {} (build {})", crate::update::VERSION, crate::update::short_sha()));
-                let busy = matches!(self.upd, UpdateState::Checking | UpdateState::Downloading(..));
+                let busy = matches!(self.upd, UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Installing(_));
                 if ui.add_enabled(!busy, egui::Button::new("Kiểm tra cập nhật")).clicked() {
                     self.check_update(true);
                 }
