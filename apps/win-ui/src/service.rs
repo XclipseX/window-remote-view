@@ -271,7 +271,11 @@ mod imp {
 
     fn save_boot_config(enabled: bool, args: &[String]) {
         if let Some(p) = service_config_path() {
-            let cfg = ServiceBootConfig { enabled, args: args.to_vec() };
+            // The boot daemon exists for the plug-in-USB-at-power-on case: a GUI session that
+            // happened to run LAN-only must not turn the next boot into a LAN-only daemon.
+            let keep_old_args = !args.iter().any(|a| a == "--usb") && p.exists();
+            let args = if keep_old_args { ServiceBootConfig::load_from(&p).args } else { args.to_vec() };
+            let cfg = ServiceBootConfig { enabled, args };
             let _ = cfg.save_to(&p);
         }
     }
@@ -313,6 +317,9 @@ mod imp {
         cache: EventCache,
         client_id: u64,
         client_tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+        /// Bumped for every spawned worker; a stale reader thread (worker already gone) must not
+        /// feed its leftover lines into the cache / GUI of the next worker.
+        worker_gen: u64,
     }
 
     impl DaemonState {
@@ -328,6 +335,7 @@ mod imp {
                 cache: EventCache::default(),
                 client_id: 0,
                 client_tx: None,
+                worker_gen: 0,
             }
         }
     }
@@ -433,12 +441,67 @@ mod imp {
         );
         let daemon = Arc::new(std::sync::Mutex::new(DaemonState::new(boot_cfg)));
         let sup_daemon = daemon.clone();
-        let supervisor = thread::spawn(move || supervise_worker(sup_daemon));
+        let supervisor = thread::spawn(move || {
+            // A panic must never leave `worker_running = true` with no supervisor behind it (every
+            // GUI request would then wait for a worker that never comes): restart the loop.
+            while !STOP.load(Ordering::SeqCst) {
+                let d = sup_daemon.clone();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || supervise_worker(d)));
+                if r.is_err() {
+                    log("error", "supervisor panicked; restarting supervisor loop");
+                    let mut g = sup_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                    g.worker_running = false;
+                    g.worker_stdin = None;
+                    g.active_session = None;
+                    drop(g);
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+        let exe_watch = thread::spawn(exe_change_watcher);
         serve(daemon);
         STOP.store(true, Ordering::SeqCst);
-        let _ = supervisor.join();
+        // Bounded so a wedged supervisor can never keep the service in STOP_PENDING (which would
+        // also make "Cập nhật dịch vụ" unable to restart it).
+        {
+            let t0 = Instant::now();
+            while !supervisor.is_finished() && t0.elapsed() < Duration::from_secs(8) {
+                thread::sleep(Duration::from_millis(100));
+            }
+            if supervisor.is_finished() {
+                let _ = supervisor.join();
+            } else {
+                log("warn", "supervisor did not finish within 8 s; stopping anyway");
+            }
+        }
+        let _ = exe_watch.join();
         log("info", "stopped");
         report(SERVICE_STOPPED, 0, 0);
+    }
+
+    /// Self-update without UAC: `update.rs` swaps `RemoteView.exe` while this (old) service process
+    /// keeps running the renamed old image. When the exe on disk changes (size / mtime) and stays
+    /// stable for a few seconds, exit with a failure code while RUNNING: the SCM failure actions set
+    /// up by `install_service` (restart after 2 s) then bring up the new binary, and the new daemon
+    /// spawns workers from the new exe. Also keeps GUI and daemon from running mismatched versions.
+    fn exe_change_watcher() {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        let Some(initial) = stamp(&exe) else { return };
+        let mut changed_since: Option<Instant> = None;
+        while !STOP.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(500));
+            match stamp(&exe) {
+                Some(cur) if cur != initial => {
+                    let t = *changed_since.get_or_insert_with(Instant::now);
+                    if t.elapsed() >= Duration::from_secs(5) {
+                        log("warn", "service exe on disk changed (self-update): exiting so the SCM restarts the new version");
+                        std::process::exit(1);
+                    }
+                }
+                _ => changed_since = None,
+            }
+        }
     }
 
     /// Autonomous supervisor: keeps a single `--host-worker` alive in the active console
@@ -483,6 +546,11 @@ mod imp {
             log("info", &format!("worker pid {} started in console session {session}", worker.pid));
             let stdin = worker.stdin.take().expect("stdin");
             let stdout = worker.stdout.take().expect("stdout");
+            let my_gen = {
+                let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
+                g.worker_gen = g.worker_gen.wrapping_add(1);
+                g.worker_gen
+            };
             {
                 let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
                 g.active_args = args.clone();
@@ -514,6 +582,9 @@ mod imp {
                                 }
                             }
                             let mut g = reader_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.worker_gen != my_gen {
+                                break; // stale reader of a worker that is already gone
+                            }
                             g.cache.record(&line);
                             if let Some(tx) = g.client_tx.as_ref() {
                                 if tx.send(line.clone()).is_err() {
@@ -579,20 +650,39 @@ mod imp {
             };
             if worker.running() {
                 if let Some(mut stdin_f) = stdin_opt {
-                    let _ = stdin_f.write_all(b"{\"cmd\":\"stop\"}\n");
-                    let _ = stdin_f.flush();
+                    // Detached: a worker that is not draining its stdin (stuck in start-up) must
+                    // never block the supervisor on a full pipe.
+                    thread::spawn(move || {
+                        let _ = stdin_f.write_all(b"{\"cmd\":\"stop\"}\n");
+                        let _ = stdin_f.flush();
+                    });
                 }
                 if !worker.wait(STOP_GRACE) {
                     log("warn", &format!("worker pid {} did not stop in time: terminating", worker.pid));
                     worker.kill();
                 }
             }
-            let _ = reader.join();
+            // Bounded: the reader only ends on EOF of the worker's stdout, which a lingering
+            // grandchild that inherited the pipe can hold open forever. An unbounded `join()` here
+            // froze the supervisor for good (2026-11-30 08:45: no more "worker exited" / "spawn
+            // worker" lines, every later GUI request stayed "Đang khởi động").
+            {
+                let t0 = Instant::now();
+                while !reader.is_finished() && t0.elapsed() < Duration::from_secs(3) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if reader.is_finished() {
+                    let _ = reader.join();
+                } else {
+                    log("warn", &format!("worker pid {}: stdout reader still open after 3 s; detaching it", worker.pid));
+                }
+            }
             let code = worker.exit_code();
             log("info", &format!("worker pid {} exited (code={code:?})", worker.pid));
             {
                 let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
                 g.worker_running = false;
+                g.worker_gen = g.worker_gen.wrapping_add(1);
                 g.active_session = None;
                 g.worker_stdin = None;
                 // Only drop GUI client pipe if sharing was explicitly disabled; on session/power
@@ -805,7 +895,10 @@ mod imp {
                         let _ = stdin.write_all(&pending_bytes).and_then(|_| stdin.flush());
                     }
                     drop(g);
-                    save_boot_config(false, &args);
+                    // "Dừng" only stops THIS session's sharing. The boot daemon stays enabled, so the
+                    // next power-on / service restart again shows the lock screen on a plugged tablet
+                    // (before, one press of "Dừng" persisted enabled=false and killed boot-time use).
+                    save_boot_config(true, &args);
                     pending_bytes.clear();
                     break;
                 }

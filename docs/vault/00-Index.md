@@ -1,6 +1,6 @@
 ---
 type: index
-updated: 2026-11-27
+updated: 2026-11-30
 ---
 # Project Index (Map of Content)
 
@@ -18,8 +18,10 @@ updated: 2026-11-27
 ## Known bugs / gotchas
 - Tab S10+ Android 17 không bật được USB tethering
 - [[bugs/2026-11-27-low-fps-timer-sw-decoder]] – tối ưu FPS 120 Hz (timer 1ms, tách vòng lặp session, AMF/MF speed, SudoVDA 120Hz, FramePresenter, xuất log GUI)
+- [[bugs/2026-11-30-service-wedge-boot-disable-black-video-touch-flood]] – service supervisor treo, Dừng tắt boot, Android không IDR, touch flood
 
 ## Recent sessions
+- [[sessions/2026-11-30]] (service treo, Dừng tắt boot daemon, Android tự phục hồi hình, touch flood)
 - Bàn giao Gemini: [[../handoff/01-BAO-CAO-BAN-GIAO]]
 - [[sessions/2026-11-27]] (màn ảo SudoVDA, dịch vụ SYSTEM, AMD AMF gốc, OpenH264 đa slice, RTT/decode HUD, LAN UDP, tối ưu FPS 120Hz)
 - [[sessions/2026-11-26]] (USB auto-pair, single exe)

@@ -40,6 +40,8 @@ pub fn text_units(s: &str) -> Vec<u16> {
 pub trait InputInjector {
     fn inject(&mut self, ev: &InputEvent) -> Result<()>;
     fn on_desktop_changed(&mut self) {}
+    /// Lifts every contact still held (touch / pen / fallback mouse button): client left, desktop changed.
+    fn release_all(&mut self) {}
 }
 
 #[cfg(windows)]
@@ -56,6 +58,7 @@ impl WinInjector {
     }
     pub fn set_display(&mut self, _display: Rect) {}
     pub fn on_desktop_changed(&mut self) {}
+    pub fn release_all(&mut self) {}
 }
 
 #[cfg(not(windows))]

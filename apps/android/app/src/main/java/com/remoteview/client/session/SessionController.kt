@@ -190,6 +190,68 @@ class SessionController(
         }
     }
 
+    // --- Tự phục hồi hình (không cần người dùng mở recents / tạo lại surface) ---
+    // Lỗi gốc: host không còn IDR định kỳ (GOPS_PER_IDR=0) nên decoder vừa dựng/flush chỉ chờ đúng MỘT IDR
+    // do yêu cầu một lần (nativeRequestKeyFrame). Nếu IDR đó mất / bị flush nuốt, decoder ở trạng thái
+    // waitingForKey: mọi khung P bị bỏ ở LowLatencyDecoder.drainInputLocked, lastInputMs không cập nhật nên
+    // StallWatchdog (chỉ chạy khi "input đang chảy") không bao giờ kích hoạt -> màn đen vô hạn. Tạo lại
+    // surface (recents) chạy startVideo() -> yêu cầu IDR mới nên hình hiện lại.
+    @Volatile private var healAttempts = 0
+    private var healLastAttemptMs = 0L
+    /** Mốc bắt đầu chờ hình: ESTABLISHED / startVideo / surface sẵn sàng (SystemClock.elapsedRealtime). */
+    @Volatile private var healRefMs = 0L
+    private val videoHeal = object : Runnable {
+        override fun run() {
+            if (released) return
+            try {
+                healTick()
+            } catch (t: Throwable) {
+                RvLog.w("videoHeal lỗi", t)
+            }
+            if (!released && surface != null) mainHandler.postDelayed(this, HEAL_POLL_MS)
+        }
+    }
+
+    private fun armVideoHeal() {
+        healRefMs = SystemClock.elapsedRealtime()
+        mainHandler.removeCallbacks(videoHeal)
+        if (!released && surface != null) mainHandler.postDelayed(videoHeal, HEAL_POLL_MS)
+    }
+
+    /** Main thread. Backoff 2s, 4s, 8s, 16s, 16s...; mỗi lần đều ghi log. */
+    private fun healTick() {
+        val sf = surface ?: return
+        if (!established || _reconnecting.value) return
+        val now = SystemClock.elapsedRealtime()
+        val dec = decoder
+        val lastOut = if (videoStarted) dec?.lastOutputMs ?: 0L else 0L
+        if (healAttempts > 0 && lastOut > healLastAttemptMs) {
+            RvLog.i("tự phục hồi hình: đã có khung giải mã trở lại sau $healAttempts lần thử")
+            healAttempts = 0
+        }
+        val ref = maxOf(lastOut, healRefMs, healLastAttemptMs)
+        val need = if (healAttempts == 0) HEAL_FIRST_MS else minOf(HEAL_FIRST_MS shl minOf(healAttempts, 3), HEAL_MAX_MS)
+        val stalled = now - ref
+        if (stalled < need) return
+        healAttempts++
+        healLastAttemptMs = now
+        val n = healAttempts
+        val info = "decoder=${dec?.info?.codecName ?: "chưa dựng"} started=$videoStarted " +
+            "cfg=${streamConfig?.let { "${it.width}x${it.height}@${it.fps}" } ?: "chưa có"} " +
+            "framesSubmitted=${dbgFramesSubmitted.get()} in=${dec?.framesIn?.get() ?: 0} out=${dec?.framesOut?.get() ?: 0} " +
+            "dropped=${dec?.framesDropped?.get() ?: 0}"
+        if (dec == null || !videoStarted || n >= 2) {
+            RvLog.w("tự phục hồi hình #$n: ${stalled}ms không có khung giải mã ($info) -> dựng lại decoder + presenter trên surface hiện tại")
+            startVideo(sf)
+        } else {
+            RvLog.w("tự phục hồi hình #$n: ${stalled}ms không có khung giải mã ($info) -> xin IDR + flush decoder")
+            val h = nativeHandle
+            if (NativeBridge.available && h != 0L) NativeBridge.nativeRequestKeyFrame(h)
+            presenter?.clear()
+            dec.flush()
+        }
+    }
+
     private var view: RemoteSurfaceView? = null
     private var capture: PointerCaptureController? = null
     @Volatile private var decoder: LowLatencyDecoder? = null
@@ -434,6 +496,8 @@ class SessionController(
 
         // Chỉ dựng decoder khi đã biết cấu hình luồng; chưa có thì chờ STATE_STREAM_CONFIG (hoặc dự phòng).
         if (streamConfig != null) startVideo(s) else armConfigFallback()
+        healAttempts = 0
+        armVideoHeal()
         if (adpf == null) refreshAdpf()
 
         if (settings.audioEnabled && audio == null) audio = AudioPlayer().also { it.start() }
@@ -496,6 +560,7 @@ class SessionController(
             "decoder start=$started name=${dec.info?.codecName} tier=${dec.info?.tierLabel ?: "-"} " +
                 "hwPref=${settings.hardwareDecode} direct=${settings.directPresent} ${w}x$h@$fps tid=${dec.codecThreadTid}",
         )
+        healRefMs = SystemClock.elapsedRealtime()
         if (!started) dbgLastError = "decoder không khởi động được"
         if (started) {
             // Đăng ký luồng giải mã MediaCodec thực tế vào ADPF để governor tăng xung đúng thread.
@@ -566,6 +631,7 @@ class SessionController(
                     decoder?.flush()
                 }
                 established = true
+                healRefMs = SystemClock.elapsedRealtime()
                 dbgHandshake = "đã bắt tay"
                 if (dbgEstablishedAt == 0L) dbgEstablishedAt = SystemClock.elapsedRealtime()
             }
@@ -646,6 +712,7 @@ class SessionController(
 
     fun onSurfaceDestroyed() {
         mainHandler.removeCallbacks(configFallback)
+        mainHandler.removeCallbacks(videoHeal)
         stopVideo()
         adpf?.close(); adpf = null
         surface = null
@@ -680,6 +747,9 @@ class SessionController(
 
     private companion object {
         const val CONFIG_WAIT_MS = 1500L
+        const val HEAL_POLL_MS = 500L
+        const val HEAL_FIRST_MS = 2000L
+        const val HEAL_MAX_MS = 16000L
         const val HUD_INTERVAL_MS = 500L
         const val LOG_UPLOAD_MIN_INTERVAL_MS = 3000L
     }

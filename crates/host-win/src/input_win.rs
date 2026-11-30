@@ -1,6 +1,7 @@
 //! Windows input injection.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use rv_proto::{phase, InputEvent, TouchPoint};
 use windows::Win32::Foundation::POINT;
@@ -13,6 +14,12 @@ use crate::input::{norm_to_px, px_to_virtual_norm, InputInjector};
 use crate::{HostError, Rect, Result};
 
 const MAX_CONTACTS: u32 = 10;
+/// A contact is injected at most once per this interval (~330 Hz): a 240 Hz panel plus per-finger
+/// packets must not turn into thousands of `WM_POINTER*` messages per second for every app.
+const MIN_MOVE_INTERVAL: Duration = Duration::from_millis(3);
+/// After repeated `InjectSyntheticPointerInput` failures, wait this long before trying to create
+/// a new synthetic device (no create/destroy storm).
+const DEVICE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 pub struct WinInjector {
     display: Rect,
@@ -23,6 +30,14 @@ pub struct WinInjector {
     pen_down: bool,
     /// Active finger id when touch falls back to mouse events via `SendInput`.
     fallback_touch_id: Option<u8>,
+    /// Last injection time per touch contact (move rate cap).
+    last_touch_inject: BTreeMap<u8, Instant>,
+    /// Consecutive `InjectSyntheticPointerInput(touch)` failures.
+    touch_fail: u32,
+    /// Do not (re)create the touch device before this instant.
+    touch_retry_at: Option<Instant>,
+    /// Last pen pixel position (to lift the pen on release).
+    pen_pos: (i32, i32),
 }
 
 // The synthetic device handles are plain handles, used from one thread.
@@ -30,7 +45,7 @@ unsafe impl Send for WinInjector {}
 
 fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHETICPOINTERDEVICE>) {
     unsafe {
-        let touch_dev = match CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_DEFAULT) {
+        let touch_dev = match CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_NONE) {
             Ok(d) => Some(d),
             Err(e) => {
                 crate::control::log(
@@ -40,7 +55,7 @@ fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHET
                 None
             }
         };
-        let pen_dev = match CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) {
+        let pen_dev = match CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) {
             Ok(d) => Some(d),
             Err(e) => {
                 crate::control::log(
@@ -52,6 +67,11 @@ fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHET
         };
         (touch_dev, pen_dev)
     }
+}
+
+fn create_touch_device_only() -> Option<HSYNTHETICPOINTERDEVICE> {
+    // SAFETY: plain Win32 call returning an owned device handle.
+    unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_NONE) }.ok()
 }
 
 impl WinInjector {
@@ -67,7 +87,71 @@ impl WinInjector {
             contacts: BTreeMap::new(),
             pen_down: false,
             fallback_touch_id: None,
+            last_touch_inject: BTreeMap::new(),
+            touch_fail: 0,
+            touch_retry_at: None,
+            pen_pos: (0, 0),
         })
+    }
+
+    /// Lifts every contact that is still "down" (touch, pen, mouse-fallback finger) so Windows never
+    /// believes a finger is held after the client left / the desktop changed / the app closed.
+    /// Errors are ignored: the device may already belong to a gone desktop.
+    pub fn release_all(&mut self) {
+        if let Some(dev) = self.touch_dev {
+            if !self.contacts.is_empty() {
+                let infos: Vec<POINTER_TYPE_INFO> = self
+                    .contacts
+                    .iter()
+                    .take(MAX_CONTACTS as usize)
+                    .map(|(id, (x, y))| touch_info(*id, POINTER_FLAG_UP, *x, *y, 0))
+                    .collect();
+                // SAFETY: valid device handle + initialised POINTER_TYPE_INFO array.
+                let _ = unsafe { InjectSyntheticPointerInput(dev, &infos) };
+            }
+        }
+        self.contacts.clear();
+        self.last_touch_inject.clear();
+        if self.pen_down {
+            if let Some(dev) = self.pen_dev {
+                let (x, y) = self.pen_pos;
+                let mut pen = POINTER_PEN_INFO::default();
+                pen.pointerInfo = POINTER_INFO {
+                    pointerType: PT_PEN,
+                    pointerId: 0,
+                    pointerFlags: POINTER_FLAG_UP,
+                    ptPixelLocation: POINT { x, y },
+                    ..Default::default()
+                };
+                let info = POINTER_TYPE_INFO { r#type: PT_PEN, Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen } };
+                // SAFETY: as above.
+                let _ = unsafe { InjectSyntheticPointerInput(dev, &[info]) };
+            }
+            self.pen_down = false;
+        }
+        if self.fallback_touch_id.take().is_some() {
+            let _ = self.send_inputs(&[self.mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)]);
+        }
+    }
+
+    /// Creates the touch device again after a failure streak, at most every [`DEVICE_RETRY_BACKOFF`].
+    fn maybe_recreate_touch_dev(&mut self) {
+        if self.touch_dev.is_some() {
+            return;
+        }
+        let Some(at) = self.touch_retry_at else { return };
+        if Instant::now() < at {
+            return;
+        }
+        self.touch_retry_at = None;
+        let t = create_touch_device_only();
+        if t.is_some() {
+            self.touch_fail = 0;
+            crate::control::log(crate::control::Level::Info, "input: synthetic touch device re-created");
+        } else {
+            self.touch_retry_at = Some(Instant::now() + DEVICE_RETRY_BACKOFF);
+        }
+        self.touch_dev = t;
     }
 
     /// Follows the live desktop rect of the captured output (resolution / position changes).
@@ -78,6 +162,9 @@ impl WinInjector {
     /// Destroys old synthetic pointer devices, clears active touch/pen state, and
     /// recreates the devices on the newly attached desktop (ignoring failure -> `None`).
     pub fn on_desktop_changed(&mut self) {
+        self.release_all();
+        self.touch_fail = 0;
+        self.touch_retry_at = None;
         unsafe {
             if let Some(d) = self.touch_dev.take() {
                 DestroySyntheticPointerDevice(d);
@@ -200,12 +287,42 @@ impl WinInjector {
         if points.is_empty() {
             return Ok(());
         }
+        self.maybe_recreate_touch_dev();
         let Some(touch_dev) = self.touch_dev else {
             return self.inject_touch_as_mouse(points);
         };
+        let now = Instant::now();
+
+        // Sanitise against the contacts Windows actually knows: a MOVE/UP for a contact that was
+        // never put down (e.g. after a failed injection cleared the state) makes every following
+        // `InjectSyntheticPointerInput` fail -> an error / fallback storm. Drop those instead.
+        let pts: Vec<&TouchPoint> = points
+            .iter()
+            .filter(|p| match p.phase {
+                phase::DOWN => self.contacts.contains_key(&p.id) || (self.contacts.len() as u32) < MAX_CONTACTS,
+                _ => self.contacts.contains_key(&p.id),
+            })
+            .collect();
+        if pts.is_empty() {
+            return Ok(());
+        }
+
+        // Rate cap: pure MOVE frames for contacts injected < MIN_MOVE_INTERVAL ago only refresh the
+        // stored position (it is re-sent with the next frame / UP), so a 240 Hz stream cannot flood
+        // every app's message queue.
+        if pts.iter().all(|p| p.phase == phase::MOVE)
+            && pts.iter().all(|p| self.last_touch_inject.get(&p.id).is_some_and(|t| now.duration_since(*t) < MIN_MOVE_INTERVAL))
+        {
+            for p in &pts {
+                let pos = self.map(p.x, p.y);
+                self.contacts.insert(p.id, pos);
+            }
+            return Ok(());
+        }
+
         let mut infos: Vec<POINTER_TYPE_INFO> = Vec::new();
         // Contacts that continue but are absent from this event: no-move update.
-        let mentioned: Vec<u8> = points.iter().map(|p| p.id).collect();
+        let mentioned: Vec<u8> = pts.iter().map(|p| p.id).collect();
         let carried: Vec<(u8, (i32, i32))> = self
             .contacts
             .iter()
@@ -215,28 +332,50 @@ impl WinInjector {
         for (id, (x, y)) in carried {
             infos.push(touch_info(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, x, y, 512));
         }
-        for p in points {
+        let mut staged: Vec<(u8, u8, (i32, i32))> = Vec::new();
+        for p in &pts {
             let (x, y) = self.map(p.x, p.y);
             let pressure = ((p.pressure as u32 * 1024) / 65535).clamp(1, 1024);
+            let known = self.contacts.contains_key(&p.id);
             let flags = match p.phase {
-                phase::DOWN => {
-                    POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN
-                }
+                // A repeated DOWN for a live contact is just an update (NEW twice is rejected).
+                phase::DOWN if known => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                phase::DOWN => POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
                 phase::MOVE => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
                 phase::CANCEL => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
                 _ => POINTER_FLAG_UP,
             };
             infos.push(touch_info(p.id, flags, x, y, pressure));
-            if p.phase == phase::UP || p.phase == phase::CANCEL {
-                self.contacts.remove(&p.id);
-            } else {
-                self.contacts.insert(p.id, (x, y));
-            }
+            staged.push((p.id, p.phase, (x, y)));
         }
         infos.truncate(MAX_CONTACTS as usize);
-        if unsafe { InjectSyntheticPointerInput(touch_dev, &infos) }.is_err() {
+        // SAFETY: valid device handle + initialised POINTER_TYPE_INFO array.
+        if let Err(e) = unsafe { InjectSyntheticPointerInput(touch_dev, &infos) } {
             self.contacts.clear();
+            self.last_touch_inject.clear();
+            self.touch_fail += 1;
+            if self.touch_fail >= 3 {
+                // Wedged device: drop it and retry creation only after a back-off (no storm).
+                // SAFETY: we own the handle.
+                unsafe { DestroySyntheticPointerDevice(touch_dev) };
+                self.touch_dev = None;
+                self.touch_retry_at = Some(now + DEVICE_RETRY_BACKOFF);
+                crate::control::log(
+                    crate::control::Level::Warn,
+                    &format!("input: InjectSyntheticPointerInput(touch) failed {} times ({e}); touch -> mouse for {}s", self.touch_fail, DEVICE_RETRY_BACKOFF.as_secs()),
+                );
+            }
             return self.inject_touch_as_mouse(points);
+        }
+        self.touch_fail = 0;
+        for (id, ph, pos) in staged {
+            if ph == phase::UP || ph == phase::CANCEL {
+                self.contacts.remove(&id);
+                self.last_touch_inject.remove(&id);
+            } else {
+                self.contacts.insert(id, pos);
+                self.last_touch_inject.insert(id, now);
+            }
         }
         self.fallback_touch_id = None;
         Ok(())
@@ -248,6 +387,7 @@ impl WinInjector {
             return Ok(());
         };
         let (px, py) = self.map(x, y);
+        self.pen_pos = (px, py);
         let mut flags = match ph {
             phase::DOWN => {
                 self.pen_down = true;
@@ -370,6 +510,7 @@ fn touch_info(id: u8, flags: POINTER_FLAGS, x: i32, y: i32, pressure: u32) -> PO
 
 impl Drop for WinInjector {
     fn drop(&mut self) {
+        self.release_all();
         unsafe {
             if let Some(d) = self.touch_dev.take() {
                 DestroySyntheticPointerDevice(d);
@@ -439,6 +580,10 @@ impl InputInjector for WinInjector {
 
     fn on_desktop_changed(&mut self) {
         WinInjector::on_desktop_changed(self);
+    }
+
+    fn release_all(&mut self) {
+        WinInjector::release_all(self);
     }
 }
 

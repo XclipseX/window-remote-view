@@ -1534,6 +1534,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     // SYSTEM: SendInput only reaches the desktop of the calling thread. This thread owns no
     // windows or hooks, so SetThreadDesktop works here (no dedicated injection thread needed).
     let mut input_follow = crate::session_state::DesktopFollower::new("input", Duration::from_millis(50), false);
+    let mut last_input_reattach: Option<Instant> = None;
     let mut last_log_flush = Instant::now();
     let mut last_activity = Instant::now();
     let mut pending_video: Option<VideoOut> = None;
@@ -1688,6 +1689,11 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     }
                     ctx.sh.ready.store(false, Ordering::Relaxed);
                     ctx.sh.paused.store(false, Ordering::Relaxed);
+                    // The client may vanish with fingers down (cable pulled, app killed): lift every
+                    // contact so Windows does not keep a touch "held" (apps freeze / misbehave).
+                    if let Some(inj) = ctx.injector.as_mut() {
+                        inj.release_all();
+                    }
                     ctx.rtt_us = None;
                     ctx.decode_us = None;
                     ctx.sh.client_max_w.store(0, Ordering::Relaxed);
@@ -1724,7 +1730,13 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                             }
                         }
                         let mut res = inj.inject(&event);
-                        if res.is_err() && input_follow.active() {
+                        // Forced re-attach + device re-creation at most once per 2 s: a persistent
+                        // error must not destroy/create synthetic devices on every event.
+                        if res.is_err()
+                            && input_follow.active()
+                            && last_input_reattach.map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+                        {
+                            last_input_reattach = Some(Instant::now());
                             input_follow.force_poll();
                             inj.on_desktop_changed();
                             res = inj.inject(&event);
@@ -1749,6 +1761,12 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 }
                 HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
                     ctx.sh.paused.store(p, Ordering::Relaxed);
+                    if p {
+                        // App went to the background: its touch stream stops without UP events.
+                        if let Some(inj) = ctx.injector.as_mut() {
+                            inj.release_all();
+                        }
+                    }
                     if !p {
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                         ctx.sh.cursor_reset.store(true, Ordering::Relaxed);

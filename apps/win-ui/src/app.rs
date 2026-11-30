@@ -72,6 +72,12 @@ pub struct App {
     svc_present: bool,
     /// Installed service points to a different exe or is still running the pre-update image.
     svc_needs_refresh: bool,
+    /// Auto service repair already attempted in this GUI run (one UAC prompt at most).
+    svc_auto_repaired: bool,
+    /// After a successful repair triggered by an unresponsive service, restart the host.
+    svc_repair_restart: bool,
+    /// `start()` again as soon as the current host supervisor reports `Stopped`.
+    restart_after_stop: bool,
     /// Connect to this device as soon as its driver install succeeds.
     connect_after_driver: Option<DeviceItem>,
     local_ip: String,
@@ -249,6 +255,9 @@ impl App {
             vdd_present: rv_host_win::sudovda::driver_present(),
             svc_present,
             svc_needs_refresh,
+            svc_auto_repaired: false,
+            svc_repair_restart: false,
+            restart_after_stop: false,
             connect_after_driver: None,
             local_ip: util::local_ip(),
             demo: None,
@@ -284,6 +293,11 @@ impl App {
                 if driver::vdd_bundled() && !app.vdd_present {
                     app.install_vdd(false);
                 } else if !app.svc_present {
+                    app.install_service();
+                } else if app.svc_needs_refresh {
+                    // Service binPath differs from this exe, or the app was just updated (the daemon
+                    // still runs the old image): repair automatically, no manual button press.
+                    app.svc_auto_repaired = true;
                     app.install_service();
                 }
             }
@@ -402,6 +416,12 @@ impl App {
         match result {
             DriverResult::Installed => {
                 self.svc_needs_refresh = crate::service::service_needs_repoint();
+                if std::mem::take(&mut self.svc_repair_restart) && self.running {
+                    // Service repaired while a fallback child process is streaming: swap back to the
+                    // service-hosted worker (lock-screen capable).
+                    self.stop();
+                    self.restart_after_stop = true;
+                }
                 let _ = crate::update::cleanup_old();
                 self.log(LogLevel::Info, "Đã cài driver màn hình ảo và dịch vụ RemoteView".into());
                 self.driver_note = Some((true, "Đã cài driver màn hình ảo và dịch vụ RemoteView (xem được cả màn hình khóa).".into()));
@@ -756,7 +776,9 @@ impl App {
                     self.error = Some(msg);
                 }
                 UiMsg::Stopped => {
-                    if !self.running && self.demo.is_none() {
+                    if std::mem::take(&mut self.restart_after_stop) && !self.running {
+                        self.start();
+                    } else if !self.running && self.demo.is_none() {
                         self.scan_on.store(true, Ordering::Relaxed);
                     }
                 }
@@ -767,6 +789,15 @@ impl App {
                 }
                 UiMsg::Driver { vid, pid, result } => self.driver_done(vid, pid, result),
                 UiMsg::Vdd(result) => self.vdd_done(result),
+                UiMsg::ServiceUnresponsive => {
+                    self.log(LogLevel::Warn, "Dịch vụ RemoteView không phản hồi; đang tự sửa dịch vụ (một hộp thoại UAC) và chạy tạm bằng tiến trình con".into());
+                    // Once per GUI run: no UAC loop if the repair does not help.
+                    if cfg!(windows) && !self.svc_auto_repaired && !self.vdd_busy && self.svc_present {
+                        self.svc_auto_repaired = true;
+                        self.svc_repair_restart = true;
+                        self.install_service();
+                    }
+                }
             }
         }
         self.tick_demo();

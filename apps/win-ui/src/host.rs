@@ -27,7 +27,15 @@ pub enum UiMsg {
     Scan(Vec<crate::control::DeviceItem>),
     /// A WinUSB install attempt finished.
     Driver { vid: u16, pid: u16, result: crate::driver::DriverResult },
+    /// The service pipe accepted us but delivered no event at all within [`SERVICE_SILENCE_LIMIT`]
+    /// (service wedged / stale binary). The supervisor falls back to a child process; the UI
+    /// should repair the service (one UAC prompt).
+    ServiceUnresponsive,
 }
+
+/// How long an attached service may stay completely silent before the GUI gives up on it.
+/// A healthy daemon replays its cached state (or emits `starting`) within a second or two.
+const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(12);
 
 /// The `--host-worker` marker: everything after it is `rv-host` arguments.
 pub const WORKER_FLAG: &str = "--host-worker";
@@ -276,11 +284,13 @@ fn supervise(
             *g = Some(link.stdin);
         }
         let mut readers = Vec::new();
+        let got_event = Arc::new(AtomicBool::new(false));
         {
-            let (tx, rp) = (tx.clone(), repaint.clone());
+            let (tx, rp, ge) = (tx.clone(), repaint.clone(), got_event.clone());
             let out = link.stdout;
             readers.push(thread::spawn(move || {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    ge.store(true, Ordering::SeqCst);
                     let msg = match parse_event(&line) {
                         Some(ev) => UiMsg::Event(ev),
                         None if !line.trim().is_empty() => UiMsg::Event(HostEvent::Log {
@@ -305,9 +315,21 @@ fn supervise(
         }
 
         let mut stop_at: Option<Instant> = None;
+        let mut service_silent = false;
         let status = loop {
             if let Some(code) = link.end.try_wait() {
                 break code;
+            }
+            if !service_silent
+                && matches!(link.end, LinkEnd::Pipe { .. })
+                && !got_event.load(Ordering::SeqCst)
+                && !stop.load(Ordering::SeqCst)
+                && started.elapsed() > SERVICE_SILENCE_LIMIT
+            {
+                // Attached but nothing ever came back: without this the GUI sat on "Đang khởi động"
+                // forever (service supervisor wedged, worker never spawned).
+                service_silent = true;
+                break link.end.kill();
             }
             if stop.load(Ordering::SeqCst) {
                 if detach_only.load(Ordering::SeqCst) && matches!(link.end, LinkEnd::Pipe { .. }) {
@@ -348,6 +370,20 @@ fn supervise(
         if stop.load(Ordering::SeqCst) {
             send(UiMsg::Stopped);
             return;
+        }
+        if service_silent {
+            allow_service = false;
+            send(UiMsg::Event(HostEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "host: dịch vụ RemoteView không phản hồi sau {} giây (có thể đang treo hoặc là bản cũ); tạm chạy tiến trình con (chưa xem được màn hình khóa) và tự sửa dịch vụ",
+                    SERVICE_SILENCE_LIMIT.as_secs()
+                ),
+            }));
+            send(UiMsg::ServiceUnresponsive);
+            backoff = Duration::from_secs(1);
+            thread::sleep(Duration::from_millis(300));
+            continue;
         }
         if started.elapsed() > Duration::from_secs(15) {
             backoff = Duration::from_secs(1);

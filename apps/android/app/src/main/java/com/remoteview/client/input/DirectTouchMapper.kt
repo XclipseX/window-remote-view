@@ -13,6 +13,49 @@ import kotlin.math.roundToInt
  */
 class DirectTouchMapper(private val sink: InputSink) {
 
+    // Giới hạn tốc độ MOVE (~125 Hz, "chỉ giữ mẫu mới nhất"): màn S26+ lấy mẫu 240 Hz và
+    // requestUnbufferedDispatch giao từng mẫu; trước đây mỗi mẫu x mỗi ngón là một gói riêng
+    // (10 ngón x 240 Hz = 2400 gói/s) -> host bơm hàng nghìn WM_POINTER/s làm máy đơ.
+    private val pendX = IntArray(MAX_POINTS)
+    private val pendY = IntArray(MAX_POINTS)
+    private val pendP = IntArray(MAX_POINTS)
+    private val pendActive = BooleanArray(MAX_POINTS)
+    private var pendingMove = false
+    private var lastMoveSentMs = 0L
+    private var flushView: View? = null
+    private val flushRunnable = Runnable { flushPending() }
+
+    private fun flushPending() {
+        if (!pendingMove) return
+        pendingMove = false
+        lastMoveSentMs = android.os.SystemClock.uptimeMillis()
+        for (id in 0 until MAX_POINTS) {
+            if (!pendActive[id]) continue
+            sink.send(RemoteInput.Touch(id = id, x = pendX[id], y = pendY[id], phase = TouchPhase.MOVE, pressure = pendP[id]))
+        }
+    }
+
+    private fun dropPending() {
+        pendingMove = false
+        flushView?.removeCallbacks(flushRunnable)
+        java.util.Arrays.fill(pendActive, false)
+    }
+
+    private fun capture(ev: MotionEvent, w: Int, h: Int) {
+        java.util.Arrays.fill(pendActive, false)
+        for (i in 0 until ev.pointerCount) {
+            val id = ev.getPointerId(i)
+            if (id < 0 || id >= MAX_POINTS) continue
+            val t = ev.getToolType(i)
+            if (t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER) continue
+            pendX[id] = ((ev.getX(i) / w).coerceIn(0f, 1f) * NORM_MAX).roundToInt()
+            pendY[id] = ((ev.getY(i) / h).coerceIn(0f, 1f) * NORM_MAX).roundToInt()
+            pendP[id] = (ev.getPressure(i).coerceIn(0f, 1f) * 1024f).roundToInt()
+            pendActive[id] = true
+        }
+        pendingMove = true
+    }
+
     /** @return true nếu sự kiện là cảm ứng ngón tay và đã xử lý. */
     fun onTouchEvent(view: View, ev: MotionEvent): Boolean {
         val tool = ev.getToolType(0)
@@ -25,13 +68,37 @@ class DirectTouchMapper(private val sink: InputSink) {
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                flushView = view
+                dropPending()
                 view.requestUnbufferedDispatch(ev)
                 emit(ev, ev.actionIndex, TouchPhase.DOWN, w, h)
             }
-            MotionEvent.ACTION_POINTER_DOWN -> emit(ev, ev.actionIndex, TouchPhase.DOWN, w, h)
-            MotionEvent.ACTION_MOVE -> for (i in 0 until ev.pointerCount) emit(ev, i, TouchPhase.MOVE, w, h)
-            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> emit(ev, ev.actionIndex, TouchPhase.UP, w, h)
-            MotionEvent.ACTION_CANCEL -> for (i in 0 until ev.pointerCount) emit(ev, i, TouchPhase.CANCEL, w, h)
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                dropPending()
+                emit(ev, ev.actionIndex, TouchPhase.DOWN, w, h)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                flushView = view
+                capture(ev, w, h)
+                val now = android.os.SystemClock.uptimeMillis()
+                val wait = MOVE_MIN_INTERVAL_MS - (now - lastMoveSentMs)
+                if (wait <= 0L) {
+                    view.removeCallbacks(flushRunnable)
+                    flushPending()
+                } else {
+                    // Mẫu mới nhất sẽ được gửi khi hết khoảng nghỉ (không mất vị trí cuối khi ngón dừng lại).
+                    view.removeCallbacks(flushRunnable)
+                    view.postDelayed(flushRunnable, wait)
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                dropPending()
+                emit(ev, ev.actionIndex, TouchPhase.UP, w, h)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                dropPending()
+                for (i in 0 until ev.pointerCount) emit(ev, i, TouchPhase.CANCEL, w, h)
+            }
         }
         return true
     }
@@ -59,6 +126,8 @@ class DirectTouchMapper(private val sink: InputSink) {
 
     companion object {
         const val MAX_POINTS = 10
+        /** ~125 Hz: đủ mượt cho cảm ứng 1:1, nhẹ gấp đôi so với 240 Hz thô. */
+        const val MOVE_MIN_INTERVAL_MS = 8L
         const val NORM_MAX = 65535
     }
 }
