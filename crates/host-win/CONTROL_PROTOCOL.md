@@ -158,5 +158,6 @@ stops and deletes it.
 ## Bàn phím tự bật (wire control ops, `crates/proto/src/control.rs`)
 Không phải JSON stdout: hai thông điệp điều khiển trên đường truyền host <-> Android (big-endian).
 - `0x12 TextInputFocus` (host -> client, 10 byte): `active u8`, `x u16`, `y u16`, `w u16`, `h u16`, `password u8`. Hình chữ nhật chuẩn hóa 0..=65535 trên màn hình được capture (ô nhập, hoặc caret khi UIA không dùng được). Host chỉ gửi khi đổi (tắt có debounce 250 ms; dịch rect < 400 đơn vị bị bỏ qua; gửi lại khi có client mới).
+- `0x14 ExternalKeyboard` (host -> client, 1 byte): `present u8`. Laptop có bàn phím rời (USB `HID#VID_` / Bluetooth `BTHENUM`/`{00001124`; bỏ qua ACPI/i8042/I2C và thiết bị ảo `Root#`/RDP/TeamViewer; `GetRawInputDeviceList` poll 3 s, gửi lại mỗi lần poll, log khi đổi). Android nhận qua `STATE_EXTERNAL_KEYBOARD (14)` message `"1"`/`"0"` và không tự bật bàn phím ảo khi cờ bật (hoặc khi Android có bàn phím vật lý), nếu công tắc "Không tự bật khi có bàn phím rời" bật (mặc định).
 - `0x13 ShowWindowsKeyboard` (client -> host, 1 byte): `show u8`. Host mở TabTip.exe (dự phòng osk.exe) hoặc đóng.
 Android nhận `TextInputFocus` qua `NativeBridge.STATE_TEXT_FOCUS (13)` với message `"<active> <x> <y> <w> <h> <password>"`.

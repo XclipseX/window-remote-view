@@ -390,6 +390,8 @@
     <string name="settings_cat_keyboard_sub">Tự bật khi chạm ô nhập chữ, loại bàn phím</string>
     <string name="settings_kb_auto">Tự bật khi chạm vào ô nhập chữ</string>
     <string name="settings_kb_auto_hint">Khi bạn chạm vào ô nhập chữ trên Windows, bàn phím tự hiện trên thiết bị này</string>
+    <string name="settings_kb_no_auto_ext">Không tự bật khi có bàn phím rời</string>
+    <string name="settings_kb_no_auto_ext_hint">Khi thiết bị này hoặc laptop có bàn phím rời (Book Cover, Bluetooth, USB), không tự hiện bàn phím ảo; vẫn bật tay bằng nút Bàn phím</string>
     <string name="settings_kb_mode">Loại bàn phím</string>
     <string name="settings_kb_mode_hint">Chọn bàn phím hiện ra khi nhập chữ</string>
     <string name="kb_mode_system">Tự động: bàn phím hệ thống + thanh phím đặc biệt</string>

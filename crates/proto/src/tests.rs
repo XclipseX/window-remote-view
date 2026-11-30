@@ -253,6 +253,8 @@ fn all_controls() -> Vec<ControlMessage> {
         ControlMessage::TextInputFocus { active: false, x: 0, y: 0, w: 0, h: 0, password: true },
         ControlMessage::ShowWindowsKeyboard { show: true },
         ControlMessage::ShowWindowsKeyboard { show: false },
+        ControlMessage::ExternalKeyboard { present: true },
+        ControlMessage::ExternalKeyboard { present: false },
     ]
 }
 
@@ -268,6 +270,10 @@ fn control_roundtrip() {
     assert_eq!(op_code::REQUEST_LOG, 0x11);
     assert_eq!(op_code::TEXT_INPUT_FOCUS, 0x12);
     assert_eq!(op_code::SHOW_WINDOWS_KEYBOARD, 0x13);
+    assert_eq!(op_code::EXTERNAL_KEYBOARD, 0x14);
+    let mut e = Vec::new();
+    ControlMessage::ExternalKeyboard { present: true }.encode_payload(&mut e).unwrap();
+    assert_eq!(e, [1]);
     let mut f = Vec::new();
     ControlMessage::TextInputFocus { active: true, x: 0x0102, y: 0x0304, w: 0x0506, h: 0x0708, password: true }
         .encode_payload(&mut f)

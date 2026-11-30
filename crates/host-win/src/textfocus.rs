@@ -18,6 +18,23 @@ pub const INACTIVE_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Rect changes smaller than this (normalised units, 0..=65535) are not re-sent.
 pub const RECT_EPSILON: u16 = 400;
 
+/// Poll period of the detached-keyboard detector.
+pub const EXT_KEYBOARD_POLL: Duration = Duration::from_secs(3);
+
+/// Classifies a raw-input keyboard device name (`RIDI_DEVICENAME`) as a detached keyboard.
+/// Virtual (RDP / TeamViewer / `Root#`) and built-in (ACPI / i8042 / I2C-SPI HID) devices are not;
+/// USB (`HID#VID_`) and Bluetooth (`BTHENUM`, `BTHLE`, `{00001124`) ones are.
+pub fn is_external_keyboard_name(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    if n.contains("ROOT#") || n.contains("RDP_") || n.contains("TERMINPUT") || n.contains("TEAMVIEWER") || n.contains("VIRTUAL") {
+        return false;
+    }
+    if n.contains("ACPI#") || n.contains("ACPI\\") || n.contains("*PNP0303") || n.contains("I8042") || n.contains("HID#ACPI") {
+        return false;
+    }
+    n.contains("BTHENUM") || n.contains("BTHLE") || n.contains("{00001124") || n.contains("HID#VID_")
+}
+
 /// A focused text field, rectangle normalised over the captured display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextFocus {
@@ -108,11 +125,29 @@ pub fn run(
 ) {
     let mut tracker = TextFocusTracker::new();
     let mut det = imp::Detector::new();
+    let mut ext_last: Option<bool> = None;
+    let mut ext_at: Option<Instant> = None;
     while !stop() {
         if !ready() {
             tracker.reset();
             std::thread::sleep(Duration::from_millis(100));
             continue;
+        }
+        // Detached keyboard: polled every 3 s and re-sent each time (1 byte) so that a client that
+        // connects later learns it too; logged on change only.
+        if ext_at.map_or(true, |t| t.elapsed() >= EXT_KEYBOARD_POLL) {
+            ext_at = Some(Instant::now());
+            let present = imp::external_keyboard_names().iter().any(|n| is_external_keyboard_name(n));
+            if ext_last != Some(present) {
+                crate::control::log(
+                    crate::control::Level::Info,
+                    &format!("input: bàn phím rời {}", if present { "đã gắn (client không tự bật bàn phím ảo)" } else { "không có / đã rút" }),
+                );
+                ext_last = Some(present);
+            }
+            if tx.send(CursorUpdate::ExternalKeyboard { present }).is_err() {
+                return;
+            }
         }
         let cur = det.detect(cap_rect());
         if let Some(u) = tracker.update(cur, Instant::now()) {
@@ -143,6 +178,48 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetGUIThreadInfo, PostMessageW, GUITHREADINFO, SC_CLOSE, WM_SYSCOMMAND,
     };
+
+    /// Device names of all raw-input keyboards (`GetRawInputDeviceList` + `RIDI_DEVICENAME`).
+    pub fn external_keyboard_names() -> Vec<String> {
+        use windows::Win32::UI::Input::{
+            GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RIDI_DEVICENAME, RIM_TYPEKEYBOARD,
+        };
+        let mut out = Vec::new();
+        unsafe {
+            let sz = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+            let mut n = 0u32;
+            if GetRawInputDeviceList(None, &mut n, sz) == u32::MAX || n == 0 {
+                return out;
+            }
+            let mut list = vec![RAWINPUTDEVICELIST::default(); n as usize];
+            let got = GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut n, sz);
+            if got == u32::MAX {
+                return out;
+            }
+            for d in list.iter().take(got as usize) {
+                if d.dwType != RIM_TYPEKEYBOARD {
+                    continue;
+                }
+                let mut len = 0u32;
+                if GetRawInputDeviceInfoW(Some(d.hDevice), RIDI_DEVICENAME, None, &mut len) == u32::MAX || len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize];
+                let r = GetRawInputDeviceInfoW(
+                    Some(d.hDevice),
+                    RIDI_DEVICENAME,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut len,
+                );
+                if r == u32::MAX {
+                    continue;
+                }
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                out.push(String::from_utf16_lossy(&buf[..end]));
+            }
+        }
+        out
+    }
 
     pub struct Detector {
         uia: Option<IUIAutomation>,
@@ -262,6 +339,10 @@ mod imp {
     }
 
     pub fn set_windows_keyboard(_show: bool) {}
+
+    pub fn external_keyboard_names() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +351,18 @@ mod tests {
 
     fn f(x: u16) -> TextFocus {
         TextFocus { x, y: 100, w: 5000, h: 800, password: false }
+    }
+
+    #[test]
+    fn external_keyboard_classification() {
+        assert!(is_external_keyboard_name(r"\\?\HID#VID_046D&PID_C52B&MI_00#7&2a#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"));
+        assert!(is_external_keyboard_name(r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002046d_PID&b35b#8&1"));
+        assert!(is_external_keyboard_name(r"\\?\BTHENUM#{00001124-0000-1000-8000-00805f9b34fb}_LOCALMFG&000f#7"));
+        assert!(!is_external_keyboard_name(r"\\?\ACPI#ASU1208#4&2a#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"));
+        assert!(!is_external_keyboard_name(r"\\?\ACPI#PNP0303#4&1b#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"));
+        assert!(!is_external_keyboard_name(r"\\?\HID#ACPI&VEN_ASUE&DEV_1208#5&1#{884b}"));
+        assert!(!is_external_keyboard_name(r"\\?\ROOT#RDP_KBD#0000#{884b96c3}"));
+        assert!(!is_external_keyboard_name(r"\\?\HID#VID_046D&PID_C52B#TeamViewer_virtual"));
     }
 
     #[test]

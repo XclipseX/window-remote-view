@@ -40,6 +40,8 @@ data class StreamSettings(
     val keyboardMode: KeyboardMode = KeyboardMode.SYSTEM_PLUS_BAR,
     /** Tự bật bàn phím khi host báo ô nhập chữ nhận focus. */
     val autoKeyboard: Boolean = true,
+    /** Không tự bật bàn phím ảo khi Android hoặc laptop có bàn phím rời. */
+    val noAutoKbWithExternal: Boolean = true,
 ) {
     /** Placeholder: 5..120 Mbps tuyến tính theo chất lượng (mặc định LAN 60–120 Mbps). */
     fun targetBitrateKbps(): Int = 5_000 + ((qualityPercent.coerceIn(1, 100) - 1) / 99f * 115_000).toInt()
@@ -78,6 +80,7 @@ class SettingsRepository(context: Context) {
             keyboardMode = runCatching { KeyboardMode.valueOf(prefs.getString("kb_mode", null) ?: "") }
                 .getOrDefault(d.keyboardMode),
             autoKeyboard = prefs.getBoolean("kb_auto", d.autoKeyboard),
+            noAutoKbWithExternal = prefs.getBoolean("kb_no_auto_ext", d.noAutoKbWithExternal),
         )
     }
 
@@ -102,6 +105,7 @@ class SettingsRepository(context: Context) {
             .putBoolean("fps_hud", s.showFpsHud)
             .putString("kb_mode", s.keyboardMode.name)
             .putBoolean("kb_auto", s.autoKeyboard)
+            .putBoolean("kb_no_auto_ext", s.noAutoKbWithExternal)
             .apply()
     }
 }

@@ -805,6 +805,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                 CursorUpdate::TextFocus { active, x, y, w, h, password } => {
                     ControlMessage::TextInputFocus { active, x, y, w, h, password }
                 }
+                CursorUpdate::ExternalKeyboard { present } => ControlMessage::ExternalKeyboard { present },
             };
             for c in usb.iter_mut().chain(lan.iter_mut()) {
                 if c.established {

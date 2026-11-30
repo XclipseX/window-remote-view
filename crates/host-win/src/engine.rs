@@ -2068,6 +2068,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 CursorUpdate::TextFocus { active, x, y, w, h, password } => {
                     ControlMessage::TextInputFocus { active, x, y, w, h, password }
                 }
+                CursorUpdate::ExternalKeyboard { present } => ControlMessage::ExternalKeyboard { present },
             };
             let _ = session.send_control(msg);
         }

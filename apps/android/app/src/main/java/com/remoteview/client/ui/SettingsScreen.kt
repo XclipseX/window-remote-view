@@ -238,6 +238,10 @@ private fun CategoryContent(
                 onChange(settings.copy(autoKeyboard = it))
             }
             RowDivider()
+            SwitchRow(R.string.settings_kb_no_auto_ext, R.string.settings_kb_no_auto_ext_hint, settings.noAutoKbWithExternal) {
+                onChange(settings.copy(noAutoKbWithExternal = it))
+            }
+            RowDivider()
             Column(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.s)) {
                 Text(stringResource(R.string.settings_kb_mode), style = MaterialTheme.typography.titleMedium)
                 Text(

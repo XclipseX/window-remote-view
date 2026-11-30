@@ -27,6 +27,7 @@ pub mod op_code {
     pub const REQUEST_LOG: u8 = 0x11;
     pub const TEXT_INPUT_FOCUS: u8 = 0x12;
     pub const SHOW_WINDOWS_KEYBOARD: u8 = 0x13;
+    pub const EXTERNAL_KEYBOARD: u8 = 0x14;
 }
 
 /// Codec capability bits for `Hello::codecs`.
@@ -114,6 +115,10 @@ pub enum ControlMessage {
     /// Client -> host: open the Windows touch keyboard (TabTip / osk.exe).
     /// `show == false` asks the host to hide it again. 1-byte payload.
     ShowWindowsKeyboard { show: bool },
+    /// Host -> client: a detached (external USB/Bluetooth) keyboard is attached to the laptop
+    /// (`present`), so the client need not auto-open an on-screen keyboard. Sent on change and
+    /// to every new client. 1-byte payload.
+    ExternalKeyboard { present: bool },
 }
 
 /// Longest accepted `DeviceInfo` name in bytes.
@@ -154,6 +159,7 @@ impl ControlMessage {
             Self::RequestLog => REQUEST_LOG,
             Self::TextInputFocus { .. } => TEXT_INPUT_FOCUS,
             Self::ShowWindowsKeyboard { .. } => SHOW_WINDOWS_KEYBOARD,
+            Self::ExternalKeyboard { .. } => EXTERNAL_KEYBOARD,
         }
     }
 
@@ -270,6 +276,7 @@ impl ControlMessage {
                     buf.push(u8::from(*password));
                 }
                 Self::ShowWindowsKeyboard { show } => buf.push(u8::from(*show)),
+                Self::ExternalKeyboard { present } => buf.push(u8::from(*present)),
             }
             check_max("control payload", buf.len() - start, MAX_CONTROL_PAYLOAD)
         })
@@ -377,6 +384,7 @@ impl ControlMessage {
                 password: r.bool()?,
             },
             SHOW_WINDOWS_KEYBOARD => Self::ShowWindowsKeyboard { show: r.bool()? },
+            EXTERNAL_KEYBOARD => Self::ExternalKeyboard { present: r.bool()? },
             other => return Err(ProtoError::UnknownOpCode(other)),
         };
         r.finish()?;

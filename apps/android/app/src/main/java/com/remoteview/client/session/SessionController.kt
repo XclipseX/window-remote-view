@@ -526,11 +526,27 @@ class SessionController(
     private fun onTextFocus(f: TextFocusState) {
         _textFocus.value = f
         if (f.active) {
-            if (settings.autoKeyboard && settings.keyboardMode != KeyboardMode.OFF && !keyboardShown()) {
+            if (settings.autoKeyboard && settings.keyboardMode != KeyboardMode.OFF && !keyboardShown() &&
+                !(settings.noAutoKbWithExternal && externalKeyboardPresent())
+            ) {
                 showKeyboard(settings.keyboardMode, auto = true)
             }
         } else if (kbAutoShown) {
             hideKeyboard()
+        }
+    }
+
+    private val hostExternalKb = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val hardKb = com.remoteview.client.input.HardKeyboardWatcher(activity) { now ->
+        RvLog.i("bàn phím vật lý trên thiết bị: ${if (now) "đã gắn" else "đã rút"}")
+    }.also { it.start(); RvLog.i("bàn phím vật lý trên thiết bị: ${if (it.present) "có" else "không"}") }
+
+    /** Có bàn phím rời (trên Android hoặc trên laptop): không tự bật bàn phím ảo (vẫn bật tay bằng nút). */
+    private fun externalKeyboardPresent(): Boolean = hardKb.present || hostExternalKb.get()
+
+    private fun onHostExternalKeyboard(present: Boolean) {
+        if (hostExternalKb.getAndSet(present) != present) {
+            RvLog.i("laptop báo bàn phím rời: ${if (present) "có" else "không"}")
         }
     }
 
@@ -762,6 +778,7 @@ class SessionController(
                     old.width == cfg.width && old.height == cfg.height && old.fps == cfg.fps
                 if (!same) startVideo(s) // mime/kích thước/fps đổi (hoặc decoder chưa đúng cấu hình): dựng lại
             }
+            NativeBridge.STATE_EXTERNAL_KEYBOARD -> onHostExternalKeyboard(message?.trim() == "1")
             NativeBridge.STATE_TEXT_FOCUS -> TextFocusState.parse(message)?.let { onTextFocus(it) }
             NativeBridge.STATE_LOG_REQUEST -> {
                 val h = nativeHandle
@@ -816,6 +833,7 @@ class SessionController(
         released = true
         established = false
         mods.releaseAll()
+        hardKb.stop()
         mainHandler.removeCallbacksAndMessages(null)
         onSurfaceDestroyed()
         audio?.stop(); audio = null

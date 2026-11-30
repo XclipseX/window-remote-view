@@ -20,6 +20,8 @@ pub enum CursorUpdate {
     Pos { x: u16, y: u16, visible: bool },
     /// Text-input focus change (from `textfocus`), rect normalised over the captured display.
     TextFocus { active: bool, x: u16, y: u16, w: u16, h: u16, password: bool },
+    /// A detached (USB/Bluetooth) keyboard is attached to the laptop (from `textfocus`).
+    ExternalKeyboard { present: bool },
 }
 
 /// Pointer pixel position -> 0..=65535 over `rect`; the flag is false when

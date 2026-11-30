@@ -55,6 +55,8 @@ object NativeBridge {
     const val STATE_LOG_REQUEST = 12
     /** Ô nhập chữ trên Windows nhận/mất focus; message = "<active> <x> <y> <w> <h> <password>" (0..65535). */
     const val STATE_TEXT_FOCUS = 13
+    /** Laptop có bàn phím rời (USB/Bluetooth); message = "1" | "0". */
+    const val STATE_EXTERNAL_KEYBOARD = 14
 
     @Volatile var callbacks: Callbacks? = null
 

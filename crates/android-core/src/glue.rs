@@ -26,6 +26,9 @@ pub mod state {
     /// Host text-input focus changed (`ControlMessage::TextInputFocus`);
     /// message = "<active 0|1> <x> <y> <w> <h> <password 0|1>" (rect normalised 0..=65535).
     pub const TEXT_FOCUS: i32 = 13;
+    /// Host reports a detached keyboard attached/removed (`ControlMessage::ExternalKeyboard`);
+    /// message = "1" or "0".
+    pub const EXTERNAL_KEYBOARD: i32 = 14;
     /// Host went silent for 5 s (or restarted). The worker keeps retrying the
     /// handshake by itself; `ESTABLISHED` follows when the host is back.
     pub const DISCONNECTED: i32 = 4;
@@ -356,6 +359,10 @@ pub fn translate_event(ev: ClientEvent) -> Vec<Outgoing> {
                 message: Some(format!("{} {x} {y} {w} {h} {}", u8::from(active), u8::from(password))),
             }]
         }
+        ClientEvent::Control(ControlMessage::ExternalKeyboard { present }) => vec![Outgoing::State {
+            state: state::EXTERNAL_KEYBOARD,
+            message: Some(u8::from(present).to_string()),
+        }],
         ClientEvent::Control(ControlMessage::RequestLog) => vec![Outgoing::State {
             state: state::LOG_REQUEST,
             message: None,
@@ -529,6 +536,10 @@ mod tests {
                 password: true,
             })),
             vec![Outgoing::State { state: state::TEXT_FOCUS, message: Some("1 1 2 3 4 1".into()) }]
+        );
+        assert_eq!(
+            translate_event(ClientEvent::Control(ControlMessage::ExternalKeyboard { present: true })),
+            vec![Outgoing::State { state: state::EXTERNAL_KEYBOARD, message: Some("1".into()) }]
         );
         assert_eq!(
             translate_event(ClientEvent::Control(ControlMessage::CursorPos { x: 65535, y: 3, visible: true })),
