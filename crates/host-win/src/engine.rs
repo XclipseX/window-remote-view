@@ -1307,12 +1307,9 @@ struct Ctx {
     usb_backoff_until: Instant,
     /// Set when an open USB/adb link broke (e.g. USB-C power-role swap re-enumerates the
     /// device): while set we poll the device every ~200 ms and re-run the AOA switch, for
-    /// `USB_STICKY_WINDOW`, without touching the virtual display or the video worker.
+    /// unlimited time (never falls back to LAN once a USB session existed; only Stop ends it), without touching the virtual display or the video worker.
     usb_lost_at: Option<Instant>,
 }
-
-/// How long after a USB loss we keep hammering USB only (no LAN fallback, no 30 s backoff).
-const USB_STICKY_WINDOW: Duration = Duration::from_secs(300);
 
 impl Ctx {
     /// Session OTP for a link: the pairing token over USB, the PIN otherwise.
@@ -1452,13 +1449,6 @@ impl Ctx {
     }
 
     fn open_transport(&mut self) -> Result<(Transport, &'static str), String> {
-        if let Some(t) = self.usb_lost_at {
-            if t.elapsed() > USB_STICKY_WINDOW {
-                // Cable really gone for minutes: allow LAN again, USB still wins when it returns.
-                self.usb_lost_at = None;
-                self.usb_backoff_until = Instant::now();
-            }
-        }
         let sticky = self.usb_lost_at.is_some() && self.args.mode == Mode::Auto;
         let want_usb = match self.args.mode {
             Mode::Usb | Mode::Adb => true,
