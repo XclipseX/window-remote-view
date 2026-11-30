@@ -403,7 +403,8 @@ class SessionController(
                 }
             }
             override fun onClosed(reason: String?) {
-                if (released) return
+                // Liên kết cũ (đã bị onLinkLost thay thế) đóng muộn: không phải sự kiện của phiên hiện tại.
+                if (released || link !== l) return
                 RvLog.w("liên kết ${l.name} đóng: ${reason ?: "-"}")
                 if (reason != null) dbgLastError = reason
                 dbgHandshake = "liên kết đã đóng"
@@ -411,6 +412,26 @@ class SessionController(
             }
         }
         l.start()
+    }
+
+    /**
+     * Mất liên kết USB (đổi vai trò sạc USB-C làm thiết bị liệt kê lại, rút/cắm...): GIỮ decoder, surface,
+     * khung hình cuối; chỉ bỏ liên kết + phiên native cũ và bật lớp phủ "Đang nối lại…". Sau đó
+     * MainActivity gọi [attachLink] với liên kết mới; ESTABLISHED sẽ flush decoder và xin IDR (đã có sẵn).
+     * Gọi từ main thread.
+     */
+    fun onLinkLost(reason: String?) {
+        if (released) return
+        RvLog.w("usb: mất liên kết (${reason ?: "-"}) -> giữ phiên, chờ nối lại")
+        val old = link
+        link = null
+        established = false
+        dbgHandshake = "mất liên kết USB, đang nối lại"
+        reconnectFrameBarrier = true
+        _reconnecting.value = true
+        NativeBridge.clearDatagramSender(this)
+        old?.let { it.listener = null; it.close() }
+        disconnectNativeAsync()
     }
 
     /**

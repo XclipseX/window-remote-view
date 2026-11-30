@@ -1305,7 +1305,14 @@ struct Ctx {
     peer: Option<String>,
     message: String,
     usb_backoff_until: Instant,
+    /// Set when an open USB/adb link broke (e.g. USB-C power-role swap re-enumerates the
+    /// device): while set we poll the device every ~200 ms and re-run the AOA switch, for
+    /// `USB_STICKY_WINDOW`, without touching the virtual display or the video worker.
+    usb_lost_at: Option<Instant>,
 }
+
+/// How long after a USB loss we keep hammering USB only (no LAN fallback, no 30 s backoff).
+const USB_STICKY_WINDOW: Duration = Duration::from_secs(300);
 
 impl Ctx {
     /// Session OTP for a link: the pairing token over USB, the PIN otherwise.
@@ -1445,16 +1452,30 @@ impl Ctx {
     }
 
     fn open_transport(&mut self) -> Result<(Transport, &'static str), String> {
+        if let Some(t) = self.usb_lost_at {
+            if t.elapsed() > USB_STICKY_WINDOW {
+                // Cable really gone for minutes: allow LAN again, USB still wins when it returns.
+                self.usb_lost_at = None;
+                self.usb_backoff_until = Instant::now();
+            }
+        }
+        let sticky = self.usb_lost_at.is_some() && self.args.mode == Mode::Auto;
         let want_usb = match self.args.mode {
             Mode::Usb | Mode::Adb => true,
             Mode::Lan => false,
             Mode::Auto => {
-                self.sh.usb_present.load(Ordering::Relaxed) && Instant::now() >= self.usb_backoff_until
+                sticky || (self.sh.usb_present.load(Ordering::Relaxed) && Instant::now() >= self.usb_backoff_until)
             }
         };
         if want_usb {
             match open_usb(&self.args, &self.usb_token) {
-                Ok(t) => return Ok(t),
+                Ok(t) => {
+                    if let Some(t0) = self.usb_lost_at.take() {
+                        info!("usb: nối lại sau {} ms", t0.elapsed().as_millis());
+                    }
+                    return Ok(t);
+                }
+                Err(e) if sticky => return Err(e),
                 Err(e) if self.args.mode == Mode::Auto => {
                     warn!("{e}; falling back to LAN for a while");
                     self.usb_backoff_until = Instant::now() + Duration::from_secs(30);
@@ -1623,6 +1644,11 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 Ok(None) => break,
                 Err(e) => {
                     warn!("link lost: {e}");
+                    if link != "lan" && ctx.args.mode != Mode::Lan {
+                        warn!("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị…");
+                        ctx.usb_lost_at = Some(Instant::now());
+                        ctx.usb_backoff_until = Instant::now();
+                    }
                     ctx.sh.ready.store(false, Ordering::Relaxed);
                     return Ok(End::Reopen);
                 }
@@ -2205,6 +2231,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         peer: None,
         message: String::new(),
         usb_backoff_until: Instant::now(),
+        usb_lost_at: None,
     };
     info!("capture size {w}x{h}");
 
@@ -2214,8 +2241,12 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         let (transport, link) = match ctx.open_transport() {
             Ok(t) => t,
             Err(e) => {
-                warn!("link: {e}; retrying");
-                if ctx.idle(Duration::from_millis(1500)) {
+                let lost = ctx.usb_lost_at.is_some() && ctx.args.mode != Mode::Lan;
+                if !lost {
+                    warn!("link: {e}; retrying");
+                }
+                // After a USB loss poll fast (200 ms) and forever; never treat it as a stop.
+                if ctx.idle(Duration::from_millis(if lost { 200 } else { 1500 })) {
                     return Ok(());
                 }
                 continue;
@@ -2224,7 +2255,8 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         match run_session(&mut ctx, transport, link)? {
             End::Stop => return Ok(()),
             End::Reopen => {
-                if ctx.idle(Duration::from_millis(300)) {
+                let ms = if ctx.usb_lost_at.is_some() { 100 } else { 300 };
+                if ctx.idle(Duration::from_millis(ms)) {
                     return Ok(());
                 }
             }

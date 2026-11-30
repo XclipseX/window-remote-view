@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -33,6 +34,8 @@ import com.remoteview.client.net.LanLocks
 import com.remoteview.client.net.NetworkWatcher
 import com.remoteview.client.net.UsbTetherDetector
 import com.remoteview.client.session.SessionController
+import com.remoteview.client.usb.AdbReverseLink
+import com.remoteview.client.usb.DatagramLink
 import com.remoteview.client.usb.LinkSelector
 import com.remoteview.client.usb.Route
 import com.remoteview.client.ui.DiagnosticsScreen
@@ -76,6 +79,10 @@ class MainActivity : ComponentActivity() {
     private var autoTriedKey: String? = null
     private var usbRetryRunnable: Runnable? = null
     private var usbRetryAttempt = 0
+    /** Phiên USB đang ở trạng thái "nối lại" (giữ màn hình phiên, chờ thiết bị cắm lại) + luồng thăm dò. */
+    private var relinkSession: SessionController? = null
+    private var relinkThread: Thread? = null
+    private var relinkStop: java.util.concurrent.atomic.AtomicBoolean? = null
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -190,6 +197,12 @@ class MainActivity : ComponentActivity() {
             resetUsbAutoRetry()
             autoTriedKey = null
             val cur = session
+            if (cur != null && cur === relinkSession) {
+                // Đang nối lại: đánh thức luồng thăm dò để mở accessory mới ngay (không khởi động lại activity).
+                RvLog.i("USB_ACCESSORY_ATTACHED khi đang nối lại -> thử mở ngay")
+                relinkThread?.interrupt()
+                return
+            }
             if (cur != null && !cur.isConnected) {
                 RvLog.w("USB_ACCESSORY_ATTACHED khi phiên cũ chưa kết nối -> đóng phiên cũ và kết nối lại ngay")
                 endSession()
@@ -308,7 +321,12 @@ class MainActivity : ComponentActivity() {
                         s.onLinkClosed = { reason ->
                             runOnUiThread {
                                 if (session === s) {
-                                    // Liên kết đã đóng: không gọi sendLogThenEnd(), đóng phiên ngay và tự nối lại nếu cáp còn cắm.
+                                    // Lỗi USB KHÔNG phải "dừng": giữ màn hình phiên + khung cuối, nối lại vô hạn
+                                    // cho tới khi người dùng bấm thoát (Back). Chỉ bị từ chối quyền mới thoát.
+                                    if (aoaLink?.permissionDenied != true) {
+                                        beginUsbRelink(s, aoaLink != null, reason)
+                                        return@runOnUiThread
+                                    }
                                     endSession()
                                     val detached = aoaLink?.detachedByCable == true
                                     val denied = aoaLink?.permissionDenied == true
@@ -333,7 +351,9 @@ class MainActivity : ComponentActivity() {
                                 if (session === s) {
                                     val detached = aoaLink?.detachedByCable == true
                                     val stillAttached = !detached && aoaLink != null && AccessoryLink.isAttached(this)
-                                    if (stillAttached && settings.autoConnectUsb) {
+                                    if (otp != null && aoaLink != null) {
+                                        beginUsbRelink(s, true, msg)
+                                    } else if (stillAttached && settings.autoConnectUsb) {
                                         endSession()
                                         screen = Screen.HOME
                                         usbError = msg ?: "ghép đôi thất bại"
@@ -532,8 +552,62 @@ class MainActivity : ComponentActivity() {
         window.decorView.postDelayed({ finish() }, timeoutMs)
     }
 
+    /** Dừng luồng thăm dò nối lại (người dùng thoát / phiên kết thúc / đã nối được). */
+    private fun stopRelink() {
+        relinkStop?.set(true)
+        relinkThread?.interrupt()
+        relinkStop = null
+        relinkThread = null
+        relinkSession = null
+    }
+
+    /**
+     * Nối lại USB không giới hạn: giữ [s] (decoder/surface/khung cuối), thăm dò accessoryList mỗi 300 ms
+     * (và được đánh thức ngay bởi USB_ACCESSORY_ATTACHED qua onNewIntent), mở lại liên kết rồi bắt tay lại.
+     */
+    private fun beginUsbRelink(s: SessionController, wasAoa: Boolean, reason: String?) {
+        if (session !== s || isDestroyed) return
+        val t0 = SystemClock.elapsedRealtime()
+        RvLog.w("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị… (${reason ?: "-"})")
+        stopRelink()
+        s.onLinkLost(reason)
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        relinkStop = stop
+        relinkSession = s
+        val appCtx = applicationContext
+        val th = Thread({
+            while (!stop.get()) {
+                try { Thread.sleep(300) } catch (_: InterruptedException) { /* đánh thức bởi ATTACHED */ }
+                if (stop.get()) break
+                val acc = AccessoryLink.findAccessory(appCtx)
+                val link: DatagramLink? = when {
+                    acc != null -> AccessoryLink(appCtx, acc)
+                    !wasAoa && AdbReverseLink.probe() -> AdbReverseLink()
+                    else -> null
+                }
+                if (link == null) continue
+                runOnUiThread {
+                    if (stop.get() || session !== s || isDestroyed) {
+                        link.close()
+                        return@runOnUiThread
+                    }
+                    RvLog.i("usb: nối lại sau ${SystemClock.elapsedRealtime() - t0} ms -> mở liên kết ${link.name}")
+                    relinkStop = null
+                    relinkThread = null
+                    relinkSession = null
+                    usbHost = acc?.let { UsbHostInfo(it.description ?: "", it.serial) } ?: usbHost
+                    s.attachLink(link)
+                }
+                return@Thread
+            }
+        }, "rv-usb-relink").also { it.isDaemon = true }
+        relinkThread = th
+        th.start()
+    }
+
     private fun endSession() {
         RvLog.i("endSession")
+        stopRelink()
         val s = session
         session = null
         // SessionController.release() tự gọi nativeDisconnect trên thread nền (không chặn UI thread).

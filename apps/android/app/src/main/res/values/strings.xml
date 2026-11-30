@@ -321,7 +321,7 @@
     <string name="bench_live">Nhiệt: %1$s | pin %2$d%% (%3$s °C) | màn hình %4$s Hz | ADPF %5$s</string>
     <string name="bench_min">%1$d phút</string>
     <string name="bench_sec">%1$d giây</string>
-    <string name="session_reconnecting">Mất kết nối — đang kết nối lại…</string>
+    <string name="session_reconnecting">Đang nối lại…</string>
     <string name="settings_usb_auto">Tự kết nối khi cắm USB</string>
     <string name="settings_usb_auto_hint">Cắm cáp là vào luôn, không cần bấm Kết nối</string>
     <string name="settings_debug_overlay">Lớp phủ gỡ lỗi trong phiên</string>
