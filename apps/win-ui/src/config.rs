@@ -98,8 +98,7 @@ pub struct Config {
     /// GDI name of the display to share (`\\.\DISPLAY1`); None = automatic (the laptop's own panel).
     pub monitor: Option<String>,
     pub autostart: bool,
-    /// Start sharing as soon as the app opens (after the driver/service auto-install), so plugging
-    /// the cable is enough.
+    /// Legacy toggle kept for config.json back-compat; the app now always starts the USB host on launch.
     pub auto_share: bool,
     pub minimize_to_tray: bool,
     /// The user declined the automatic virtual display driver install (UAC) once.
@@ -223,7 +222,7 @@ impl Config {
         // preferred display/FPS/mode at Windows boot (Winlogon) before user login.
         if let Some(shared) = rv_host_win::control::shared_data_dir() {
             let boot_cfg = rv_host_win::service_proto::ServiceBootConfig {
-                enabled: self.auto_share,
+                enabled: true, // the USB host always starts on launch / boot
                 args: self.host_args(),
             };
             let _ = boot_cfg.save_to(&shared.join("service_config.json"));

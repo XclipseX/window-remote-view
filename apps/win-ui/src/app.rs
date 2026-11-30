@@ -102,6 +102,9 @@ pub struct App {
     quality_debounce: QualityDebounce,
     /// Start sharing automatically once the driver/service auto-install is out of the way.
     pending_auto_share: bool,
+    /// The host was started while the driver/service install (UAC) was still running: restart it
+    /// once the install finishes so it picks up the virtual display / service.
+    started_during_install: bool,
     /// Launched with `--minimized` (autostart): minimize the window on the first frame.
     minimize_first_frame: bool,
 }
@@ -224,8 +227,16 @@ impl App {
         Self::setup_style(&cc.egui_ctx);
         let (tx, rx) = new_channel();
         let (upd_tx, upd_rx) = std::sync::mpsc::channel();
-        let cfg = Config::load();
-        let pending_auto_share = !demo && (cfg.auto_share || minimized);
+        let mut cfg = Config::load();
+        // Every launch starts the USB host right away: no opt-out and no leftover mode from the
+        // last session (Wi-Fi/LAN, ADB). `minimized` (autostart) behaves the same.
+        let _ = minimized;
+        cfg.auto_share = true;
+        if !demo {
+            cfg.mode = Mode::Usb;
+            cfg.save();
+        }
+        let pending_auto_share = !demo;
         let svc_present = driver::service_installed();
         let svc_repoint = crate::service::service_needs_repoint();
         let svc_needs_refresh = cfg!(windows) && svc_present && (svc_repoint || just_updated);
@@ -275,6 +286,7 @@ impl App {
             last_stats_log: None,
             quality_debounce: QualityDebounce::default(),
             pending_auto_share,
+            started_during_install: false,
             minimize_first_frame: minimized && !demo,
         };
         if !demo {
@@ -422,6 +434,11 @@ impl App {
                     self.stop();
                     self.restart_after_stop = true;
                 }
+                if std::mem::take(&mut self.started_during_install) && self.running && !self.svc_repair_restart {
+                    // The host started before the install finished: restart it to use the new driver/service.
+                    self.stop();
+                    self.restart_after_stop = true;
+                }
                 let _ = crate::update::cleanup_old();
                 self.log(LogLevel::Info, "Đã cài driver màn hình ảo và dịch vụ RemoteView".into());
                 self.driver_note = Some((true, "Đã cài driver màn hình ảo và dịch vụ RemoteView (xem được cả màn hình khóa).".into()));
@@ -443,18 +460,20 @@ impl App {
         }
     }
 
-    /// Zero-click start: runs once, when nothing else (driver / service install) is in progress.
+    /// Zero-click start on every launch (USB mode). Never waits for the driver/service install:
+    /// the UAC prompt may stay open for a long time, so the host starts immediately and the install
+    /// continues in parallel (the host is restarted afterwards, see `vdd_done`).
     fn try_auto_share(&mut self) {
-        if !self.pending_auto_share || self.running || self.vdd_busy || self.demo.is_some() {
+        if !self.pending_auto_share || self.running || self.demo.is_some() {
             return;
         }
-        // The user already said "no" to the UAC prompt: do not pop it up again on every launch.
-        let would_prompt = self.needs_vdd() && driver::vdd_bundled() && !rv_host_win::sudovda::driver_present();
         self.pending_auto_share = false;
-        if cfg!(windows) && self.cfg.vdd_auto_declined && would_prompt {
-            return;
-        }
-        self.log(LogLevel::Info, "Tự động bắt đầu chia sẻ khi mở ứng dụng".into());
+        // `new()` already launched any needed install; never let `start()` open a second UAC prompt
+        // (or skip starting because of one).
+        self.vdd_tried = true;
+        self.started_during_install = self.vdd_busy;
+        self.cfg.mode = Mode::Usb;
+        self.log(LogLevel::Info, "Tự động bắt đầu chia sẻ USB khi mở ứng dụng".into());
         self.start();
     }
 
@@ -1355,8 +1374,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             heading(ui, "Cài đặt");
             card(ui, |ui| {
-                ui.checkbox(&mut self.cfg.auto_share, "Tự bắt đầu chia sẻ khi mở ứng dụng")
-                    .on_hover_text("Cắm cáp USB là dùng được, không cần bấm \"Bắt đầu chia sẻ\".");
+                ui.label("Host USB tự khởi động mỗi khi mở ứng dụng; cắm cáp USB là dùng được, không cần bấm \"Bắt đầu chia sẻ\".");
             });
             card(ui, |ui| {
                 egui::CollapsingHeader::new(RichText::new("Nâng cao").strong()).default_open(false).show(ui, |ui| {
