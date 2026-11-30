@@ -1,0 +1,11 @@
+# GUI mới + dịch vụ cũ: "Tiến trình host dừng (mã ?)" lặp vô hạn
+- Triệu chứng: GUI ff9643e báo lỗi "Tiến trình host dừng (mã ?), tự khởi động lại sau 1s" liên tục; log dịch vụ: `argument not allowed: --idle-fps`.
+- Nguyên nhân gốc (xác nhận từ log): `RemoteViewSvc` trong Program Files vẫn là bản 417ee2b (trước `--idle-fps`). allow-list `validate_worker_args` của nó từ chối cờ lạ cho CẢ lần attach -> đóng pipe -> GUI thấy "host dừng" không có mã (pipe không có exit code). GUI chỉ gửi op `reinstall_driver` (mang build sha để dịch vụ tự cập nhật) SAU khi attach thành công, mà attach bị từ chối nên dịch vụ không bao giờ tự cập nhật. Sau 2 lần lỗi nhanh GUI mới chuyển sang tiến trình con (đã chạy được, nhưng mất màn hình khóa).
+- Lỗi phụ: `update::service_update` bỏ qua cập nhật khi release mới nhất != sha GUI (GUI cũ hơn release -> không bao giờ cập nhật). Banner "Có bản cập nhật" chỉ so sha khác nhau, có thể mời cài bản cũ hơn bản đang chạy.
+- Sửa:
+  - `engine::parse_args`: cờ lạ -> cảnh báo và bỏ qua (kèm giá trị theo sau), không chết.
+  - `service_proto::validate_worker_args`: cờ lạ/nguy hiểm bị bỏ (log warn) thay vì từ chối cả spawn; giá trị sai của cờ đã biết vẫn lỗi.
+  - GUI `host.rs`: bắt dòng lỗi cuối (status lỗi/log cảnh báo/stderr) và hiển thị thay cho "mã ?"; khi dịch vụ từ chối cờ -> thử lại ngay không có cờ đó (không tính lỗi nhanh), gửi op `reinstall_driver` kèm build để dịch vụ tự cập nhật; sau 90 s chưa cập nhật -> `ServiceOutdated` -> cài lại dịch vụ một lần (UAC). Sống >15 s thì thử lại đủ tham số.
+  - `update.rs`: dịch vụ cập nhật lên release mới nhất dù khác GUI; `check()` dùng GitHub compare API, release `behind/identical` -> UpToDate (không mời bản cũ hơn).
+- Việc còn lại: dịch vụ cũ chỉ tự cập nhật nếu release == sha GUI (code cũ), nên cập nhật GUI trước rồi mở lại.
+- Liên quan: [[decisions/ADR-0007-service-self-update]], [[sessions/2026-11-30]]

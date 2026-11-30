@@ -108,6 +108,9 @@ struct Args {
     otp: Option<String>,
     scan_all: bool,
     list: bool,
+    /// Unknown flags (and the value that followed) skipped instead of failing, so a newer GUI/service
+    /// never kills an older worker (and vice versa). Logged once logging is up.
+    ignored: Vec<String>,
 }
 
 /// Whether the engine's own parser accepts `argv` (used by the service to vet client requests).
@@ -136,10 +139,11 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         otp: None,
         scan_all: false,
         list: false,
+        ignored: Vec::new(),
     };
     let mut explicit_mode = false;
     let (mut saw_usb, mut saw_lan) = (false, false);
-    let mut it = argv.into_iter();
+    let mut it = argv.into_iter().peekable();
     while let Some(k) = it.next() {
         let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         match k.as_str() {
@@ -214,7 +218,16 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             "--scan-all" => a.scan_all = true,
             "--list" => a.list = true,
             "-h" | "--help" => return Err(String::new()),
-            o => return Err(format!("unknown argument {o}")),
+            o => {
+                // Forward compatibility: skip the unknown flag and, if the next token is not itself
+                // a flag, its value.
+                let mut skipped = o.to_string();
+                if o.starts_with('-') && it.peek().is_some_and(|n| !n.starts_with('-')) {
+                    skipped.push(' ');
+                    skipped.push_str(&it.next().unwrap_or_default());
+                }
+                a.ignored.push(skipped);
+            }
         }
     }
     // `--usb --lan` (in any order) = both transports at once.
@@ -2140,6 +2153,9 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         }
     };
     control::set_json_mode(a.json);
+    for ig in &a.ignored {
+        warn!("bỏ qua tham số không biết: {ig} (khác phiên bản giữa GUI/dịch vụ/host?)");
+    }
     let _timer = HighResTimerGuard::new();
     let dpi_line = crate::session_state::set_dpi_aware();
     if crate::session_state::running_as_system() {
@@ -2442,6 +2458,15 @@ fn create_vdd(_mode: DisplayMode, _primary: bool) -> std::result::Result<(crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_flags_are_ignored_with_their_value() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = parse_args(v(&["--usb", "--future-flag", "7", "--fps", "30", "--other"])).unwrap();
+        assert_eq!(a.fps, 30);
+        assert!(a.mode == Mode::Usb);
+        assert_eq!(a.ignored, vec!["--future-flag 7".to_string(), "--other".to_string()]);
+    }
 
     #[test]
     fn usb_plus_lan_selects_both_transports() {

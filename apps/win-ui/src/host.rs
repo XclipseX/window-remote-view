@@ -20,7 +20,8 @@ pub enum UiMsg {
     Vdd((crate::driver::DriverResult, bool)),
     Event(HostEvent),
     /// Process ended. `restart_in` is Some when an auto-restart is scheduled.
-    Exited { code: Option<i32>, restart_in: Option<Duration> },
+    /// `detail` = the engine's / service's last error line (shown instead of an unknown exit code).
+    Exited { code: Option<i32>, detail: Option<String>, restart_in: Option<Duration> },
     SpawnFailed(String),
     Stopped,
     /// Device scan done by the GUI itself while no host engine is running.
@@ -31,6 +32,38 @@ pub enum UiMsg {
     /// (service wedged / stale binary). The supervisor falls back to a child process; the UI
     /// should repair the service (one UAC prompt).
     ServiceUnresponsive,
+    /// The attached service is an older build that rejects flags this GUI sends and did not update
+    /// itself: the UI should reinstall/update the service once (one UAC prompt).
+    ServiceOutdated,
+}
+
+/// `Some(flag)` when `msg` is the service's / engine's rejection of an unknown argument.
+fn rejected_flag(msg: &str) -> Option<String> {
+    for key in ["argument not allowed: ", "unknown argument "] {
+        if let Some(i) = msg.find(key) {
+            let f = msg[i + key.len()..].split_whitespace().next()?;
+            if f.starts_with('-') {
+                return Some(f.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `args` without each flag in `drop` and the value that follows it (if it is not a flag).
+fn strip_flags(args: &[String], drop: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        if drop.contains(a) {
+            if it.peek().is_some_and(|n| !n.starts_with('-')) {
+                it.next();
+            }
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
 }
 
 /// How long an attached service may stay completely silent before the GUI gives up on it.
@@ -273,9 +306,16 @@ fn supervise(
     // fall back to the plain child process for the rest of this run so sharing still works.
     let mut svc_quick_fails = 0u32;
     let mut allow_service = true;
+    // Flags an older service refused (version skew): retried without them, and the service is asked
+    // to self-update (op reinstall_driver carries our build sha) so the next attach is complete.
+    let mut stripped: Vec<String> = Vec::new();
+    let mut op_sent = false;
+    let mut outdated_reported = false;
     while !stop.load(Ordering::SeqCst) {
         let started = Instant::now();
-        let (mut link, transport) = match open_link(&exe, &args, allow_service, &stop) {
+        let eff_args = if stripped.is_empty() { args.clone() } else { strip_flags(&args, &stripped) };
+        let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (mut link, transport) = match open_link(&exe, &eff_args, allow_service, &stop) {
             Ok(l) => l,
             Err(e) => {
                 if stop.load(Ordering::SeqCst) {
@@ -292,17 +332,41 @@ fn supervise(
         }
         if let Ok(mut g) = stdin_slot.lock() {
             *g = Some(link.stdin);
+            if !stripped.is_empty() && !op_sent && matches!(link.end, LinkEnd::Pipe { .. }) {
+                op_sent = true;
+                if let Some(w) = g.as_mut() {
+                    let _ = w.write_all(rv_host_win::service_proto::reinstall_driver_line(crate::update::BUILD_SHA).as_bytes());
+                    let _ = w.flush();
+                }
+                send(UiMsg::Event(HostEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!(
+                        "host: dịch vụ RemoteView là bản cũ (không nhận {}); chạy tạm không dùng tham số này và yêu cầu dịch vụ tự cập nhật",
+                        stripped.join(", ")
+                    ),
+                }));
+            }
         }
         let mut readers = Vec::new();
         let got_event = Arc::new(AtomicBool::new(false));
         {
-            let (tx, rp, ge) = (tx.clone(), repaint.clone(), got_event.clone());
+            let (tx, rp, ge, le) = (tx.clone(), repaint.clone(), got_event.clone(), last_err.clone());
             let out = link.stdout;
             readers.push(thread::spawn(move || {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
                     ge.store(true, Ordering::SeqCst);
                     let msg = match parse_event(&line) {
-                        Some(ev) => UiMsg::Event(ev),
+                        Some(ev) => {
+                            let err = match &ev {
+                                HostEvent::Status(s) if s.state == crate::control::State::Error => s.message.clone(),
+                                HostEvent::Log { level: LogLevel::Warn | LogLevel::Error, msg } => Some(msg.clone()),
+                                _ => None,
+                            };
+                            if let (Some(e), Ok(mut g)) = (err, le.lock()) {
+                                *g = Some(e);
+                            }
+                            UiMsg::Event(ev)
+                        }
                         None if !line.trim().is_empty() => UiMsg::Event(HostEvent::Log {
                             level: LogLevel::Info,
                             msg: line,
@@ -315,9 +379,14 @@ fn supervise(
             }));
         }
         if let Some(err) = link.stderr.take() {
-            let (tx, rp) = (tx.clone(), repaint.clone());
+            let (tx, rp, le) = (tx.clone(), repaint.clone(), last_err.clone());
             readers.push(thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() && !line.starts_with("Usage") {
+                        if let Ok(mut g) = le.lock() {
+                            *g = Some(line.clone());
+                        }
+                    }
                     let _ = tx.send(UiMsg::Event(HostEvent::Log { level: LogLevel::Warn, msg: line }));
                     rp();
                 }
@@ -340,6 +409,15 @@ fn supervise(
                 // forever (service supervisor wedged, worker never spawned).
                 service_silent = true;
                 break link.end.kill();
+            }
+            if !stripped.is_empty()
+                && !outdated_reported
+                && matches!(link.end, LinkEnd::Pipe { .. })
+                && started.elapsed() > Duration::from_secs(90)
+            {
+                // The service did not update itself in time: ask the UI for the one-time UAC repair.
+                outdated_reported = true;
+                send(UiMsg::ServiceOutdated);
             }
             if stop.load(Ordering::SeqCst) {
                 if detach_only.load(Ordering::SeqCst) && matches!(link.end, LinkEnd::Pipe { .. }) {
@@ -395,9 +473,25 @@ fn supervise(
             thread::sleep(Duration::from_millis(300));
             continue;
         }
+        let detail = last_err.lock().ok().and_then(|g| g.clone());
+        if matches!(link.end, LinkEnd::Pipe { .. }) && allow_service && started.elapsed() <= Duration::from_secs(15) {
+            if let Some(flag) = detail.as_deref().and_then(rejected_flag) {
+                if !stripped.contains(&flag) && stripped.len() < 8 {
+                    // Version skew: retry at once without the flag (no backoff, not a "quick fail").
+                    stripped.push(flag);
+                    op_sent = false;
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
+        }
         if started.elapsed() > Duration::from_secs(15) {
             backoff = Duration::from_secs(1);
             svc_quick_fails = 0;
+            // Lived long enough (e.g. the service restarted after self-update): try full args again.
+            stripped.clear();
+            op_sent = false;
+            outdated_reported = false;
         } else if allow_service && matches!(link.end, LinkEnd::Pipe { .. }) {
             svc_quick_fails += 1;
             if svc_quick_fails >= 2 {
@@ -408,7 +502,7 @@ fn supervise(
                 }));
             }
         }
-        send(UiMsg::Exited { code, restart_in: Some(backoff) });
+        send(UiMsg::Exited { code, detail, restart_in: Some(backoff) });
         // interruptible sleep
         let until = Instant::now() + backoff;
         while Instant::now() < until && !stop.load(Ordering::SeqCst) {

@@ -64,9 +64,11 @@ pub fn validate_worker_args(args: &[String]) -> Result<Vec<String>, String> {
     if args.len() > 40 {
         return Err("too many arguments".into());
     }
-    let mut it = args.iter();
+    let mut kept: Vec<String> = Vec::with_capacity(args.len() + 1);
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
         if FLAGS.contains(&a.as_str()) {
+            kept.push(a.clone());
             continue;
         }
         if VALUE_FLAGS.contains(&a.as_str()) {
@@ -74,16 +76,29 @@ pub fn validate_worker_args(args: &[String]) -> Result<Vec<String>, String> {
             if !value_ok(a, v) {
                 return Err(format!("bad value for {a}"));
             }
+            kept.push(a.clone());
+            kept.push(v.clone());
             continue;
         }
-        return Err(format!("argument not allowed: {}", a.chars().take(40).collect::<String>()));
+        // Unknown / not allowed (newer GUI flag, or a dangerous one such as --host-path): drop it
+        // and a value that follows instead of rejecting the whole spawn, so version skew between
+        // GUI and service never leaves the user without a worker. Nothing dropped ever reaches the engine.
+        let mut dropped: String = a.chars().take(40).collect();
+        if a.starts_with('-') && it.peek().is_some_and(|n| !n.starts_with('-')) {
+            it.next();
+            dropped.push_str(" <giá trị>");
+        }
+        rv_host_win_log_warn(&format!("argument not allowed, bỏ qua: {dropped}"));
     }
-    let mut out = args.to_vec();
-    if !out.iter().any(|a| a == "--json-status") {
-        out.push("--json-status".into());
+    if !kept.iter().any(|a| a == "--json-status") {
+        kept.push("--json-status".into());
     }
-    crate::engine::check_args(&out)?;
-    Ok(out)
+    crate::engine::check_args(&kept)?;
+    Ok(kept)
+}
+
+fn rv_host_win_log_warn(msg: &str) {
+    crate::logfile::write_line("warn", &format!("service: {msg}"));
 }
 
 /// The client's first line (legacy spawn — restarts worker if args differ or stopped).
@@ -494,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dangerous_or_unknown() {
+    fn drops_dangerous_or_unknown_flags() {
         for bad in [
             v(&["--host-path", r"C:\evil.exe"]),
             v(&["--host-worker"]),
@@ -503,6 +518,17 @@ mod tests {
             v(&["--scan-all"]),
             v(&["-h"]),
             v(&[r"C:\Windows\System32\cmd.exe"]),
+            v(&["--output", "1"]),
+            v(&["--future-flag", "9"]),
+        ] {
+            assert_eq!(validate_worker_args(&bad).unwrap(), v(&["--json-status"]), "should drop {bad:?}");
+        }
+        assert_eq!(validate_worker_args(&v(&["--usb", "--future", "x", "--fps", "30"])).unwrap(), v(&["--usb", "--fps", "30", "--json-status"]));
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        for bad in [
             v(&["--monitor", r"C:\x"]),
             v(&["--monitor", r"\\.\..\evil"]),
             v(&["--monitor"]),
@@ -512,7 +538,6 @@ mod tests {
             v(&["--codec", "x264"]),
             v(&["--display", "../etc"]),
             v(&["--mode", "1920x1080;calc"]),
-            v(&["--output", "1"]),
         ] {
             assert!(validate_worker_args(&bad).is_err(), "should reject {bad:?}");
         }

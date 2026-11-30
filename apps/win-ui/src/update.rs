@@ -138,11 +138,31 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+pub const COMPARE_URL: &str = "https://api.github.com/repos/XclipseX/window-remote-view/compare";
+
+/// Relation of `remote` to `local` by git ancestry (`ahead`, `behind`, `identical`, `diverged`).
+/// `None` when GitHub cannot tell (offline, rate limit, unknown commit).
+fn compare_status(local: &str, remote: &str) -> Option<String> {
+    let url = format!("{COMPARE_URL}/{local}...{remote}?per_page=1");
+    let mut r = agent().get(&url).header("Accept", "application/vnd.github+json").call().ok()?;
+    let v = r.body_mut().read_json::<serde_json::Value>().ok()?;
+    v["status"].as_str().map(str::to_string)
+}
+
+/// A different sha is only an update when the release is really AHEAD of `local`: never offer
+/// (or install) an older build than the one that is running.
+fn release_is_ahead(local: &str, remote: &str) -> bool {
+    !matches!(compare_status(local, remote).as_deref(), Some("behind" | "identical"))
+}
+
 pub fn check() -> CheckResult {
     let resp = agent().get(API_URL).header("Accept", "application/vnd.github+json").call();
     match resp {
         Ok(mut r) => match r.body_mut().read_json::<serde_json::Value>() {
-            Ok(v) => evaluate(BUILD_SHA, &v),
+            Ok(v) => match evaluate(BUILD_SHA, &v) {
+                CheckResult::Available(i) if !release_is_ahead(BUILD_SHA, &i.sha) => CheckResult::UpToDate,
+                other => other,
+            },
             Err(e) => CheckResult::Failed(e.to_string()),
         },
         Err(ureq::Error::StatusCode(404 | 401 | 403)) => CheckResult::Inaccessible,
@@ -225,8 +245,8 @@ pub enum SvcUpdate {
 
 /// Runs in the SYSTEM service. Never copies anything from a user-writable folder: the new exe comes
 /// from the GitHub `latest-build` release and must match its SHA-256. `gui_sha` = commit sha the
-/// attached GUI reported; `Some` requires the latest release to be exactly that build, `None`
-/// (periodic check) accepts the latest release.
+/// attached GUI reported; if the service already is that build nothing happens, otherwise (and for
+/// the periodic check, `None`) it updates to the latest release when that is ahead of the service.
 pub fn service_update(svc_exe: &Path, gui_sha: Option<&str>) -> Result<SvcUpdate, String> {
     if BUILD_SHA == "dev" {
         return Ok(SvcUpdate::Skipped("bản dev không tự cập nhật".into()));
@@ -242,11 +262,8 @@ pub fn service_update(svc_exe: &Path, gui_sha: Option<&str>) -> Result<SvcUpdate
         CheckResult::Failed(e) => return Err(e),
         CheckResult::Available(i) => i,
     };
-    if let Some(g) = gui_sha {
-        if !sha_matches(&info.sha, g) {
-            return Ok(SvcUpdate::Skipped(format!("release mới nhất ({}) không khớp bản GUI ({g}), bỏ qua", &info.sha[..info.sha.len().min(7)])));
-        }
-    }
+    // The release may be newer than the GUI that asked (CI kept building): that is fine, the service
+    // just must never go backwards (`check()` already returns UpToDate for an older/equal release).
     let new = svc_exe.with_file_name(SVC_NEW_NAME);
     fetch_verified(&info, &new)?;
     swap_files(svc_exe, &new)?;

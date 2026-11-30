@@ -850,10 +850,15 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 UiMsg::Event(e) => self.handle_event(e),
-                UiMsg::Exited { code, restart_in } => {
+                UiMsg::Exited { code, detail, restart_in } => {
+                    let why = match (code, detail) {
+                        (Some(c), Some(d)) => format!("mã {c}: {d}"),
+                        (Some(c), None) => format!("mã {c}"),
+                        (None, Some(d)) => d,
+                        (None, None) => "không rõ nguyên nhân (không có mã thoát/lỗi từ host)".to_string(),
+                    };
                     let msg = format!(
-                        "Tiến trình host dừng (mã {}){}",
-                        code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                        "Tiến trình host dừng ({why}){}",
                         restart_in.map(|d| format!(", tự khởi động lại sau {}s", d.as_secs())).unwrap_or_default()
                     );
                     self.log(LogLevel::Error, msg.clone());
@@ -888,6 +893,14 @@ impl App {
                 }
                 UiMsg::Driver { vid, pid, result } => self.driver_done(vid, pid, result),
                 UiMsg::Vdd(result) => self.vdd_done(result),
+                UiMsg::ServiceOutdated => {
+                    self.log(LogLevel::Warn, "Dịch vụ RemoteView là bản cũ và chưa tự cập nhật; đang cài lại dịch vụ (một hộp thoại UAC)".into());
+                    if cfg!(windows) && !self.svc_auto_repaired && !self.vdd_busy && self.svc_present {
+                        self.svc_auto_repaired = true;
+                        self.svc_repair_restart = true;
+                        self.install_service();
+                    }
+                }
                 UiMsg::ServiceUnresponsive => {
                     self.log(LogLevel::Warn, "Dịch vụ RemoteView không phản hồi; đang tự sửa dịch vụ (một hộp thoại UAC) và chạy tạm bằng tiến trình con".into());
                     // Once per GUI run: no UAC loop if the repair does not help.
