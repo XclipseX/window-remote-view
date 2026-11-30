@@ -401,8 +401,78 @@ pub fn swap_files(cur: &Path, new_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Flag the relaunched exe is started with; the value is the old process id.
+pub const AFTER_UPDATE_FLAG: &str = "--after-update";
+
+/// Start the replaced exe detached from this process (own process group, no console, outside
+/// any job object that would kill it when we exit). The new instance gets `--after-update <pid>`
+/// so it waits for this process (and its single-instance mutex) to go away.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
-    std::process::Command::new(exe).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let pid = std::process::id().to_string();
+    let dir = exe.parent().map(|p| p.to_path_buf());
+    let build = |flags: u32| {
+        let mut c = std::process::Command::new(exe);
+        c.arg(AFTER_UPDATE_FLAG).arg(&pid);
+        if let Some(d) = &dir {
+            c.current_dir(d);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(flags);
+        }
+        let _ = flags;
+        c
+    };
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+    let full = 0x0000_0008 | 0x0000_0200 | 0x0100_0000;
+    let basic = 0x0000_0008 | 0x0000_0200;
+    let res = build(full).spawn().or_else(|e| {
+        rv_host_win::logfile::write_line("warn", &format!("update: relaunch có breakaway lỗi ({e}), thử lại không breakaway"));
+        build(basic).spawn()
+    });
+    match res {
+        Ok(c) => {
+            rv_host_win::logfile::write_line("info", &format!("update: đã spawn bản mới {} (pid {})", exe.display(), c.id()));
+            Ok(())
+        }
+        Err(e) => {
+            rv_host_win::logfile::write_line("error", &format!("update: relaunch thất bại: {e}"));
+            Err(e.to_string())
+        }
+    }
+}
+
+/// `--after-update <old_pid>` handling at startup of the new instance: wait (max 10 s) until the
+/// old process has exited. Returns `true` if the flag was present.
+pub fn wait_for_old_process() -> bool {
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == AFTER_UPDATE_FLAG {
+            if let Some(pid) = it.next().and_then(|v| v.parse::<u32>().ok()) {
+                wait_pid_exit(pid, std::time::Duration::from_secs(10));
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn wait_pid_exit(pid: u32, max: std::time::Duration) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(h, max.as_millis() as u32);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_pid_exit(_pid: u32, max: std::time::Duration) {
+    let _ = max;
 }
 
 /// Delete the leftover `RemoteView.old.exe` from a previous self-update.

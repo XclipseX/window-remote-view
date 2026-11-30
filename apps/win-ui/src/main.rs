@@ -34,12 +34,27 @@ fn main() -> eframe::Result {
     }
     // Prevent launching two GUI instances simultaneously (which would race on USB/SudoVDA/pipe).
     // If another GUI is already open (e.g. minimized to tray), bring it to the foreground and exit.
-    let _single_instance = match acquire_gui_single_instance() {
+    // After a self-update the old process may still hold the mutex: wait for it, then retry.
+    let after_update = update::wait_for_old_process();
+    let mut _single_instance = acquire_gui_single_instance(!after_update);
+    if after_update {
+        for _ in 0..50 {
+            if _single_instance.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            _single_instance = acquire_gui_single_instance(false);
+        }
+    }
+    let _single_instance = match _single_instance {
         Some(g) => g,
         None => std::process::exit(0),
     };
     let dpi_info = rv_host_win::session_state::set_dpi_aware();
     init_logging(&dpi_info);
+    if after_update {
+        rv_host_win::logfile::write_line("info", "update: khởi động lại bản mới OK");
+    }
     let just_updated = update::cleanup_old();
     let demo = std::env::args().any(|a| a == "--demo");
     // Written by the "Tự chạy cùng Windows" registry entry: start minimized and share right away.
@@ -74,7 +89,7 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-fn acquire_gui_single_instance() -> Option<SingleInstanceGuard> {
+fn acquire_gui_single_instance(focus_existing: bool) -> Option<SingleInstanceGuard> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -85,6 +100,10 @@ fn acquire_gui_single_instance() -> Option<SingleInstanceGuard> {
             return Some(SingleInstanceGuard(windows::Win32::Foundation::HANDLE::default()));
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !focus_existing {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                return None;
+            }
             let title: Vec<u16> = "RemoteView\0".encode_utf16().collect();
             if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
                 if !hwnd.0.is_null() {
@@ -103,7 +122,7 @@ fn acquire_gui_single_instance() -> Option<SingleInstanceGuard> {
 struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
-fn acquire_gui_single_instance() -> Option<SingleInstanceGuard> {
+fn acquire_gui_single_instance(_focus_existing: bool) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 
