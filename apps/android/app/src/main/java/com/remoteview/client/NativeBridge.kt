@@ -53,6 +53,8 @@ object NativeBridge {
     const val STATE_STREAM_CONFIG = 11
     /** Host yêu cầu client gửi file log mới nhất lên máy tính. */
     const val STATE_LOG_REQUEST = 12
+    /** Ô nhập chữ trên Windows nhận/mất focus; message = "<active> <x> <y> <w> <h> <password>" (0..65535). */
+    const val STATE_TEXT_FOCUS = 13
 
     @Volatile var callbacks: Callbacks? = null
 
@@ -107,6 +109,8 @@ object NativeBridge {
         inRange: Boolean, inContact: Boolean, barrel: Boolean, eraser: Boolean,
     )
     external fun nativeSendSas(handle: Long)
+    /** Yêu cầu host mở/đóng bàn phím cảm ứng Windows (TabTip/osk). */
+    external fun nativeShowWindowsKeyboard(handle: Long, show: Boolean)
     /**
      * Cảm ứng đa điểm (không phải chuột). x,y tuyệt đối chuẩn hóa 0..65535; phase theo
      * [com.remoteview.client.input.TouchPhase] ordinal (DOWN, MOVE, UP, CANCEL); pressure 0..1024.

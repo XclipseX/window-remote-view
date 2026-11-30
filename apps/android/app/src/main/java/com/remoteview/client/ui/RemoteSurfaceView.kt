@@ -119,6 +119,20 @@ class RemoteSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         onZoomChanged?.invoke(zoom, equivPivotX, equivPivotY)
     }
 
+    /** Hiện bàn phím hệ thống (IME) cho view này. */
+    fun showSoftKeyboard() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        requestFocus()
+        imeVisibleFallback = imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        if (!imeVisibleFallback) post { imm.showSoftInput(this, InputMethodManager.SHOW_FORCED) }
+    }
+
+    fun hideSoftKeyboard() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        windowToken?.let { imm.hideSoftInputFromWindow(it, 0) }
+        imeVisibleFallback = false
+    }
+
     fun toggleSoftKeyboard() {
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
         val isVisible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

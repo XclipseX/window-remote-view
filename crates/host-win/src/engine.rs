@@ -1172,6 +1172,18 @@ fn session_monitor_thread(
 
 /// Polls the mouse cursor and forwards shape / position changes.
 fn cursor_thread(sh: Arc<Shared>, tx: Sender<CursorUpdate>) {
+    {
+        // Text-input focus detector (own COM STA thread); shares the cursor channel.
+        let (sh2, tx2) = (sh.clone(), tx.clone());
+        std::thread::spawn(move || {
+            crate::textfocus::run(
+                || sh2.stop.load(Ordering::Relaxed),
+                || sh2.ready.load(Ordering::Relaxed),
+                || sh2.cap_rect.lock().map(|g| *g).unwrap_or_default(),
+                tx2,
+            )
+        });
+    }
     let mut tracker = CursorTracker::new();
     let mut last_rect = crate::Rect::default();
     let mut scale = 1.0f64;
@@ -1961,6 +1973,9 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         save_android_log(&done);
                     }
                 }
+                HostSessionEvent::Control(ControlMessage::ShowWindowsKeyboard { show }) => {
+                    std::thread::spawn(move || crate::textfocus::set_windows_keyboard(show));
+                }
                 HostSessionEvent::Control(_) => {}
             }
         }
@@ -2030,6 +2045,9 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
             let msg = match u {
                 CursorUpdate::Shape { w, h, hot_x, hot_y, rgba } => ControlMessage::CursorShape { w, h, hot_x, hot_y, rgba },
                 CursorUpdate::Pos { x, y, visible } => ControlMessage::CursorPos { x, y, visible },
+                CursorUpdate::TextFocus { active, x, y, w, h, password } => {
+                    ControlMessage::TextInputFocus { active, x, y, w, h, password }
+                }
             };
             let _ = session.send_control(msg);
         }

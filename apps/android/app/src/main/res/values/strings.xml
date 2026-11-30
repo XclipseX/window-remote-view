@@ -386,6 +386,16 @@
     <string name="settings_cat_decode_sub">Phần cứng, AV1, hiển thị trực tiếp</string>
     <string name="settings_cat_input">Nhập liệu và âm thanh</string>
     <string name="settings_cat_input_sub">Bàn phím, cảm ứng, âm thanh</string>
+    <string name="settings_cat_keyboard">Bàn phím</string>
+    <string name="settings_cat_keyboard_sub">Tự bật khi chạm ô nhập chữ, loại bàn phím</string>
+    <string name="settings_kb_auto">Tự bật khi chạm vào ô nhập chữ</string>
+    <string name="settings_kb_auto_hint">Khi bạn chạm vào ô nhập chữ trên Windows, bàn phím tự hiện trên thiết bị này</string>
+    <string name="settings_kb_mode">Loại bàn phím</string>
+    <string name="settings_kb_mode_hint">Chọn bàn phím hiện ra khi nhập chữ</string>
+    <string name="kb_mode_system">Tự động: bàn phím hệ thống + thanh phím đặc biệt</string>
+    <string name="kb_mode_custom">Bàn phím RemoteView</string>
+    <string name="kb_mode_windows">Bàn phím Windows</string>
+    <string name="kb_mode_off">Tắt tự bật</string>
     <string name="settings_cat_usb">Kết nối USB</string>
     <string name="settings_cat_usb_sub">Tự kết nối, thanh phím</string>
     <string name="settings_cat_debug">Gỡ lỗi</string>

@@ -19,6 +19,9 @@ class KeyboardBridge(internal val sink: InputSink) {
 
     @Volatile var rawTyping: Boolean = false
 
+    /** Modifier dính của bàn phím RemoteView; khi Ctrl/Alt/Win đang giữ, chữ từ IME được gửi dạng phím để thành tổ hợp. */
+    @Volatile var mods: StickyModifiers? = null
+
     // ---------------------------------------------------------------- phím vật lý / ảo dạng KeyEvent
 
     /** @return true nếu đã tiêu thụ sự kiện (đã gửi sang host). */
@@ -56,6 +59,15 @@ class KeyboardBridge(internal val sink: InputSink) {
     /** Gửi văn bản: Unicode (mặc định) hoặc chuỗi phím nếu [rawTyping]. */
     fun emitText(s: String) {
         if (s.isEmpty()) return
+        val m = mods
+        if (m != null && m.chordActive()) {
+            val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(s.toCharArray())
+            if (events != null && events.all { ScanCodeMap.fromAndroidKeyCode(it.keyCode) != null }) {
+                events.forEach { onKeyEvent(it) }
+                m.onKeySent()
+                return
+            }
+        }
         if (rawTyping) {
             val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(s.toCharArray())
             if (events != null && events.all { ScanCodeMap.fromAndroidKeyCode(it.keyCode) != null }) {

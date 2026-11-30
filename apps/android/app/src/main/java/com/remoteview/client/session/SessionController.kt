@@ -22,7 +22,12 @@ import com.remoteview.client.decoder.LowLatencyDecoder
 import com.remoteview.client.decoder.MimeTypes
 import com.remoteview.client.decoder.StallWatchdog
 import com.remoteview.client.input.DirectTouchMapper
+import com.remoteview.client.input.KbPanel
 import com.remoteview.client.input.KeyboardBridge
+import com.remoteview.client.input.KeyboardMode
+import com.remoteview.client.input.RemoteInput
+import com.remoteview.client.input.StickyModifiers
+import com.remoteview.client.input.TextFocusState
 import com.remoteview.client.input.PointerCaptureController
 import com.remoteview.client.input.StylusMapper
 import com.remoteview.client.input.TouchGestureMapper
@@ -57,7 +62,9 @@ class SessionController(
     @Volatile var lossPercent: Float = 0f
 
     private val sink = NativeInputSink { nativeHandle }
-    val keyboard = KeyboardBridge(sink).also { it.rawTyping = settings.rawTyping }
+    /** Modifier dính (Ctrl/Alt/Shift/Win) dùng chung cho thanh phím đặc biệt và bàn phím RemoteView. */
+    val mods = StickyModifiers { sc, down -> sink.send(RemoteInput.Key(sc.code, sc.extended, down)) }
+    val keyboard = KeyboardBridge(sink).also { it.rawTyping = settings.rawTyping; it.mods = mods }
     private val stylus = StylusMapper(sink)
     private val touch = TouchGestureMapper(
         activity, sink, settings.touchMode,
@@ -498,7 +505,72 @@ class SessionController(
         }
     }
 
-    fun toggleSoftKeyboard() { view?.toggleSoftKeyboard() }
+    // ---------------------------------------------------------------- bàn phím tự bật
+
+    private val _textFocus = MutableStateFlow(TextFocusState())
+    /** Ô nhập chữ đang focus trên host (để cuộn khung hình khỏi bị bàn phím che). */
+    val textFocus: StateFlow<TextFocusState> = _textFocus
+
+    private val _kbPanel = MutableStateFlow(KbPanel.NONE)
+    /** Panel bàn phím trong app đang hiện (SYSTEM = IME hệ thống + thanh phím đặc biệt). */
+    val kbPanel: StateFlow<KbPanel> = _kbPanel
+
+    /** true nếu bàn phím hiện hiện tại do host tự bật (chỉ khi đó mới tự ẩn). */
+    private var kbAutoShown = false
+    private var oskShown = false
+
+    private fun kbModeForShow(): KeyboardMode =
+        if (settings.keyboardMode == KeyboardMode.OFF) KeyboardMode.SYSTEM_PLUS_BAR else settings.keyboardMode
+
+    /** Host báo ô nhập chữ đổi focus (main thread). Mật khẩu: vẫn bật bàn phím (Winlogon/UAC). */
+    private fun onTextFocus(f: TextFocusState) {
+        _textFocus.value = f
+        if (f.active) {
+            if (settings.autoKeyboard && settings.keyboardMode != KeyboardMode.OFF && !keyboardShown()) {
+                showKeyboard(settings.keyboardMode, auto = true)
+            }
+        } else if (kbAutoShown) {
+            hideKeyboard()
+        }
+    }
+
+    private fun keyboardShown(): Boolean = _kbPanel.value != KbPanel.NONE || oskShown
+
+    fun showKeyboard(mode: KeyboardMode, auto: Boolean) {
+        kbAutoShown = auto
+        when (mode) {
+            KeyboardMode.CUSTOM -> {
+                view?.hideSoftKeyboard()
+                _kbPanel.value = KbPanel.CUSTOM
+            }
+            KeyboardMode.WINDOWS_OSK -> {
+                val h = nativeHandle
+                if (NativeBridge.available && h != 0L) NativeBridge.nativeShowWindowsKeyboard(h, true)
+                oskShown = true
+            }
+            else -> {
+                _kbPanel.value = KbPanel.SYSTEM
+                view?.showSoftKeyboard()
+            }
+        }
+    }
+
+    fun hideKeyboard() {
+        kbAutoShown = false
+        if (_kbPanel.value == KbPanel.SYSTEM) view?.hideSoftKeyboard()
+        _kbPanel.value = KbPanel.NONE
+        if (oskShown) {
+            oskShown = false
+            val h = nativeHandle
+            if (NativeBridge.available && h != 0L) NativeBridge.nativeShowWindowsKeyboard(h, false)
+        }
+        mods.releaseAll()
+    }
+
+    /** Nút bàn phím thủ công trong lớp phủ phiên. */
+    fun toggleSoftKeyboard() {
+        if (keyboardShown()) hideKeyboard() else showKeyboard(kbModeForShow(), auto = false)
+    }
 
     fun onWindowFocusChanged(hasFocus: Boolean) = capture?.onWindowFocusChanged(hasFocus)
 
@@ -690,6 +762,7 @@ class SessionController(
                     old.width == cfg.width && old.height == cfg.height && old.fps == cfg.fps
                 if (!same) startVideo(s) // mime/kích thước/fps đổi (hoặc decoder chưa đúng cấu hình): dựng lại
             }
+            NativeBridge.STATE_TEXT_FOCUS -> TextFocusState.parse(message)?.let { onTextFocus(it) }
             NativeBridge.STATE_LOG_REQUEST -> {
                 val h = nativeHandle
                 val now = SystemClock.elapsedRealtime()
@@ -742,6 +815,7 @@ class SessionController(
     fun release() {
         released = true
         established = false
+        mods.releaseAll()
         mainHandler.removeCallbacksAndMessages(null)
         onSurfaceDestroyed()
         audio?.stop(); audio = null

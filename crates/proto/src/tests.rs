@@ -249,6 +249,10 @@ fn all_controls() -> Vec<ControlMessage> {
         ControlMessage::Ping { ts_us: 0x0102_0304_0506_0708 },
         ControlMessage::Pong { ts_us: u64::MAX },
         ControlMessage::RequestLog,
+        ControlMessage::TextInputFocus { active: true, x: 100, y: 65535, w: 3000, h: 40, password: false },
+        ControlMessage::TextInputFocus { active: false, x: 0, y: 0, w: 0, h: 0, password: true },
+        ControlMessage::ShowWindowsKeyboard { show: true },
+        ControlMessage::ShowWindowsKeyboard { show: false },
     ]
 }
 
@@ -262,6 +266,13 @@ fn control_roundtrip() {
     assert_eq!(op_code::PING, 0x0F);
     assert_eq!(op_code::PONG, 0x10);
     assert_eq!(op_code::REQUEST_LOG, 0x11);
+    assert_eq!(op_code::TEXT_INPUT_FOCUS, 0x12);
+    assert_eq!(op_code::SHOW_WINDOWS_KEYBOARD, 0x13);
+    let mut f = Vec::new();
+    ControlMessage::TextInputFocus { active: true, x: 0x0102, y: 0x0304, w: 0x0506, h: 0x0708, password: true }
+        .encode_payload(&mut f)
+        .unwrap();
+    assert_eq!(f, [1, 1, 2, 3, 4, 5, 6, 7, 8, 1]);
     let mut b = Vec::new();
     ControlMessage::Ping { ts_us: 0x0102_0304_0506_0708 }.encode_payload(&mut b).unwrap();
     assert_eq!(b, [1, 2, 3, 4, 5, 6, 7, 8]);
@@ -322,6 +333,11 @@ fn control_rejections() {
         ControlMessage::decode_payload(op_code::REQUEST_LOG, &[0]),
         Err(ProtoError::LengthMismatch { .. })
     ));
+    assert!(ControlMessage::decode_payload(op_code::TEXT_INPUT_FOCUS, &[1, 0, 0]).is_err());
+    assert!(ControlMessage::decode_payload(op_code::TEXT_INPUT_FOCUS, &[0; 11]).is_err());
+    assert!(ControlMessage::decode_payload(op_code::TEXT_INPUT_FOCUS, &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    assert!(ControlMessage::decode_payload(op_code::SHOW_WINDOWS_KEYBOARD, &[]).is_err());
+    assert!(ControlMessage::decode_payload(op_code::SHOW_WINDOWS_KEYBOARD, &[1, 1]).is_err());
     assert_eq!(
         ControlMessage::decode_payload(op_code::CLIPBOARD_SYNC, &[0xC0]),
         Err(ProtoError::InvalidUtf8)

@@ -391,6 +391,17 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeRequestKeyF
     send_cmd(handle, Command::Control(ControlMessage::RequestIdr));
 }
 
+/// Asks the host to show/hide the Windows touch keyboard (`ShowWindowsKeyboard`).
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeShowWindowsKeyboard<'l>(
+    _env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    show: jboolean,
+) {
+    send_cmd(handle, Command::Control(ControlMessage::ShowWindowsKeyboard { show: show != 0 }));
+}
+
 /// Uploads a log file to the host (`LogChunk` control messages, saved there as
 /// `android-<name>.log`). Returns false when the session handle is unknown.
 #[no_mangle]

@@ -16,6 +16,7 @@ updated: 2026-11-30
 - [[decisions/ADR-0006-always-on-boot-daemon]] – `RemoteViewSvc` tự chạy ngay từ Winlogon lúc boot, `%ProgramData%` dùng chung, bền bỉ chuyển desktop/sleep-wake, Android tự attach & reconnect tức thì
 - [[decisions/ADR-0007-service-self-update]] – dịch vụ SYSTEM tự cài lại SudoVDA và tự cập nhật từ GitHub Release (SHA-256), chạy từ Program Files, UAC chỉ lần đầu
 - [[decisions/ADR-0008-usb-and-wifi-simultaneous]] – `--both`: USB + Wi-Fi/LAN cùng lúc, một pipeline encode fan-out tới 2 client (mặc định của GUI và dịch vụ)
+- [[decisions/ADR-0009-auto-keyboard-text-focus]] – host phát hiện ô nhập chữ (UIA/caret) -> Android tự bật bàn phím (hệ thống+thanh phím / RemoteView / Windows OSK)
 
 ## Known bugs / gotchas
 - Tab S10+ Android 17 không bật được USB tethering

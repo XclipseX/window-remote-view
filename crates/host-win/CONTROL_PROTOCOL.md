@@ -154,3 +154,9 @@ Install / uninstall (elevated, one UAC prompt from the GUI):
 `RemoteView.exe --install-all <dir|->` installs SudoVDA from `<dir>` (`-` = skip) and creates or
 updates the service (`"<this exe>" --service`) and starts it; `RemoteView.exe --uninstall-service`
 stops and deletes it.
+
+## Bàn phím tự bật (wire control ops, `crates/proto/src/control.rs`)
+Không phải JSON stdout: hai thông điệp điều khiển trên đường truyền host <-> Android (big-endian).
+- `0x12 TextInputFocus` (host -> client, 10 byte): `active u8`, `x u16`, `y u16`, `w u16`, `h u16`, `password u8`. Hình chữ nhật chuẩn hóa 0..=65535 trên màn hình được capture (ô nhập, hoặc caret khi UIA không dùng được). Host chỉ gửi khi đổi (tắt có debounce 250 ms; dịch rect < 400 đơn vị bị bỏ qua; gửi lại khi có client mới).
+- `0x13 ShowWindowsKeyboard` (client -> host, 1 byte): `show u8`. Host mở TabTip.exe (dự phòng osk.exe) hoặc đóng.
+Android nhận `TextInputFocus` qua `NativeBridge.STATE_TEXT_FOCUS (13)` với message `"<active> <x> <y> <w> <h> <password>"`.

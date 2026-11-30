@@ -23,6 +23,9 @@ pub mod state {
     pub const STREAM_CONFIG: i32 = 11;
     /// Host requested diagnostic log upload (`ControlMessage::RequestLog`).
     pub const LOG_REQUEST: i32 = 12;
+    /// Host text-input focus changed (`ControlMessage::TextInputFocus`);
+    /// message = "<active 0|1> <x> <y> <w> <h> <password 0|1>" (rect normalised 0..=65535).
+    pub const TEXT_FOCUS: i32 = 13;
     /// Host went silent for 5 s (or restarted). The worker keeps retrying the
     /// handshake by itself; `ESTABLISHED` follows when the host is back.
     pub const DISCONNECTED: i32 = 4;
@@ -347,6 +350,12 @@ pub fn translate_event(ev: ClientEvent) -> Vec<Outgoing> {
         ClientEvent::Control(ControlMessage::CursorPos { x, y, visible }) => {
             vec![Outgoing::CursorPos { x: i32::from(x), y: i32::from(y), visible }]
         }
+        ClientEvent::Control(ControlMessage::TextInputFocus { active, x, y, w, h, password }) => {
+            vec![Outgoing::State {
+                state: state::TEXT_FOCUS,
+                message: Some(format!("{} {x} {y} {w} {h} {}", u8::from(active), u8::from(password))),
+            }]
+        }
         ClientEvent::Control(ControlMessage::RequestLog) => vec![Outgoing::State {
             state: state::LOG_REQUEST,
             message: None,
@@ -509,6 +518,17 @@ mod tests {
                 rgba: vec![1; 8]
             })),
             vec![Outgoing::CursorShape { w: 2, h: 1, hot_x: 1, hot_y: 0, rgba: vec![1; 8] }]
+        );
+        assert_eq!(
+            translate_event(ClientEvent::Control(ControlMessage::TextInputFocus {
+                active: true,
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+                password: true,
+            })),
+            vec![Outgoing::State { state: state::TEXT_FOCUS, message: Some("1 1 2 3 4 1".into()) }]
         );
         assert_eq!(
             translate_event(ClientEvent::Control(ControlMessage::CursorPos { x: 65535, y: 3, visible: true })),

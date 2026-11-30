@@ -17,6 +17,7 @@ pub mod logfile;
 pub mod service_proto;
 pub mod session_state;
 pub mod sysinfo;
+pub mod textfocus;
 pub mod sudovda;
 pub mod vdisplay;
 

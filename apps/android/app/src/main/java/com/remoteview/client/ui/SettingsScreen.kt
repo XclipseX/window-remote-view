@@ -52,6 +52,7 @@ import com.remoteview.client.BuildConfig
 import com.remoteview.client.R
 import com.remoteview.client.StreamSettings
 import com.remoteview.client.decoder.CodecPreference
+import com.remoteview.client.input.KeyboardMode
 import com.remoteview.client.input.TouchMode
 import com.remoteview.client.update.UpdateController
 import com.remoteview.client.update.UpdateState
@@ -60,6 +61,7 @@ private enum class Category(val titleRes: Int, val subRes: Int, val icon: ImageV
     VIDEO(R.string.settings_cat_video, R.string.settings_cat_video_sub, Icons.Rounded.Videocam),
     DECODE(R.string.settings_cat_decode, R.string.settings_cat_decode_sub, Icons.Rounded.Memory),
     INPUT(R.string.settings_cat_input, R.string.settings_cat_input_sub, Icons.Rounded.Keyboard),
+    KEYBOARD(R.string.settings_cat_keyboard, R.string.settings_cat_keyboard_sub, Icons.Rounded.Keyboard),
     USB(R.string.settings_cat_usb, R.string.settings_cat_usb_sub, Icons.Rounded.Usb),
     DEBUG(R.string.settings_cat_debug, R.string.settings_cat_debug_sub, Icons.Rounded.BugReport),
     ABOUT(R.string.settings_cat_about, R.string.settings_cat_about_sub, Icons.Rounded.Info),
@@ -231,6 +233,26 @@ private fun CategoryContent(
                 onChange(settings.copy(audioEnabled = it))
             }
         }
+        Category.KEYBOARD -> {
+            SwitchRow(R.string.settings_kb_auto, R.string.settings_kb_auto_hint, settings.autoKeyboard) {
+                onChange(settings.copy(autoKeyboard = it))
+            }
+            RowDivider()
+            Column(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.s)) {
+                Text(stringResource(R.string.settings_kb_mode), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(R.string.settings_kb_mode_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(Modifier.padding(top = Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                    KbModeChip(R.string.kb_mode_system, KeyboardMode.SYSTEM_PLUS_BAR, settings, onChange)
+                    KbModeChip(R.string.kb_mode_custom, KeyboardMode.CUSTOM, settings, onChange)
+                    KbModeChip(R.string.kb_mode_windows, KeyboardMode.WINDOWS_OSK, settings, onChange)
+                    KbModeChip(R.string.kb_mode_off, KeyboardMode.OFF, settings, onChange)
+                }
+            }
+        }
         Category.USB -> {
             SwitchRow(R.string.settings_usb_auto, R.string.settings_usb_auto_hint, settings.autoConnectUsb) {
                 onChange(settings.copy(autoConnectUsb = it))
@@ -349,6 +371,15 @@ private fun CodecChip(
     FilterChip(
         selected = settings.codec == value,
         onClick = { onChange(settings.copy(codec = value)) },
+        label = { Text(stringResource(labelRes)) },
+    )
+}
+
+@Composable
+private fun KbModeChip(labelRes: Int, value: KeyboardMode, settings: StreamSettings, onChange: (StreamSettings) -> Unit) {
+    FilterChip(
+        selected = settings.keyboardMode == value,
+        onClick = { onChange(settings.copy(keyboardMode = value)) },
         label = { Text(stringResource(labelRes)) },
     )
 }

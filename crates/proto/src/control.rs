@@ -25,6 +25,8 @@ pub mod op_code {
     pub const PING: u8 = 0x0F;
     pub const PONG: u8 = 0x10;
     pub const REQUEST_LOG: u8 = 0x11;
+    pub const TEXT_INPUT_FOCUS: u8 = 0x12;
+    pub const SHOW_WINDOWS_KEYBOARD: u8 = 0x13;
 }
 
 /// Codec capability bits for `Hello::codecs`.
@@ -104,6 +106,14 @@ pub enum ControlMessage {
     Pong { ts_us: u64 },
     /// Host -> client request to upload diagnostic logs (empty payload).
     RequestLog,
+    /// Host -> client: a text-editable control gained (`active`) or lost
+    /// keyboard focus. `x/y/w/h` is the focused element's rectangle (caret
+    /// rect as fallback) normalised 0..=65535 over the captured display;
+    /// `password` marks a password field. Sent on change only.
+    TextInputFocus { active: bool, x: u16, y: u16, w: u16, h: u16, password: bool },
+    /// Client -> host: open the Windows touch keyboard (TabTip / osk.exe).
+    /// `show == false` asks the host to hide it again. 1-byte payload.
+    ShowWindowsKeyboard { show: bool },
 }
 
 /// Longest accepted `DeviceInfo` name in bytes.
@@ -142,6 +152,8 @@ impl ControlMessage {
             Self::Ping { .. } => PING,
             Self::Pong { .. } => PONG,
             Self::RequestLog => REQUEST_LOG,
+            Self::TextInputFocus { .. } => TEXT_INPUT_FOCUS,
+            Self::ShowWindowsKeyboard { .. } => SHOW_WINDOWS_KEYBOARD,
         }
     }
 
@@ -250,6 +262,14 @@ impl ControlMessage {
                     buf.extend_from_slice(data);
                 }
                 Self::Ping { ts_us } | Self::Pong { ts_us } => put_u64(buf, *ts_us),
+                Self::TextInputFocus { active, x, y, w, h, password } => {
+                    buf.push(u8::from(*active));
+                    for v in [*x, *y, *w, *h] {
+                        put_u16(buf, v);
+                    }
+                    buf.push(u8::from(*password));
+                }
+                Self::ShowWindowsKeyboard { show } => buf.push(u8::from(*show)),
             }
             check_max("control payload", buf.len() - start, MAX_CONTROL_PAYLOAD)
         })
@@ -348,6 +368,15 @@ impl ControlMessage {
             PING => Self::Ping { ts_us: r.u64()? },
             PONG => Self::Pong { ts_us: r.u64()? },
             REQUEST_LOG => Self::RequestLog,
+            TEXT_INPUT_FOCUS => Self::TextInputFocus {
+                active: r.bool()?,
+                x: r.u16()?,
+                y: r.u16()?,
+                w: r.u16()?,
+                h: r.u16()?,
+                password: r.bool()?,
+            },
+            SHOW_WINDOWS_KEYBOARD => Self::ShowWindowsKeyboard { show: r.bool()? },
             other => return Err(ProtoError::UnknownOpCode(other)),
         };
         r.finish()?;

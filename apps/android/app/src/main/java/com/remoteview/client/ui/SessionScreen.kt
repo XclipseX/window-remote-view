@@ -37,6 +37,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import com.remoteview.client.input.KbPanel
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -107,10 +114,41 @@ fun SessionScreen(
     var zoomState by remember(controller) { mutableStateOf(Triple(1f, 0f, 0f)) }
     var hudOn by remember { mutableStateOf(showFpsHud) }
     LaunchedEffect(controller, hudOn) { controller.setHudEnabled(hudOn) }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // Bàn phím tự bật: cuộn khung video lên để ô nhập chữ (rect từ host) không bị bàn phím che.
+    val kbPanel by controller.kbPanel.collectAsState()
+    val textFocus by controller.textFocus.collectAsState()
+    val density = LocalDensity.current
+    var rootW by remember { mutableStateOf(0) }
+    var rootH by remember { mutableStateOf(0) }
+    var kbStackH by remember { mutableStateOf(0) }
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val occludedPx = when (kbPanel) {
+        KbPanel.NONE -> 0
+        KbPanel.SYSTEM -> kbStackH + imeBottom
+        KbPanel.CUSTOM -> kbStackH
+    }
+    val shiftTarget = run {
+        if (!textFocus.active || kbPanel == KbPanel.NONE || rootW <= 0 || rootH <= 0) return@run 0f
+        val boxH = minOf(rootH.toFloat(), rootW / aspect)
+        val boxTop = (rootH - boxH) / 2f
+        val z = zoomState.first
+        val py = zoomState.third
+        fun winY(n: Int): Float = boxTop + py + z * (n / 65535f * boxH - py)
+        val top = winY(textFocus.y)
+        val bottom = winY(textFocus.y + textFocus.h)
+        val margin = with(density) { 16.dp.toPx() }
+        val visibleBottom = rootH - occludedPx - margin
+        val need = (bottom - visibleBottom).coerceAtLeast(0f)
+        need.coerceAtMost((top - margin).coerceAtLeast(0f))
+    }
+    val shiftPx by animateFloatAsState(shiftTarget, label = "kbShift")
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
+            .onSizeChanged { rootW = it.width; rootH = it.height },
+    ) {
         // Khung video đúng tỉ lệ luồng, căn giữa; phần còn lại đen (letterbox/pillarbox) và không nhận chạm.
         // Toàn bộ ánh xạ chạm/bút dùng kích thước của View này = content rect.
-        Box(Modifier.align(Alignment.Center).aspectRatio(aspect)) {
+        Box(Modifier.align(Alignment.Center).aspectRatio(aspect).graphicsLayer { translationY = -shiftPx }) {
             androidx.compose.runtime.key(controller) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -259,6 +297,15 @@ fun SessionScreen(
                         .padding(vertical = 6.dp),
                 )
                 Text(
+                    stringResource(R.string.mod_keyboard),
+                    color = Color(0xFF80CBC4),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .clickable { controller.toggleSoftKeyboard() }
+                        .padding(vertical = 6.dp),
+                )
+                Text(
                     stringResource(R.string.log_upload),
                     color = Color(0xFFFFB74D),
                     fontSize = 13.sp,
@@ -291,6 +338,20 @@ fun SessionScreen(
                     detectTapGestures(onLongPress = { manual = !overlayVisible })
                 },
         )
+        if (kbPanel != KbPanel.NONE) {
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .then(if (kbPanel == KbPanel.SYSTEM) Modifier.imePadding() else Modifier)
+                    .onSizeChanged { kbStackH = it.height },
+            ) {
+                if (kbPanel == KbPanel.SYSTEM) {
+                    SpecialKeysBar(controller.keyboard, controller.mods)
+                } else {
+                    CustomKeyboard(controller.keyboard, controller.mods)
+                }
+            }
+        }
         if (showModifierBar) {
             ModifierBar(
                 keyboard = controller.keyboard,

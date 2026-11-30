@@ -2,6 +2,7 @@ package com.remoteview.client
 
 import android.content.Context
 import com.remoteview.client.decoder.CodecPreference
+import com.remoteview.client.input.KeyboardMode
 import com.remoteview.client.input.TouchMode
 
 // UNBUILT: chưa biên dịch.
@@ -35,6 +36,10 @@ data class StreamSettings(
     val autoSendLogOnError: Boolean = true,
     /** Hiện bộ đo FPS (FPS/Avg/1% low/ms±σ/variance) trong phiên. */
     val showFpsHud: Boolean = true,
+    /** Loại bàn phím hiện khi chạm ô nhập chữ trên Windows. */
+    val keyboardMode: KeyboardMode = KeyboardMode.SYSTEM_PLUS_BAR,
+    /** Tự bật bàn phím khi host báo ô nhập chữ nhận focus. */
+    val autoKeyboard: Boolean = true,
 ) {
     /** Placeholder: 5..120 Mbps tuyến tính theo chất lượng (mặc định LAN 60–120 Mbps). */
     fun targetBitrateKbps(): Int = 5_000 + ((qualityPercent.coerceIn(1, 100) - 1) / 99f * 115_000).toInt()
@@ -70,6 +75,9 @@ class SettingsRepository(context: Context) {
             autoCheckUpdate = prefs.getBoolean("upd_auto", d.autoCheckUpdate),
             autoSendLogOnError = prefs.getBoolean("log_auto_send", d.autoSendLogOnError),
             showFpsHud = prefs.getBoolean("fps_hud", d.showFpsHud),
+            keyboardMode = runCatching { KeyboardMode.valueOf(prefs.getString("kb_mode", null) ?: "") }
+                .getOrDefault(d.keyboardMode),
+            autoKeyboard = prefs.getBoolean("kb_auto", d.autoKeyboard),
         )
     }
 
@@ -92,6 +100,8 @@ class SettingsRepository(context: Context) {
             .putBoolean("upd_auto", s.autoCheckUpdate)
             .putBoolean("log_auto_send", s.autoSendLogOnError)
             .putBoolean("fps_hud", s.showFpsHud)
+            .putString("kb_mode", s.keyboardMode.name)
+            .putBoolean("kb_auto", s.autoKeyboard)
             .apply()
     }
 }

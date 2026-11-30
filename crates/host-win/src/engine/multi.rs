@@ -410,6 +410,9 @@ impl Client {
                         save_android_log(&done);
                     }
                 }
+                HostSessionEvent::Control(ControlMessage::ShowWindowsKeyboard { show }) => {
+                    std::thread::spawn(move || crate::textfocus::set_windows_keyboard(show));
+                }
                 HostSessionEvent::Control(_) => {}
             }
         }
@@ -792,6 +795,9 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             let msg = match u {
                 CursorUpdate::Shape { w, h, hot_x, hot_y, rgba } => ControlMessage::CursorShape { w, h, hot_x, hot_y, rgba },
                 CursorUpdate::Pos { x, y, visible } => ControlMessage::CursorPos { x, y, visible },
+                CursorUpdate::TextFocus { active, x, y, w, h, password } => {
+                    ControlMessage::TextInputFocus { active, x, y, w, h, password }
+                }
             };
             for c in usb.iter_mut().chain(lan.iter_mut()) {
                 if c.established {
