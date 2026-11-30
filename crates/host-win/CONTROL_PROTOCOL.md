@@ -77,6 +77,16 @@ resets to native / client-matched capture resolution ("theo thiết bị nhận"
 `new_otp` re-emits `status` with the new OTP; if a client is already connected it applies to the
 next connection. `stop` shuts down (process exits within 2 s at most).
 
+## Service maintenance op (in-band on the attached pipe)
+
+After `attach`, the GUI may send `{"op":"reinstall_driver","build":"<commit sha>"}` (a line with `op`,
+not `cmd`). The service consumes it (never forwarded to the worker): stops the worker, extracts the
+SudoVDA files embedded in its own exe to `%ProgramFiles%\RemoteView\sudovda`, removes leftover
+monitors, reinstalls the driver as SYSTEM (no UAC) and respawns the worker; then, if `build` differs
+from the service's build, it self-updates from the GitHub `latest-build` release (SHA-256 checked
+against the release body and `SHA256SUMS.txt`) and restarts through the SCM. Progress is reported as
+`log` events. The service also checks for updates every 6 h. See ADR-0007.
+
 ## Service pipe (lock screen support)
 
 Only a LocalSystem process in the user's console session can capture and control the Winlogon

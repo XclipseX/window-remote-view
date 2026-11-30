@@ -108,6 +108,57 @@ pub fn stop_sharing_line() -> String {
     "{\"op\":\"stop_sharing\"}\n".to_string()
 }
 
+/// In-band maintenance request sent by the GUI on the attached pipe (a line with an `"op"` key
+/// instead of `"cmd"`). The service consumes it and never forwards it to the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceOp {
+    /// Reinstall SudoVDA from the driver files embedded in the service's own exe (SYSTEM, no UAC);
+    /// `build` is the GUI's commit sha, used to decide whether the service should self-update.
+    ReinstallDriver { build: Option<String> },
+}
+
+/// `{"op":"reinstall_driver","build":"<sha>"}` line (with trailing newline).
+pub fn reinstall_driver_line(build: &str) -> String {
+    let mut s = serde_json::json!({ "op": "reinstall_driver", "build": build }).to_string();
+    s.push('\n');
+    s
+}
+
+fn parse_service_op(line: &str) -> Option<ServiceOp> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    match v.get("op")?.as_str()? {
+        "reinstall_driver" => {
+            let build = v
+                .get("build")
+                .and_then(|b| b.as_str())
+                .filter(|b| (7..=40).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_hexdigit()))
+                .map(str::to_ascii_lowercase);
+            Some(ServiceOp::ReinstallDriver { build })
+        }
+        _ => None,
+    }
+}
+
+/// Removes every complete `{"op":...}` maintenance line from `buf` (leaving worker commands and any
+/// partial trailing line untouched) and returns the parsed operations.
+pub fn extract_service_ops(buf: &mut Vec<u8>) -> Vec<ServiceOp> {
+    let mut ops = Vec::new();
+    let mut kept = Vec::with_capacity(buf.len());
+    let mut start = 0;
+    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel + 1;
+        let line = &buf[start..end];
+        match std::str::from_utf8(line).ok().and_then(parse_service_op) {
+            Some(op) => ops.push(op),
+            None => kept.extend_from_slice(line),
+        }
+        start = end;
+    }
+    kept.extend_from_slice(&buf[start..]);
+    *buf = kept;
+    ops
+}
+
 /// First-line operation sent by a GUI client over `\\.\pipe\RemoteViewSvc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientOp {
@@ -407,6 +458,18 @@ impl io::Write for ChanWriter {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn service_ops_are_extracted_and_commands_kept() {
+        let mut buf = format!("{{\"cmd\":\"request_idr\"}}\n{}{{\"cmd\":\"set_f", reinstall_driver_line("A1b2c3d4e5")).into_bytes();
+        let ops = extract_service_ops(&mut buf);
+        assert_eq!(ops, vec![ServiceOp::ReinstallDriver { build: Some("a1b2c3d4e5".into()) }]);
+        assert_eq!(String::from_utf8(buf).unwrap(), "{\"cmd\":\"request_idr\"}\n{\"cmd\":\"set_f");
+        let mut bad = reinstall_driver_line("not-hex!").into_bytes();
+        assert_eq!(extract_service_ops(&mut bad), vec![ServiceOp::ReinstallDriver { build: None }]);
+        assert!(bad.is_empty());
+    }
+
     use std::io::{BufRead, BufReader, Write};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};

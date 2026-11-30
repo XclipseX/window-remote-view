@@ -86,6 +86,16 @@ impl HostProcess {
         }
     }
 
+    /// Sends a raw line (used for service maintenance ops such as `reinstall_driver`).
+    pub fn send_raw(&self, line: &str) {
+        if let Ok(mut g) = self.stdin.lock() {
+            if let Some(w) = g.as_mut() {
+                let _ = w.write_all(line.as_bytes());
+                let _ = w.flush();
+            }
+        }
+    }
+
     /// Graceful stop (sends `stop`, kills after a grace period). Non-blocking.
     pub fn stop(&self) {
         self.detach_only.store(false, Ordering::SeqCst);

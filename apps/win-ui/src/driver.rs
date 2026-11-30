@@ -48,6 +48,25 @@ fn locate_vdd() -> Result<PathBuf, String> {
     }
 }
 
+/// Writes the driver files embedded in THIS exe into `dir` (recreated empty first). Used by the
+/// SYSTEM service so it never installs driver files supplied by the GUI / a user-writable folder.
+pub fn extract_embedded_vdd(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(feature = "embed-vdd")]
+    {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|e| format!("không tạo được {}: {e}", dir.display()))?;
+        for (name, bytes) in VDD_FILES {
+            std::fs::write(dir.join(name), bytes).map_err(|e| format!("không giải nén được {name}: {e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "embed-vdd"))]
+    {
+        let _ = dir;
+        Err("bản build này không nhúng driver màn hình ảo".into())
+    }
+}
+
 /// Whether this build can install the virtual display driver.
 pub fn vdd_bundled() -> bool {
     cfg!(feature = "embed-vdd")

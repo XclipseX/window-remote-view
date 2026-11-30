@@ -146,6 +146,109 @@ pub fn check() -> CheckResult {
     }
 }
 
+pub const SUMS_URL: &str = "https://github.com/XclipseX/window-remote-view/releases/download/latest-build/SHA256SUMS.txt";
+/// Name of the service exe inside `%ProgramFiles%\\RemoteView`.
+const SVC_NEW_NAME: &str = "RemoteViewSvc.new.exe";
+
+/// Commit shas equal (prefix tolerant, case-insensitive).
+pub fn sha_matches(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+}
+
+/// Digest of `asset` in a `sha256sum` style file (`<64-hex>  name` or `<64-hex> *name`).
+pub fn sums_hash(sums: &str, asset: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        let (h, n) = (it.next()?, it.next()?);
+        (n.trim_start_matches('*') == asset).then(|| valid_sha256(h)).flatten()
+    })
+}
+
+/// Downloads `info` to `dest` without UI, hashes it and checks it against the release body digest
+/// and `SHA256SUMS.txt` (at least one must exist, every one that exists must match).
+pub fn fetch_verified(info: &UpdateInfo, dest: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(dest);
+    let run = || -> Result<(), String> {
+        let mut resp = agent().get(&info.download_url).call().map_err(|e| e.to_string())?;
+        let mut reader = resp.body_mut().as_reader();
+        let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let (mut buf, mut done) = (vec![0u8; 64 * 1024], 0u64);
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+            done += n as u64;
+        }
+        f.flush().map_err(|e| e.to_string())?;
+        drop(f);
+        if info.size > 0 && done != info.size {
+            return Err(format!("tải thiếu dữ liệu ({done}/{} byte)", info.size));
+        }
+        let actual = hex_encode(&hasher.finalize());
+        let from_sums = agent()
+            .get(SUMS_URL)
+            .call()
+            .ok()
+            .and_then(|mut r| r.body_mut().read_to_string().ok())
+            .and_then(|t| sums_hash(&t, ASSET_NAME));
+        if info.sha256.is_none() && from_sums.is_none() {
+            return Err("không có mã SHA-256 để kiểm tra (release body và SHA256SUMS.txt)".into());
+        }
+        verify_sha256(&actual, info.sha256.as_deref())?;
+        verify_sha256(&actual, from_sums.as_deref())?;
+        verify_exe(dest)
+    };
+    let r = run();
+    if r.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    r
+}
+
+/// Outcome of a service self-update attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SvcUpdate {
+    UpToDate,
+    Skipped(String),
+    /// New exe is now in place; the caller must restart the process.
+    Updated(String),
+}
+
+/// Runs in the SYSTEM service. Never copies anything from a user-writable folder: the new exe comes
+/// from the GitHub `latest-build` release and must match its SHA-256. `gui_sha` = commit sha the
+/// attached GUI reported; `Some` requires the latest release to be exactly that build, `None`
+/// (periodic check) accepts the latest release.
+pub fn service_update(svc_exe: &Path, gui_sha: Option<&str>) -> Result<SvcUpdate, String> {
+    if BUILD_SHA == "dev" {
+        return Ok(SvcUpdate::Skipped("bản dev không tự cập nhật".into()));
+    }
+    if let Some(g) = gui_sha {
+        if sha_matches(BUILD_SHA, g) {
+            return Ok(SvcUpdate::UpToDate);
+        }
+    }
+    let info = match check() {
+        CheckResult::UpToDate => return Ok(SvcUpdate::UpToDate),
+        CheckResult::Inaccessible => return Ok(SvcUpdate::Skipped("không truy cập được release latest-build".into())),
+        CheckResult::Failed(e) => return Err(e),
+        CheckResult::Available(i) => i,
+    };
+    if let Some(g) = gui_sha {
+        if !sha_matches(&info.sha, g) {
+            return Ok(SvcUpdate::Skipped(format!("release mới nhất ({}) không khớp bản GUI ({g}), bỏ qua", &info.sha[..info.sha.len().min(7)])));
+        }
+    }
+    let new = svc_exe.with_file_name(SVC_NEW_NAME);
+    fetch_verified(&info, &new)?;
+    swap_files(svc_exe, &new)?;
+    Ok(SvcUpdate::Updated(info.sha))
+}
+
 pub fn spawn_check(tx: Sender<UpdateMsg>, manual: bool, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let result = check();
@@ -310,6 +413,18 @@ mod tests {
     use serde_json::json;
 
     const SAMPLE_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn sums_and_sha_helpers() {
+        let h = "a".repeat(64);
+        let sums = format!("{h}  RemoteView.exe\n{}  RemoteView.apk\n", "b".repeat(64));
+        assert_eq!(sums_hash(&sums, "RemoteView.exe").as_deref(), Some(h.as_str()));
+        assert_eq!(sums_hash(&format!("{h} *RemoteView.exe"), "RemoteView.exe").as_deref(), Some(h.as_str()));
+        assert!(sums_hash(&sums, "other.exe").is_none());
+        assert!(sha_matches("abcdef1234", "ABCDEF1"));
+        assert!(!sha_matches("abcdef1", "1234567"));
+        assert!(!sha_matches("", "abcdef1"));
+    }
 
     #[test]
     fn sha_parse_and_compare() {

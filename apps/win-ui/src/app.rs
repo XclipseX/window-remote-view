@@ -71,6 +71,8 @@ pub struct App {
     vdd_needs_install: bool,
     /// Send `reset_display` to the worker on its next status event (once per launch).
     reset_display_pending: bool,
+    /// Ask the service (once per launch, on the first status event) to reinstall the driver.
+    svc_reinstall_pending: bool,
     vdd_present: bool,
     /// RemoteView service (shows / controls the lock screen) is registered.
     svc_present: bool,
@@ -243,7 +245,10 @@ impl App {
         let pending_auto_share = !demo;
         let svc_present = driver::service_installed();
         let svc_repoint = crate::service::service_needs_repoint();
-        let svc_needs_refresh = cfg!(windows) && svc_present && (svc_repoint || just_updated);
+        // The service updates itself (SYSTEM, from the GitHub release) and lives in Program Files, so
+        // an app update no longer needs a UAC repair; only a legacy binPath (user folder) does.
+        let _ = just_updated;
+        let svc_needs_refresh = cfg!(windows) && svc_present && svc_repoint;
         let tray = crate::tray::TrayHandle::spawn(cc.egui_ctx.clone());
         let mut app = Self {
             cfg,
@@ -269,6 +274,7 @@ impl App {
             vdd_tried: false,
             vdd_needs_install: false,
             reset_display_pending: false,
+            svc_reinstall_pending: false,
             vdd_present: rv_host_win::sudovda::driver_present(),
             svc_present,
             svc_needs_refresh,
@@ -298,28 +304,28 @@ impl App {
         if !demo {
             app.refresh_outputs();
             if app.svc_needs_refresh {
-                let msg = if svc_repoint {
-                    "Dịch vụ RemoteView đang trỏ sang đường dẫn khác; nhấn \"Cập nhật dịch vụ\" để đồng bộ."
-                } else {
-                    "Ứng dụng vừa cập nhật; nhấn \"Cập nhật dịch vụ\" để khởi động lại dịch vụ RemoteView với bản mới."
-                };
-                app.log(LogLevel::Warn, msg.into());
+                app.log(
+                    LogLevel::Warn,
+                    "Dịch vụ RemoteView chưa nằm trong Program Files; sẽ chuyển vào đó (một lần, 1 UAC).".into(),
+                );
             }
             // Cài driver màn hình ảo + dịch vụ RemoteView (xem/điều khiển cả màn hình khóa) ngay lần
             // đầu mở app: một hộp thoại UAC, không cần bấm nút. Thiếu dịch vụ (driver đã có) vẫn chạy một lần.
             if cfg!(windows) {
                 app.vdd_launch_reset();
             }
-            if cfg!(windows) && !app.cfg.vdd_auto_declined {
-                if driver::vdd_bundled() && app.vdd_needs_install {
-                    // Driver missing, unhealthy or older than the bundled one: reinstall (1 UAC).
+            if cfg!(windows) && app.svc_present && !app.svc_needs_refresh {
+                // Service ready: IT reinstalls the driver as SYSTEM (op sent on the first status
+                // event, see `handle_event`) and self-updates. No UAC.
+                app.svc_reinstall_pending = true;
+                app.log(LogLevel::Info, "vdd: dịch vụ sẽ cài lại driver màn hình ảo (quyền SYSTEM, không UAC)".into());
+            } else if cfg!(windows) && !app.cfg.vdd_auto_declined {
+                // First run (no service yet) or legacy service location: one UAC, installs driver
+                // (when bundled) + service into Program Files. After that everything is UAC-free.
+                app.svc_auto_repaired = app.svc_present;
+                if driver::vdd_bundled() {
                     app.install_vdd(false);
-                } else if !app.svc_present {
-                    app.install_service();
-                } else if app.svc_needs_refresh {
-                    // Service binPath differs from this exe, or the app was just updated (the daemon
-                    // still runs the old image): repair automatically, no manual button press.
-                    app.svc_auto_repaired = true;
+                } else {
                     app.install_service();
                 }
             }
@@ -419,7 +425,7 @@ impl App {
             Err(why) => {
                 self.vdd_needs_install = driver::vdd_bundled();
                 let msg = if self.vdd_needs_install {
-                    format!("vdd: {why} → cài lại driver tự động (1 hộp thoại UAC)")
+                    format!("vdd: {why} → sẽ cài lại driver")
                 } else {
                     format!("vdd: {why} (bản build này không kèm driver nên không tự cài)")
                 };
@@ -440,6 +446,15 @@ impl App {
         }
         self.reset_display_pending = true;
         self.log(LogLevel::Info, "vdd: tạo lại màn hình ảo theo thiết bị đang cắm khi thiết bị kết nối".into());
+    }
+
+    /// Asks the SYSTEM service to reinstall SudoVDA (and self-update to this build when it differs).
+    /// Returns false when no service-attached host exists.
+    fn request_service_reinstall(&mut self) -> bool {
+        let Some(h) = &self.host else { return false };
+        h.send_raw(&rv_host_win::service_proto::reinstall_driver_line(crate::update::BUILD_SHA));
+        self.log(LogLevel::Info, "vdd: gửi yêu cầu cài lại driver cho dịch vụ (op reinstall_driver)".into());
+        true
     }
 
     fn install_vdd(&mut self, then_start: bool) {
@@ -639,6 +654,9 @@ impl App {
     fn handle_event(&mut self, ev: HostEvent) {
         match ev {
             HostEvent::Status(s) => {
+                if std::mem::take(&mut self.svc_reinstall_pending) {
+                    self.request_service_reinstall();
+                }
                 if std::mem::take(&mut self.reset_display_pending) {
                     self.log(LogLevel::Info, "vdd: gửi lệnh tạo lại màn hình ảo theo thiết bị cho host".into());
                     self.send(HostCmd::ResetDisplay);
@@ -1517,9 +1535,13 @@ impl App {
                         let can = cfg!(windows) && driver::vdd_bundled() && !self.vdd_busy;
                         if ui.add_enabled(can, egui::Button::new("Cài lại driver màn hình ảo")).clicked() {
                             self.log(LogLevel::Info, "vdd: người dùng yêu cầu cài lại driver màn hình ảo".into());
-                            self.started_during_install = self.running;
                             self.reset_display_pending = true;
-                            self.install_vdd(true);
+                            if self.svc_present && !self.svc_needs_refresh && self.request_service_reinstall() {
+                                // Done by the service as SYSTEM: no UAC.
+                            } else {
+                                self.started_during_install = self.running;
+                                self.install_vdd(true);
+                            }
                         }
                     });
                     ui.end_row();

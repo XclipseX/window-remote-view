@@ -45,6 +45,18 @@ pub fn quote_arg(a: &str) -> String {
     out
 }
 
+/// Where the service runs from: `%ProgramFiles%\RemoteView\RemoteViewSvc.exe`. Program Files is not
+/// writable by standard users, so a user cannot swap the binary that runs as SYSTEM.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn service_exe_path() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"));
+    base.join("RemoteView").join("RemoteViewSvc.exe")
+}
+
 /// Expected service binary path line for `exe`: `"<exe>" --service` (quoted when needed).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn expected_bin_path(exe: &std::path::Path) -> String {
@@ -320,6 +332,9 @@ mod imp {
         /// Bumped for every spawned worker; a stale reader thread (worker already gone) must not
         /// feed its leftover lines into the cache / GUI of the next worker.
         worker_gen: u64,
+        /// Set while the service reinstalls the display driver: the worker is stopped and not
+        /// respawned until the install finished.
+        install_hold: bool,
     }
 
     impl DaemonState {
@@ -336,6 +351,7 @@ mod imp {
                 client_id: 0,
                 client_tx: None,
                 worker_gen: 0,
+                install_hold: false,
             }
         }
     }
@@ -459,6 +475,9 @@ mod imp {
             }
         });
         let exe_watch = thread::spawn(exe_change_watcher);
+        // Detached on purpose: a long download must never delay service stop.
+        let maint_daemon = daemon.clone();
+        thread::spawn(move || maintenance_loop(maint_daemon));
         serve(daemon);
         STOP.store(true, Ordering::SeqCst);
         // Bounded so a wedged supervisor can never keep the service in STOP_PENDING (which would
@@ -477,6 +496,117 @@ mod imp {
         let _ = exe_watch.join();
         log("info", "stopped");
         report(SERVICE_STOPPED, 0, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // SYSTEM-side maintenance: driver reinstall + self-update (no UAC)
+    // ------------------------------------------------------------------
+
+    static DRIVER_JOB: AtomicBool = AtomicBool::new(false);
+    static UPDATE_JOB: AtomicBool = AtomicBool::new(false);
+    /// Periodic update check interval (like TeamViewer).
+    const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+    /// Shows `msg` in the attached GUI's log (and the service log).
+    fn note_gui(daemon: &Arc<std::sync::Mutex<DaemonState>>, level: rv_host_win::control::Level, msg: &str) {
+        log(level.as_str(), msg);
+        let mut l = rv_host_win::control::log_json(level, msg).to_string();
+        l.push('\n');
+        let g = daemon.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = g.client_tx.as_ref() {
+            let _ = tx.send(l.into_bytes());
+        }
+    }
+
+    fn handle_service_op(daemon: Arc<std::sync::Mutex<DaemonState>>, op: ServiceOp) {
+        thread::spawn(move || match op {
+            ServiceOp::ReinstallDriver { build } => {
+                reinstall_driver_job(&daemon);
+                if let Some(b) = build {
+                    update_job(&daemon, Some(&b));
+                }
+            }
+        });
+    }
+
+    /// Stops the worker, extracts the driver embedded in this exe into Program Files (not
+    /// user-writable), removes leftover monitors, reinstalls SudoVDA as SYSTEM and lets the
+    /// supervisor respawn the worker (its monitor is rebuilt from the next client Hello).
+    fn reinstall_driver_job(daemon: &Arc<std::sync::Mutex<DaemonState>>) {
+        use rv_host_win::control::Level;
+        if DRIVER_JOB.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        note_gui(daemon, Level::Info, "vdd: dịch vụ (SYSTEM) cài lại driver màn hình ảo, không cần UAC…");
+        {
+            let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
+            g.install_hold = true;
+            g.restart_requested = true;
+        }
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(12) && daemon.lock().unwrap_or_else(|e| e.into_inner()).worker_running {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let dir = super::service_exe_path().with_file_name("sudovda");
+        let r = crate::driver::extract_embedded_vdd(&dir).and_then(|()| {
+            let removed = rv_host_win::sudovda::remove_leftover_monitors();
+            log("info", &format!("vdd: dọn màn hình ảo cũ ({})", if removed { "đã gỡ" } else { "không có" }));
+            rv_host_win::sudovda::install(&dir)
+        });
+        match r {
+            Ok(()) => note_gui(daemon, Level::Info, "vdd: đã cài lại driver màn hình ảo; host sẽ tạo lại màn hình theo thiết bị"),
+            Err(e) => note_gui(daemon, Level::Error, &format!("vdd: dịch vụ cài lại driver thất bại: {e}")),
+        }
+        {
+            let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
+            g.install_hold = false;
+            g.restart_requested = true;
+        }
+        DRIVER_JOB.store(false, Ordering::SeqCst);
+    }
+
+    /// Self-update from the GitHub release (see `update::service_update`); restarts through the SCM
+    /// failure action when a new exe was put in place.
+    fn update_job(daemon: &Arc<std::sync::Mutex<DaemonState>>, gui_sha: Option<&str>) {
+        use rv_host_win::control::Level;
+        if UPDATE_JOB.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = std::env::current_exe().unwrap_or_default();
+        let result = if !me.to_string_lossy().eq_ignore_ascii_case(&super::service_exe_path().to_string_lossy()) {
+            Ok(crate::update::SvcUpdate::Skipped("dịch vụ chưa chạy từ Program Files (cần cài lại dịch vụ một lần)".into()))
+        } else {
+            crate::update::service_update(&me, gui_sha)
+        };
+        match result {
+            Ok(crate::update::SvcUpdate::UpToDate) => log("info", "update: dịch vụ đã là bản mới nhất"),
+            Ok(crate::update::SvcUpdate::Skipped(why)) => note_gui(daemon, Level::Info, &format!("update dịch vụ: bỏ qua ({why})")),
+            Ok(crate::update::SvcUpdate::Updated(sha)) => {
+                note_gui(daemon, Level::Warn, &format!("update dịch vụ: đã cài bản {sha} (SHA-256 khớp), dịch vụ tự khởi động lại"));
+                thread::sleep(Duration::from_secs(1));
+                // Non-zero exit while RUNNING => SCM failure action restarts the new exe.
+                std::process::exit(1);
+            }
+            Err(e) => note_gui(daemon, Level::Warn, &format!("update dịch vụ: thất bại ({e})")),
+        }
+        UPDATE_JOB.store(false, Ordering::SeqCst);
+    }
+
+    /// Checks the release every 6 h (first time 2 min after start); applies only when no GUI is attached.
+    fn maintenance_loop(daemon: Arc<std::sync::Mutex<DaemonState>>) {
+        let mut next = Instant::now() + Duration::from_secs(120);
+        while !STOP.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(1));
+            if Instant::now() < next {
+                continue;
+            }
+            next = Instant::now() + UPDATE_EVERY;
+            let idle = daemon.lock().unwrap_or_else(|e| e.into_inner()).client_tx.is_none();
+            if idle {
+                log("info", "update: kiểm tra định kỳ bản mới của dịch vụ");
+                update_job(&daemon, None);
+            }
+        }
     }
 
     /// Self-update without UAC: `update.rs` swaps `RemoteView.exe` while this (old) service process
@@ -513,7 +643,7 @@ mod imp {
             let (enabled, args) = {
                 let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
                 g.restart_requested = false;
-                (g.desired_enabled, g.desired_args.clone())
+                (g.desired_enabled && !g.install_hold, g.desired_args.clone())
             };
             if !enabled {
                 thread::sleep(Duration::from_millis(200));
@@ -625,6 +755,8 @@ mod imp {
                     let g = daemon.lock().unwrap_or_else(|e| e.into_inner());
                     if !g.desired_enabled {
                         (true, "sharing disabled")
+                    } else if g.install_hold {
+                        (true, "driver reinstall")
                     } else if g.restart_requested {
                         (true, "reconfigure requested")
                     } else if session_moved {
@@ -874,6 +1006,10 @@ mod imp {
         let mut pending_bytes = rest;
         let mut explicit_stop = false;
         while !STOP.load(Ordering::SeqCst) {
+            // Maintenance ops (`{"op":...}`) are for the service itself, never for the worker.
+            for op in extract_service_ops(&mut pending_bytes) {
+                handle_service_op(daemon.clone(), op);
+            }
             if !pending_bytes.is_empty() {
                 if let Ok(s) = std::str::from_utf8(&pending_bytes) {
                     if s.lines().any(|l| {
@@ -1126,7 +1262,8 @@ mod imp {
     /// cannot be queried; `Some(true)` if it matches the running exe; `Some(false)` otherwise.
     #[allow(dead_code)]
     pub fn service_bin_matches_current_exe() -> Option<bool> {
-        let exe = std::env::current_exe().ok()?;
+        // The service now lives in Program Files (not next to the GUI exe).
+        let exe = super::service_exe_path();
         let scm = open_scm(SC_MANAGER_CONNECT).ok()?;
         let svc = open_service(&scm, SERVICE_QUERY_CONFIG).ok()?;
         let mut needed = 0u32;
@@ -1200,8 +1337,38 @@ mod imp {
     }
 
     /// Creates or updates the service (auto start, LocalSystem, `"<this exe>" --service`) and starts it.
+    /// Copies the running (elevated) exe to `%ProgramFiles%\RemoteView\RemoteViewSvc.exe` so the
+    /// SYSTEM service never runs a binary a standard user can overwrite.
+    fn place_service_exe() -> Result<std::path::PathBuf, String> {
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dest = super::service_exe_path();
+        if me.to_string_lossy().eq_ignore_ascii_case(&dest.to_string_lossy()) {
+            return Ok(dest);
+        }
+        let dir = dest.parent().ok_or("đường dẫn dịch vụ không hợp lệ")?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("không tạo được {}: {e}", dir.display()))?;
+        let new = dest.with_file_name("RemoteViewSvc.new.exe");
+        let _ = std::fs::remove_file(&new);
+        std::fs::copy(&me, &new).map_err(|e| format!("không chép được dịch vụ vào {}: {e}", dir.display()))?;
+        if dest.exists() {
+            crate::update::swap_files(&dest, &new)?;
+        } else {
+            std::fs::rename(&new, &dest).map_err(|e| format!("không đặt được {}: {e}", dest.display()))?;
+        }
+        log("info", &format!("install: dịch vụ đặt tại {}", dest.display()));
+        Ok(dest)
+    }
+
     fn install_service() -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Stop first: the old service image may still be running from the destination path.
+        if let Ok(scm) = open_scm(SC_MANAGER_ALL_ACCESS) {
+            if let Ok(svc) = open_service(&scm, SERVICE_ALL_ACCESS) {
+                if state_of(&svc).is_some_and(|s| s != SERVICE_STOPPED) {
+                    stop_and_wait(&svc);
+                }
+            }
+        }
+        let exe = place_service_exe()?;
         let bin = wide(&super::expected_bin_path(&exe));
         let (name, display) = (wide(SERVICE_NAME), wide(SERVICE_DISPLAY));
         let scm = open_scm(SC_MANAGER_ALL_ACCESS)?;

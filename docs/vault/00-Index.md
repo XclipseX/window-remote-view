@@ -14,6 +14,7 @@ updated: 2026-11-30
 - [[decisions/ADR-0004-system-service-lock-screen]] – dịch vụ SYSTEM `RemoteViewSvc` để xem/điều khiển màn hình khóa
 - [[decisions/ADR-0005-native-amf-and-telemetry]] – AMD AMF DX11 gốc, OpenH264 đa slice, đo RTT/decode_ms, LAN UDP + discovery, SendSAS, tray/icon/SHA-256
 - [[decisions/ADR-0006-always-on-boot-daemon]] – `RemoteViewSvc` tự chạy ngay từ Winlogon lúc boot, `%ProgramData%` dùng chung, bền bỉ chuyển desktop/sleep-wake, Android tự attach & reconnect tức thì
+- [[decisions/ADR-0007-service-self-update]] – dịch vụ SYSTEM tự cài lại SudoVDA và tự cập nhật từ GitHub Release (SHA-256), chạy từ Program Files, UAC chỉ lần đầu
 
 ## Known bugs / gotchas
 - Tab S10+ Android 17 không bật được USB tethering
