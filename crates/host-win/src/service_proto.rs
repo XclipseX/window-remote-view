@@ -28,7 +28,7 @@ pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// Flags without a value that the service lets through.
-const FLAGS: &[&str] = &["--usb", "--adb", "--lan", "--json-status"];
+const FLAGS: &[&str] = &["--both", "--usb", "--adb", "--lan", "--json-status"];
 /// Flags with exactly one value.
 const VALUE_FLAGS: &[&str] = &[
     "--display", "--mode", "--fps", "--idle-fps", "--width", "--height", "--quality", "--codec", "--encoder",
@@ -221,10 +221,11 @@ impl Default for ServiceBootConfig {
     }
 }
 
-/// Default plug-and-play USB virtual display arguments for boot-time Winlogon streaming.
+/// Default plug-and-play virtual display arguments for boot-time Winlogon streaming:
+/// USB and Wi-Fi/LAN at the same time (`--both`, ADR-0008).
 pub fn default_boot_args() -> Vec<String> {
     [
-        "--usb",
+        "--both",
         "--fps",
         "120",
         "--idle-fps",
@@ -637,7 +638,8 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let def = ServiceBootConfig::load_from(&p);
         assert!(def.enabled);
-        assert!(def.args.contains(&"--usb".to_string()));
+        assert!(def.args.contains(&"--both".to_string()));
+        assert!(validate_worker_args(&def.args).is_ok());
         let custom = ServiceBootConfig {
             enabled: false,
             args: v(&["--usb", "--fps", "90", "--display", "virtual", "--json-status"]),

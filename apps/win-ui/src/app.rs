@@ -234,12 +234,12 @@ impl App {
         let (tx, rx) = new_channel();
         let (upd_tx, upd_rx) = std::sync::mpsc::channel();
         let mut cfg = Config::load();
-        // Every launch starts the USB host right away: no opt-out and no leftover mode from the
-        // last session (Wi-Fi/LAN, ADB). `minimized` (autostart) behaves the same.
+        // Every launch starts the host right away in "USB + Wi-Fi at the same time" mode: no opt-out
+        // and no leftover mode from the last session. `minimized` (autostart) behaves the same.
         let _ = minimized;
         cfg.auto_share = true;
         if !demo {
-            cfg.mode = Mode::Usb;
+            cfg.mode = Mode::Both;
             cfg.save();
         }
         let pending_auto_share = !demo;
@@ -537,8 +537,8 @@ impl App {
         // (or skip starting because of one).
         self.vdd_tried = true;
         self.started_during_install = self.vdd_busy;
-        self.cfg.mode = Mode::Usb;
-        self.log(LogLevel::Info, "Tự động bắt đầu chia sẻ USB khi mở ứng dụng".into());
+        self.cfg.mode = Mode::Both;
+        self.log(LogLevel::Info, "Tự động bắt đầu chia sẻ USB + Wi-Fi (đồng thời) khi mở ứng dụng".into());
         self.start();
     }
 
@@ -974,7 +974,9 @@ impl App {
         }
         if !self.running {
             let want = if d.kind == "adb" { Mode::Adb } else { Mode::Usb };
-            if self.cfg.mode == Mode::Lan || self.cfg.mode != want {
+            // "USB + Wi-Fi" already covers a USB device: keep it.
+            let keep_both = self.cfg.mode == Mode::Both && want == Mode::Usb;
+            if !keep_both && (self.cfg.mode == Mode::Lan || self.cfg.mode != want) {
                 self.cfg.mode = want;
                 self.cfg.save();
             }
@@ -987,6 +989,13 @@ impl App {
         let streaming = self.view() == View::Streaming;
         if self.driver_busy == Some((d.vid, d.pid)) {
             return (Color32::from_rgb(235, 170, 40), "Đang cài driver USB (cần quyền quản trị)…".into());
+        }
+        if d.kind == "lan" {
+            return if streaming {
+                (Color32::from_rgb(40, 190, 110), "Wi-Fi: đang truyền màn hình".into())
+            } else {
+                (Color32::from_rgb(235, 170, 40), "Wi-Fi: đã kết nối, đang chuẩn bị…".into())
+            };
         }
         if d.connected && streaming {
             return (Color32::from_rgb(40, 190, 110), "đang truyền màn hình".into());
@@ -1137,6 +1146,8 @@ impl App {
                 "Chờ kết nối",
                 if self.cfg.mode == Mode::Usb {
                     "Cắm cáp USB; thiết bị tự được nhận diện, không cần nhập mã".into()
+                } else if self.cfg.mode == Mode::Both {
+                    "Cắm cáp USB (tự nhận) hoặc mở ứng dụng trên thiết bị nhận qua Wi-Fi và nhập mã PIN".into()
                 } else {
                     "Mở ứng dụng trên thiết bị nhận và nhập mã PIN".into()
                 },
@@ -1199,9 +1210,14 @@ impl App {
             ui.label(RichText::new("Kiểu kết nối").strong());
             let enabled = !self.running;
             ui.add_enabled_ui(enabled, |ui| {
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 20.0) / 3.0;
-                    for (m, label) in [(Mode::Usb, "USB"), (Mode::Lan, "Wi-Fi / LAN"), (Mode::Adb, "ADB")] {
+                ui.horizontal_wrapped(|ui| {
+                    let w = (ui.available_width() - 20.0) / 2.0;
+                    for (m, label) in [
+                        (Mode::Both, "USB + Wi-Fi (đồng thời)"),
+                        (Mode::Usb, "USB"),
+                        (Mode::Lan, "Wi-Fi / LAN"),
+                        (Mode::Adb, "ADB"),
+                    ] {
                         let sel = self.cfg.mode == m;
                         let b = egui::Button::new(RichText::new(label).size(17.0).color(if sel { Color32::WHITE } else { ui.visuals().text_color() }))
                             .fill(if sel { accent() } else { ui.visuals().widgets.inactive.weak_bg_fill })
@@ -1214,6 +1230,7 @@ impl App {
                 });
             });
             let hint = match self.cfg.mode {
+                Mode::Both => "Mặc định: USB và Wi-Fi/LAN cùng lúc (tối đa 2 thiết bị, mỗi đường một thiết bị). USB tự nhận diện; thiết bị Wi-Fi nhập mã PIN bên dưới. Kích thước màn hình ảo theo thiết bị USB.",
                 Mode::Usb => "Cắm cáp USB, độ trễ thấp nhất. Thiết bị tự được nhận diện, không cần nhập mã; driver USB tự cài ở lần đầu.",
                 Mode::Lan => "Cùng mạng Wi-Fi/LAN với thiết bị nhận",
                 Mode::Adb => "Qua adb reverse, cần bật Gỡ lỗi USB trên thiết bị",
@@ -1249,7 +1266,8 @@ impl App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if let Some(p) = &self.pin {
-                        let payload = util::qr_payload(p, &self.local_ip, util::port_for(self.cfg.mode), self.cfg.mode);
+                        let qr_mode = if self.cfg.mode == Mode::Both { Mode::Lan } else { self.cfg.mode };
+                        let payload = util::qr_payload(p, &self.local_ip, util::port_for(self.cfg.mode), qr_mode);
                         draw_qr(ui, &payload, 150.0);
                     }
                 });

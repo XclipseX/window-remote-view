@@ -7,6 +7,7 @@ pub const LAN_PORT: u16 = 47800;
 
 pub fn port_for(mode: Mode) -> u16 {
     match mode {
+        Mode::Both => LAN_PORT,
         Mode::Usb => 0,
         Mode::Lan => LAN_PORT,
         Mode::Adb => ADB_PORT,

@@ -285,7 +285,7 @@ mod imp {
         if let Some(p) = service_config_path() {
             // The boot daemon exists for the plug-in-USB-at-power-on case: a GUI session that
             // happened to run LAN-only must not turn the next boot into a LAN-only daemon.
-            let keep_old_args = !args.iter().any(|a| a == "--usb") && p.exists();
+            let keep_old_args = !args.iter().any(|a| a == "--usb" || a == "--both") && p.exists();
             let args = if keep_old_args { ServiceBootConfig::load_from(&p).args } else { args.to_vec() };
             let cfg = ServiceBootConfig { enabled, args };
             let _ = cfg.save_to(&p);

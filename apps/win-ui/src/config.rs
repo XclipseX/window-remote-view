@@ -6,7 +6,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// USB and Wi-Fi/LAN served at the same time (`--both`).
     #[default]
+    Both,
     Usb,
     Lan,
     Adb,
@@ -15,6 +17,7 @@ pub enum Mode {
 impl Mode {
     pub fn flag(self) -> &'static str {
         match self {
+            Mode::Both => "--both",
             Mode::Usb => "--usb",
             Mode::Lan => "--lan",
             Mode::Adb => "--adb",
@@ -22,6 +25,7 @@ impl Mode {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Mode::Both => "both",
             Mode::Usb => "usb",
             Mode::Lan => "lan",
             Mode::Adb => "adb",
@@ -114,7 +118,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: Mode::Usb,
+            mode: Mode::Both,
             resolution: None,
             fps: Preset::Auto.fps(),
             idle_fps: DEFAULT_IDLE_FPS,
@@ -318,6 +322,7 @@ mod tests {
         let c = Config { resolution: Some((1920, 1080)), mode: Mode::Lan, ..Default::default() };
         let a = c.host_args();
         assert_eq!(a[0], "--lan");
+        assert_eq!(Config::default().host_args()[0], "--both");
         assert!(a.windows(2).any(|w| w == ["--width", "1920"]));
         assert_eq!(a.last().unwrap(), "--json-status");
         assert!(!a.contains(&"--monitor".to_string()));

@@ -6,7 +6,7 @@ single `RemoteView.exe`; the GUI starts the engine by re-launching itself as
 Either way it runs as a subprocess with `--json-status`:
 
 ```
-rv-host [--usb|--lan|--adb] [--otp N] [--width W --height H] [--fps F] [--quality 1-100]
+rv-host [--both|--usb|--lan|--adb] [--otp N] [--width W --height H] [--fps F] [--quality 1-100]
         [--codec auto|hevc|h264] [--encoder auto|hw|sw] [--display mirror|extend] [--monitor NAME] [--json-status]
 ```
 
@@ -16,6 +16,28 @@ must be given together (encoded size; never upscaled above the captured size).
 
 With `--json-status`, **stdout carries only JSON lines** (one object per line, UTF-8).
 Human logs go to stderr. Closing stdin makes the host exit.
+
+### `--both` (USB + Wi-Fi at the same time, the GUI / service default)
+
+`--both` (equivalently `--usb --lan` together, any order) serves the USB (AOA, adb fallback) link and
+the LAN link (UDP 47800 + discovery beacon) concurrently. One capture+encode pipeline is fanned out to
+at most two clients, one per transport; each has its own session (LAN gets FEC, USB none). Input from
+either client is injected. Shared settings: lower requested `quality` wins, HEVC only if every client
+decodes it, stream size follows the primary client (USB when present), fps = the slowest client's max.
+Protocol differences (all additive):
+
+* `status.link` / `peer` / `state` describe the most advanced client (streaming > connected >
+  connecting > waiting; USB wins ties); `link` is `none` while nobody is connected; with two clients
+  `peer` is `"A + B"`. `status` gains an optional `clients` array
+  `[{"link":"usb|lan","state":"...","peer":"...|null","name":"...|null"}]` (absent in single modes).
+  `status.otp` stays the LAN PIN (USB needs none).
+* `devices` may contain an item `{"kind":"lan","name":"<DeviceInfo name>","serial":"ip:port",
+  "connected":true,...}` for the connected Wi-Fi client (never a candidate: `driver_ok` is true).
+* `connect` makes the USB opener probe immediately. `new_otp` restarts a not-yet-connected LAN session.
+* A broken USB link only frees the USB slot (sticky re-probe: every 200 ms for 15 s, then whenever the
+  device is present); the Wi-Fi client is not disturbed. A new client forces an IDR for everybody.
+* The virtual display is only resized (`client_mode.txt` + worker restart) for the first client that
+  connects; a Wi-Fi client alone does not resize it while a USB device is attached.
 
 ## stdout events
 
@@ -108,7 +130,7 @@ it when the pipe answers and falls back to a plain child process otherwise (same
   `{"op":"spawn","args":["--usb","--fps","60","--json-status"]}`. `args` are the engine arguments
   from the top of this document, *without* `--host-worker`.
 * The service **validates** `args` against an allow-list (`rv_host_win::service_proto`): only
-  `--usb --adb --lan --json-status` and `--display --mode --fps --width --height --quality --codec
+  `--both --usb --adb --lan --json-status` and `--display --mode --fps --width --height --quality --codec
   --encoder --bitrate-mbps --otp --monitor <value>` with well-formed values (`--monitor` must be a
   GDI name such as `\\.\DISPLAY1`); anything else (`--host-path`, `--bind`, paths, `--list`,
   `--scan-all`, ...) is refused, and the engine's own parser must accept it as well. `--json-status`

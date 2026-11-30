@@ -30,12 +30,14 @@ use rv_session::udp::{SharedPeer, UdpIo};
 use rv_session::{slider_to_bitrate, DatagramIo, HostSession, HostSessionEvent};
 use rv_usb_link::{adb, aoa, UsbDatagramLink};
 
-const USAGE: &str = "rv-host [--usb | --adb | --lan] [--otp N] [--width W --height H] [--fps F]
+const USAGE: &str = "rv-host [--both | --usb | --adb | --lan] [--otp N] [--width W --height H] [--fps F]
         [--idle-fps N (0 = off, default 10)]
         [--quality 1-100] [--codec auto|hevc|h264] [--encoder auto|hw|sw]
         [--display mirror|extend] [--json-status]
         [--mode WxH@Hz] [--output N] [--monitor NAME] [--bitrate-mbps N] [--bind ADDR:PORT]
         [--scan-all] [--list]
+  --both  USB (AOA) AND Wi-Fi/LAN at the same time: one capture+encode pipeline fanned out to up to
+          two clients (one per transport); same as `--usb --lan` together
   --usb   AOA bulk link, falls back to `adb reverse` (default when a device is attached)
   --adb   only the adb-reverse TCP fallback
   --lan   UDP on --bind (default 0.0.0.0:47800)
@@ -77,7 +79,11 @@ enum Mode {
     Usb,
     Adb,
     Lan,
+    /// USB and LAN served simultaneously (see `multi.rs`).
+    Both,
 }
+
+mod multi;
 
 struct Args {
     mode: Mode,
@@ -132,13 +138,21 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         list: false,
     };
     let mut explicit_mode = false;
+    let (mut saw_usb, mut saw_lan) = (false, false);
     let mut it = argv.into_iter();
     while let Some(k) = it.next() {
         let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         match k.as_str() {
-            "--usb" => a.mode = Mode::Usb,
+            "--usb" => {
+                a.mode = Mode::Usb;
+                saw_usb = true;
+            }
             "--adb" => a.mode = Mode::Adb,
-            "--lan" => a.mode = Mode::Lan,
+            "--lan" => {
+                a.mode = Mode::Lan;
+                saw_lan = true;
+            }
+            "--both" => a.mode = Mode::Both,
             "--display" => match val("--display")?.as_str() {
                 "extend" => (a.mirror, a.virtual_primary) = (false, false),
                 "mirror" => (a.mirror, a.virtual_primary) = (true, false),
@@ -202,6 +216,10 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             "-h" | "--help" => return Err(String::new()),
             o => return Err(format!("unknown argument {o}")),
         }
+    }
+    // `--usb --lan` (in any order) = both transports at once.
+    if saw_usb && saw_lan {
+        a.mode = Mode::Both;
     }
     if (a.width == 0) != (a.height == 0) {
         return Err("--width and --height must be given together".into());
@@ -485,9 +503,13 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
 }
 
 fn open_usb(a: &Args, token: &str) -> Result<(Transport, &'static str), String> {
-    if a.mode != Mode::Adb {
+    open_usb_opts(a.mode == Mode::Adb, a.scan_all, token)
+}
+
+fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str) -> Result<(Transport, &'static str), String> {
+    if !adb_only {
         let info = aoa::AccessoryInfo::new(&control::computer_name(), token);
-        match aoa::AoaDevice::connect(&info, a.scan_all, Duration::from_secs(8)) {
+        match aoa::AoaDevice::connect(&info, scan_all, Duration::from_secs(8)) {
             Ok(dev) => {
                 let loc = dev.location();
                 info!("USB: AOA accessory open bus={} addr={} iface={} ep_in=0x{:02x} ep_out=0x{:02x}", loc.bus, loc.address, loc.iface, loc.ep_in, loc.ep_out);
@@ -548,6 +570,14 @@ struct Shared {
     dev_refresh: AtomicBool,
     /// The input desktop is the lock screen / a secure desktop (nothing can be captured or injected).
     locked: AtomicBool,
+    /// Both mode: no USB client / pending transport exists, the opener thread may probe the device.
+    usb_slot_free: AtomicBool,
+    /// Both mode: probe USB right now (GUI "Kết nối").
+    usb_kick: AtomicBool,
+    /// Both mode: `mono_ms() + 1` when an open USB link broke (0 = none): probe fast for a while.
+    usb_lost_ms: AtomicU64,
+    /// Both mode: (name, address) of the connected Wi-Fi client, shown in the device list.
+    lan_peer_name: Mutex<Option<(String, String)>>,
     /// Desktop rectangle of the display being captured (follows mode changes).
     cap_rect: Mutex<crate::Rect>,
     /// Updated GDI output name if SudoVDA is renumbered after Winlogon -> Default or sleep/wake.
@@ -1269,6 +1299,12 @@ fn list_devices_with(scan_all: bool, link_open: bool, probe_accessory: bool, pee
     v
 }
 
+/// Both mode: the connected Wi-Fi client as a device row (`kind: "lan"`).
+fn lan_device_item(sh: &Shared) -> Option<DeviceItem> {
+    let (name, addr) = sh.lan_peer_name.lock().ok()?.clone()?;
+    Some(DeviceItem { kind: "lan".into(), name, serial: addr, vid: 0, pid: 0, accessory: false, driver_ok: true, connected: true })
+}
+
 /// One-shot device scan for the GUI. The GUI process must call this ONLY while
 /// no host worker runs (it opens devices to read strings / test the driver);
 /// while the worker runs the GUI uses the worker's `devices` events instead.
@@ -1279,7 +1315,9 @@ pub fn scan_devices(last_name: &mut Option<String>) -> Vec<DeviceItem> {
 fn list_devices(scan_all: bool, sh: &Shared, last_name: &mut Option<String>) -> Vec<DeviceItem> {
     let peer_name = sh.peer_name.lock().unwrap().clone();
     let link_open = sh.usb_link_open.load(Ordering::Relaxed);
-    list_devices_with(scan_all, link_open, !link_open, peer_name.as_deref(), last_name)
+    let mut v = list_devices_with(scan_all, link_open, !link_open, peer_name.as_deref(), last_name);
+    v.extend(lan_device_item(sh));
+    v
 }
 
 fn devices_thread(scan_all: bool, sh: Arc<Shared>) {
@@ -1287,7 +1325,7 @@ fn devices_thread(scan_all: bool, sh: Arc<Shared>) {
     let mut last_name: Option<String> = None;
     while !sh.stop.load(Ordering::Relaxed) {
         let items = list_devices(scan_all, &sh, &mut last_name);
-        sh.usb_present.store(!items.is_empty(), Ordering::Relaxed);
+        sh.usb_present.store(items.iter().any(|d| d.kind != "lan"), Ordering::Relaxed);
         if last.as_ref() != Some(&items) {
             if control::json_mode() {
                 control::emit(&control::devices_json(&items));
@@ -1368,6 +1406,8 @@ struct Ctx {
     /// device): while set we poll the device every ~200 ms and re-run the AOA switch, for
     /// unlimited time (never falls back to LAN once a USB session existed; only Stop ends it), without touching the virtual display or the video worker.
     usb_lost_at: Option<Instant>,
+    /// Both mode: per-client summary appended to every `status` event (`clients`); empty otherwise.
+    clients_json: Vec<serde_json::Value>,
 }
 
 impl Ctx {
@@ -1400,7 +1440,11 @@ impl Ctx {
     fn emit_status(&self) {
         info!("status: {} link={} peer={:?} otp={} - {}", self.state.as_str(), self.link, self.peer, self.otp, self.message);
         if control::json_mode() {
-            control::emit(&control::status_json(self.state, self.link, self.peer.as_deref(), &self.otp, &self.message));
+            let mut v = control::status_json(self.state, self.link, self.peer.as_deref(), &self.otp, &self.message);
+            if !self.clients_json.is_empty() {
+                v["clients"] = serde_json::Value::Array(self.clients_json.clone());
+            }
+            control::emit(&v);
         }
     }
 
@@ -1454,6 +1498,7 @@ impl Ctx {
             Command::Connect { serial } => {
                 info!("connect requested (device {serial:?}): retrying USB now");
                 self.usb_backoff_until = Instant::now();
+                sh.usb_kick.store(true, Ordering::Relaxed);
                 sh.dev_refresh.store(true, Ordering::Relaxed);
             }
             Command::Stop => {
@@ -1516,7 +1561,8 @@ impl Ctx {
         let want_usb = match self.args.mode {
             Mode::Usb | Mode::Adb => true,
             Mode::Lan => false,
-            Mode::Auto => {
+            // Both never goes through here (multi::run_both); behaves like Auto if it ever did.
+            Mode::Auto | Mode::Both => {
                 sticky || (self.sh.usb_present.load(Ordering::Relaxed) && Instant::now() >= self.usb_backoff_until)
             }
         };
@@ -2115,6 +2161,10 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         peer_name: Mutex::new(None),
         dev_refresh: AtomicBool::new(false),
         locked: AtomicBool::new(false),
+        usb_slot_free: AtomicBool::new(true),
+        usb_kick: AtomicBool::new(false),
+        usb_lost_ms: AtomicU64::new(0),
+        lan_peer_name: Mutex::new(None),
         cap_rect: Mutex::new(crate::Rect::default()),
         preferred_output: Mutex::new(None),
     });
@@ -2122,7 +2172,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         Mode::Usb => "usb",
         Mode::Adb => "adb",
         Mode::Lan => "lan",
-        Mode::Auto => "none",
+        Mode::Auto | Mode::Both => "none",
     };
     if a.json {
         control::emit(&control::status_json(State::Starting, link0, None, &otp, "Đang khởi động host..."));
@@ -2288,8 +2338,14 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         message: String::new(),
         usb_backoff_until: Instant::now(),
         usb_lost_at: None,
+        clients_json: Vec::new(),
     };
     info!("capture size {w}x{h}");
+
+    // `--both`: USB and Wi-Fi/LAN at the same time (fan-out), own loop in multi.rs.
+    if ctx.args.mode == Mode::Both {
+        return multi::run_both(&mut ctx);
+    }
 
     // Reconnect loop: never exits on a client disconnect, only on stop/fatal.
     loop {
@@ -2370,6 +2426,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usb_plus_lan_selects_both_transports() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_args(v(&["--both"])).unwrap().mode == Mode::Both);
+        assert!(parse_args(v(&["--usb", "--lan"])).unwrap().mode == Mode::Both);
+        assert!(parse_args(v(&["--lan", "--usb"])).unwrap().mode == Mode::Both);
+        assert!(parse_args(v(&["--usb"])).unwrap().mode == Mode::Usb);
+        assert!(parse_args(v(&["--lan"])).unwrap().mode == Mode::Lan);
+    }
+
+    #[test]
     fn fit_keeps_the_capture_aspect_and_never_enlarges() {
         // no limit / limit larger than the capture: the capture size as is
         assert_eq!(fit_size(2880, 1800, 0, 0), (2880, 1800));
@@ -2422,6 +2488,10 @@ mod tests {
             peer_name: Mutex::new(None),
             dev_refresh: AtomicBool::new(false),
             locked: AtomicBool::new(false),
+            usb_slot_free: AtomicBool::new(true),
+            usb_kick: AtomicBool::new(false),
+            usb_lost_ms: AtomicU64::new(0),
+            lan_peer_name: Mutex::new(None),
             cap_rect: Mutex::new(crate::Rect::default()),
             preferred_output: Mutex::new(None),
         });
