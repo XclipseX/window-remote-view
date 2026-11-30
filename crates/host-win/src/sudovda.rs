@@ -30,11 +30,73 @@ pub const HARDWARE_ID: &str = r"Root\SudoMaker\SudoVDA";
 /// Fixed monitor identity so Windows remembers scale/position for "the RemoteView display".
 pub const MONITOR_GUID: u128 = 0x5256_5645_5701_4e9a_9d6b_5245_4d4f_5445;
 
+/// Stamp (FNV-1a 64 of the bundled `SudoVDA.inf`) identifying the driver build. Written to
+/// `%ProgramData%\RemoteView\vdd_installed.txt` after a successful install; the GUI compares it with
+/// the stamp of the inf it ships to decide whether the installed driver is outdated.
+pub fn inf_stamp(inf_bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in inf_bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn installed_stamp_path() -> Option<std::path::PathBuf> {
+    crate::control::shared_data_dir().map(|d| d.join("vdd_installed.txt"))
+}
+
+/// Stamp stored by the last successful install, if any.
+pub fn installed_stamp() -> Option<String> {
+    let t = std::fs::read_to_string(installed_stamp_path()?).ok()?;
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Records the stamp of the inf that was just installed (elevated installer).
+pub fn write_installed_stamp(stamp: &str) {
+    if let Some(p) = installed_stamp_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, stamp);
+    }
+}
+
+/// Health of the SudoVDA install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverHealth {
+    /// Device interface exists (driver loaded and running).
+    pub interface: bool,
+    /// Device node exists in the Display class.
+    pub node: bool,
+    /// Configuration Manager problem code of the node (0 = none, e.g. 10 = cannot start,
+    /// 22 = disabled, 28 = no driver).
+    pub problem: u32,
+}
+
+impl DriverHealth {
+    pub fn ok(&self) -> bool {
+        self.interface && self.node && self.problem == 0
+    }
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
 #[cfg(not(windows))]
 pub fn driver_present() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn driver_health() -> DriverHealth {
+    DriverHealth { interface: false, node: false, problem: 0 }
+}
+
+/// Removes any RemoteView monitor left over from a previous run (non-Windows: nothing to do).
+#[cfg(not(windows))]
+pub fn remove_leftover_monitors() -> bool {
     false
 }
 
@@ -578,6 +640,57 @@ mod imp {
         }
     }
 
+    /// Interface + device-node + problem-code check of the installed driver.
+    pub fn driver_health() -> DriverHealth {
+        let interface = driver_present();
+        let mut node = false;
+        let mut problem = 0u32;
+        // SAFETY: SetupDi enumeration of the display class; CM_Get_DevNode_Status gets valid
+        // out-pointers; the set is destroyed before returning.
+        unsafe {
+            if let Ok(set) = SetupDiGetClassDevsW(Some(&DISPLAY_CLASS), PCWSTR::null(), None, SETUP_DI_GET_CLASS_DEVS_FLAGS(0)) {
+                let mut i = 0;
+                loop {
+                    let mut d = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+                    if SetupDiEnumDeviceInfo(set, i, &mut d).is_err() {
+                        break;
+                    }
+                    i += 1;
+                    let mut buf = [0u8; 1024];
+                    if SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_HARDWAREID, None, Some(&mut buf), None).is_ok() {
+                        let w: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                        if String::from_utf16_lossy(&w).to_ascii_lowercase().contains("sudomaker\\sudovda") {
+                            node = true;
+                            let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+                            let mut prob = CM_PROB(0);
+                            if CM_Get_DevNode_Status(&mut status, &mut prob, d.DevInst, 0) == CR_SUCCESS && (status.0 & DN_HAS_PROBLEM.0) != 0 {
+                                problem = prob.0.max(1);
+                            }
+                            break;
+                        }
+                    }
+                }
+                let _ = SetupDiDestroyDeviceInfoList(set);
+            }
+        }
+        DriverHealth { interface, node, problem }
+    }
+
+    /// Removes a leftover RemoteView monitor (IOCTL REMOVE with our GUID). Returns true when the
+    /// driver accepted the request. Only call when no live worker owns the monitor.
+    pub fn remove_leftover_monitors() -> bool {
+        let Ok(h) = open_device() else {
+            return false;
+        };
+        let guid = GUID::from_u128(MONITOR_GUID);
+        let ok = ioctl::<GUID, ()>(h, IOCTL_REMOVE, Some(&guid), None).is_ok();
+        // SAFETY: handle from CreateFileW, not used afterwards.
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        ok
+    }
+
     /// Installs the driver from `dir` (SudoVDA.inf, sudovda.cat, SudoVDA.dll, sudovda.cer).
     /// Must run elevated. Mirrors Apollo's install.bat (certutil + nefcon) with SetupAPI.
     pub fn install(dir: &std::path::Path) -> Result<(), String> {
@@ -626,6 +739,9 @@ mod imp {
             if reboot.as_bool() {
                 warn!("sudovda: Windows yêu cầu khởi động lại");
             }
+        }
+        if let Ok(bytes) = std::fs::read(&inf) {
+            write_installed_stamp(&inf_stamp(&bytes));
         }
         Ok(())
     }

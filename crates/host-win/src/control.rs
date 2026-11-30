@@ -84,6 +84,9 @@ pub enum Command {
     RequestIdr,
     RequestLog,
     NewOtp,
+    /// Rebuild the virtual display from scratch for the next client Hello (forget the stale
+    /// `client_mode.txt` size; the worker restarts once and SudoVDA recreates the monitor).
+    ResetDisplay,
     /// Retry the USB link now (clears the LAN fallback backoff), for the
     /// device card the user clicked. `serial` is the item's `serial` (may be empty).
     Connect { serial: String },
@@ -130,6 +133,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "request_idr" => Ok(Command::RequestIdr),
         "request_log" => Ok(Command::RequestLog),
         "new_otp" => Ok(Command::NewOtp),
+        "reset_display" => Ok(Command::ResetDisplay),
         "connect" => Ok(Command::Connect {
             serial: v.get("serial").and_then(Value::as_str).unwrap_or("").to_string(),
         }),
@@ -365,6 +369,7 @@ mod tests {
         assert_eq!(parse_command(r#"{"cmd":"request_idr"}"#), Ok(Command::RequestIdr));
         assert_eq!(parse_command(r#"{"cmd":"request_log"}"#), Ok(Command::RequestLog));
         assert_eq!(parse_command(r#"{"cmd":"new_otp"}"#), Ok(Command::NewOtp));
+        assert_eq!(parse_command(r#"{"cmd":"reset_display"}"#), Ok(Command::ResetDisplay));
         assert_eq!(parse_command(r#"{"cmd":"stop"}"#), Ok(Command::Stop));
         assert_eq!(
             parse_command(r#"{"cmd":"connect","serial":"1-5"}"#),

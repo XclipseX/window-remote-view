@@ -137,6 +137,8 @@ pub enum HostCmd {
     RequestIdr,
     RequestLog,
     NewOtp,
+    /// Drop the stale virtual-display size; recreate the monitor at the next client Hello.
+    ResetDisplay,
     /// Retry the USB link now for this device card.
     Connect { serial: String },
     Stop,

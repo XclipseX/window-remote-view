@@ -588,6 +588,10 @@ fn hw_gave_up(kind: EncoderKind, uses_d3d: bool, hevc_ok: bool, reason: &str) {
 /// 16-px aligned resolutions instead of odd sizes like 2556x1600.
 static VDD_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by the `reset_display` command: the next client Hello rebuilds the virtual display even
+/// when the remembered size already matches (so it always follows the device plugged in now).
+static RESET_DISPLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn client_mode_path() -> Option<std::path::PathBuf> {
     crate::control::shared_data_dir().map(|d| d.join("client_mode.txt"))
 }
@@ -612,8 +616,12 @@ fn adopt_client_mode(sh: &Shared, max_w: u32, max_h: u32) {
     }
     let want = (max_w & !1, max_h & !1);
     let have = read_client_mode().unwrap_or((2800, 1752));
-    if want == have {
+    let forced = RESET_DISPLAY_PENDING.swap(false, Ordering::SeqCst);
+    if want == have && !forced {
         return;
+    }
+    if forced {
+        info!("vdd: tạo lại màn hình ảo theo thiết bị {}x{} (reset khi mở ứng dụng)", want.0, want.1);
     }
     if let Some(p) = client_mode_path() {
         if let Some(d) = p.parent() {
@@ -1356,6 +1364,13 @@ impl Ctx {
                 } else {
                     info!("resolution -> {width}x{height}");
                 }
+            }
+            Command::ResetDisplay => {
+                if let Some(p) = client_mode_path() {
+                    let _ = std::fs::remove_file(&p);
+                }
+                RESET_DISPLAY_PENDING.store(true, Ordering::SeqCst);
+                info!("vdd: reset màn hình ảo: bỏ kích thước cũ, sẽ tạo lại theo thiết bị ở lần kết nối kế tiếp");
             }
             Command::RequestIdr => {
                 sh.idr.store(true, Ordering::Relaxed);

@@ -54,6 +54,40 @@ pub fn vdd_bundled() -> bool {
         || std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("sudovda").join("SudoVDA.inf").exists())).unwrap_or(false)
 }
 
+/// Stamp of the `SudoVDA.inf` bundled in this build (None when the build carries no driver).
+pub fn bundled_vdd_stamp() -> Option<String> {
+    #[cfg(feature = "embed-vdd")]
+    {
+        VDD_FILES.iter().find(|(n, _)| *n == "SudoVDA.inf").map(|(_, b)| rv_host_win::sudovda::inf_stamp(b))
+    }
+    #[cfg(not(feature = "embed-vdd"))]
+    {
+        let me = std::env::current_exe().ok()?;
+        let inf = me.parent()?.join("sudovda").join("SudoVDA.inf");
+        std::fs::read(inf).ok().map(|b| rv_host_win::sudovda::inf_stamp(&b))
+    }
+}
+
+/// Launch-time health check of the virtual display driver. `Ok(())` = healthy and up to date;
+/// `Err(reason)` = it should be (re)installed (reason is a Vietnamese log line).
+pub fn vdd_health_check() -> Result<(), String> {
+    let h = rv_host_win::sudovda::driver_health();
+    if !h.interface || !h.node {
+        return Err("chưa cài hoặc thiết bị SudoVDA không chạy".into());
+    }
+    if h.problem != 0 {
+        return Err(format!("thiết bị SudoVDA báo lỗi (mã {})", h.problem));
+    }
+    if let Some(bundled) = bundled_vdd_stamp() {
+        match rv_host_win::sudovda::installed_stamp() {
+            Some(s) if s == bundled => {}
+            Some(_) => return Err("phiên bản driver đã cài khác bản đi kèm".into()),
+            None => return Err("chưa có dấu phiên bản driver đã cài".into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 use crate::service::INSTALL_ALL_FLAG;
 

@@ -67,6 +67,10 @@ pub struct App {
     /// Virtual display driver install in progress / already attempted this run.
     vdd_busy: bool,
     vdd_tried: bool,
+    /// Launch health check found the driver missing/broken/outdated.
+    vdd_needs_install: bool,
+    /// Send `reset_display` to the worker on its next status event (once per launch).
+    reset_display_pending: bool,
     vdd_present: bool,
     /// RemoteView service (shows / controls the lock screen) is registered.
     svc_present: bool,
@@ -263,6 +267,8 @@ impl App {
             driver_note: None,
             vdd_busy: false,
             vdd_tried: false,
+            vdd_needs_install: false,
+            reset_display_pending: false,
             vdd_present: rv_host_win::sudovda::driver_present(),
             svc_present,
             svc_needs_refresh,
@@ -301,8 +307,12 @@ impl App {
             }
             // Cài driver màn hình ảo + dịch vụ RemoteView (xem/điều khiển cả màn hình khóa) ngay lần
             // đầu mở app: một hộp thoại UAC, không cần bấm nút. Thiếu dịch vụ (driver đã có) vẫn chạy một lần.
+            if cfg!(windows) {
+                app.vdd_launch_reset();
+            }
             if cfg!(windows) && !app.cfg.vdd_auto_declined {
-                if driver::vdd_bundled() && !app.vdd_present {
+                if driver::vdd_bundled() && app.vdd_needs_install {
+                    // Driver missing, unhealthy or older than the bundled one: reinstall (1 UAC).
                     app.install_vdd(false);
                 } else if !app.svc_present {
                     app.install_service();
@@ -395,6 +405,43 @@ impl App {
         self.cfg.display != Display::Mirror || self.outputs.is_empty()
     }
 
+    /// Every launch: check the SudoVDA driver (interface + device problem code + version stamp),
+    /// remember whether a reinstall is needed, and reset the virtual monitor state so it is rebuilt
+    /// for the device plugged in now (client_mode.txt removed; `reset_display` is sent to the worker
+    /// once it reports its first status, see `handle_event`).
+    fn vdd_launch_reset(&mut self) {
+        self.log(LogLevel::Info, "vdd: kiểm tra driver màn hình ảo…".into());
+        match driver::vdd_health_check() {
+            Ok(()) => {
+                self.vdd_needs_install = false;
+                self.log(LogLevel::Info, "vdd: driver khỏe và đúng phiên bản, không cần cài lại".into());
+            }
+            Err(why) => {
+                self.vdd_needs_install = driver::vdd_bundled();
+                let msg = if self.vdd_needs_install {
+                    format!("vdd: {why} → cài lại driver tự động (1 hộp thoại UAC)")
+                } else {
+                    format!("vdd: {why} (bản build này không kèm driver nên không tự cài)")
+                };
+                self.log(LogLevel::Warn, msg);
+            }
+        }
+        // No service-owned worker yet (it would own the live monitor): drop any monitor a crashed
+        // run left behind. With the service installed the worker does this itself before ADD.
+        if cfg!(windows) && !self.vdd_needs_install && !driver::service_installed() {
+            let removed = rv_host_win::sudovda::remove_leftover_monitors();
+            self.log(LogLevel::Info, format!("vdd: dọn màn hình ảo cũ còn sót ({})", if removed { "đã gửi lệnh gỡ" } else { "không có gì để gỡ" }));
+        }
+        // Stale size of the previous device: forget it so the next Hello decides.
+        if let Some(p) = rv_host_win::control::shared_data_dir().map(|d| d.join("client_mode.txt")) {
+            if std::fs::remove_file(&p).is_ok() {
+                self.log(LogLevel::Info, "vdd: xóa kích thước màn hình ảo cũ (client_mode.txt)".into());
+            }
+        }
+        self.reset_display_pending = true;
+        self.log(LogLevel::Info, "vdd: tạo lại màn hình ảo theo thiết bị đang cắm khi thiết bị kết nối".into());
+    }
+
     fn install_vdd(&mut self, then_start: bool) {
         self.vdd_busy = true;
         self.vdd_tried = true;
@@ -423,6 +470,9 @@ impl App {
 
     fn vdd_done(&mut self, (result, then_start): (DriverResult, bool)) {
         self.vdd_busy = false;
+        if result == DriverResult::Installed {
+            self.vdd_needs_install = false;
+        }
         self.vdd_present = rv_host_win::sudovda::driver_present();
         self.svc_present = driver::service_installed();
         match result {
@@ -589,6 +639,10 @@ impl App {
     fn handle_event(&mut self, ev: HostEvent) {
         match ev {
             HostEvent::Status(s) => {
+                if std::mem::take(&mut self.reset_display_pending) {
+                    self.log(LogLevel::Info, "vdd: gửi lệnh tạo lại màn hình ảo theo thiết bị cho host".into());
+                    self.send(HostCmd::ResetDisplay);
+                }
                 if let Some(otp) = &s.otp {
                     self.pin = Some(otp.clone());
                 }
@@ -1461,8 +1515,11 @@ impl App {
                             ui.colored_label(Color32::from_rgb(230, 160, 40), "Chưa cài");
                         }
                         let can = cfg!(windows) && driver::vdd_bundled() && !self.vdd_busy;
-                        if ui.add_enabled(can, egui::Button::new("Cài / cài lại")).clicked() {
-                            self.install_vdd(false);
+                        if ui.add_enabled(can, egui::Button::new("Cài lại driver màn hình ảo")).clicked() {
+                            self.log(LogLevel::Info, "vdd: người dùng yêu cầu cài lại driver màn hình ảo".into());
+                            self.started_during_install = self.running;
+                            self.reset_display_pending = true;
+                            self.install_vdd(true);
                         }
                     });
                     ui.end_row();

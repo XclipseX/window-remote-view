@@ -62,6 +62,7 @@ Human logs go to stderr. Closing stdin makes the host exit.
 {"cmd":"request_idr"}
 {"cmd":"request_log"}
 {"cmd":"new_otp"}
+{"cmd":"reset_display"}
 {"cmd":"connect","serial":"1-5"}
 {"cmd":"stop"}
 ```
@@ -72,6 +73,7 @@ bitrate live (no re-init when the encoder supports it); `set_fps` / `set_resolut
 the encoder (the client is told through `StreamConfig`). `set_resolution` with `width: 0, height: 0`
 resets to native / client-matched capture resolution ("theo thiết bị nhận"). `request_log` sends
 `ControlMessage::RequestLog` to the connected Android client so it uploads its diagnostic log.
+`reset_display` (sent by the GUI once on every launch) deletes the stale `%ProgramData%\RemoteView\client_mode.txt` and arms a one-shot flag: at the next client `Hello` the worker rewrites the file with that client's size and restarts once, so SudoVDA drops and recreates the monitor at the size/refresh of the device plugged in now (even if the remembered size already matches). No effect when an explicit `--width/--height` is set.
 `new_otp` re-emits `status` with the new OTP; if a client is already connected it applies to the
 next connection. `stop` shuts down (process exits within 2 s at most).
 
