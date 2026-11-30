@@ -38,6 +38,9 @@ pub struct WinInjector {
     touch_retry_at: Option<Instant>,
     /// Last pen pixel position (to lift the pen on release).
     pen_pos: (i32, i32),
+    /// Rate limit for touch diagnostics (last log time, suppressed count).
+    touch_log_at: Option<Instant>,
+    touch_log_suppressed: u32,
 }
 
 // The synthetic device handles are plain handles, used from one thread.
@@ -45,7 +48,7 @@ unsafe impl Send for WinInjector {}
 
 fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHETICPOINTERDEVICE>) {
     unsafe {
-        let touch_dev = match CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_NONE) {
+        let touch_dev = match CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_DEFAULT) {
             Ok(d) => Some(d),
             Err(e) => {
                 crate::control::log(
@@ -55,7 +58,7 @@ fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHET
                 None
             }
         };
-        let pen_dev = match CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) {
+        let pen_dev = match CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) {
             Ok(d) => Some(d),
             Err(e) => {
                 crate::control::log(
@@ -71,7 +74,7 @@ fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHET
 
 fn create_touch_device_only() -> Option<HSYNTHETICPOINTERDEVICE> {
     // SAFETY: plain Win32 call returning an owned device handle.
-    unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_NONE) }.ok()
+    unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_DEFAULT) }.ok()
 }
 
 impl WinInjector {
@@ -91,6 +94,8 @@ impl WinInjector {
             touch_fail: 0,
             touch_retry_at: None,
             pen_pos: (0, 0),
+            touch_log_at: None,
+            touch_log_suppressed: 0,
         })
     }
 
@@ -132,6 +137,18 @@ impl WinInjector {
         if self.fallback_touch_id.take().is_some() {
             let _ = self.send_inputs(&[self.mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)]);
         }
+    }
+
+    /// Warn-level touch diagnostic, at most one line per 2 s (suppressed count is appended).
+    fn touch_warn(&mut self, msg: &str) {
+        let now = Instant::now();
+        if self.touch_log_at.map_or(false, |t| now.duration_since(t) < Duration::from_secs(2)) {
+            self.touch_log_suppressed += 1;
+            return;
+        }
+        self.touch_log_at = Some(now);
+        let n = std::mem::take(&mut self.touch_log_suppressed);
+        crate::control::log(crate::control::Level::Warn, &format!("input: touch: {msg} (+{n} suppressed)"));
     }
 
     /// Creates the touch device again after a failure streak, at most every [`DEVICE_RETRY_BACKOFF`].
@@ -289,6 +306,7 @@ impl WinInjector {
         }
         self.maybe_recreate_touch_dev();
         let Some(touch_dev) = self.touch_dev else {
+            self.touch_warn("no synthetic touch device -> mouse fallback");
             return self.inject_touch_as_mouse(points);
         };
         let now = Instant::now();
@@ -304,6 +322,8 @@ impl WinInjector {
             })
             .collect();
         if pts.is_empty() {
+            let desc: Vec<String> = points.iter().map(|p| format!("id{}/ph{}", p.id, p.phase)).collect();
+            self.touch_warn(&format!("dropped {} (contact unknown to Windows / limit; known={})", desc.join(","), self.contacts.len()));
             return Ok(());
         }
 
@@ -354,6 +374,7 @@ impl WinInjector {
             self.contacts.clear();
             self.last_touch_inject.clear();
             self.touch_fail += 1;
+            self.touch_warn(&format!("InjectSyntheticPointerInput failed #{} ({e}); falling back to mouse", self.touch_fail));
             if self.touch_fail >= 3 {
                 // Wedged device: drop it and retry creation only after a back-off (no storm).
                 // SAFETY: we own the handle.
