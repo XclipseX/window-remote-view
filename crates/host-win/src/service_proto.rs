@@ -558,7 +558,18 @@ mod tests {
         assert!(parse_spawn_line(r#"{"op":"run","args":[]}"#).is_err());
         assert!(parse_spawn_line(r#"{"op":"spawn"}"#).is_err());
         assert!(parse_spawn_line(r#"{"op":"spawn","args":[1]}"#).is_err());
-        assert!(parse_spawn_line(r#"{"op":"spawn","args":["--host-path","x"]}"#).is_err());
+        // Unknown / dangerous flags (and their value) are dropped, not rejected.
+        assert_eq!(
+            parse_spawn_line(r#"{"op":"spawn","args":["--host-path","x","--lan"]}"#).unwrap(),
+            v(&["--lan", "--json-status"])
+        );
+        assert_eq!(
+            parse_spawn_line(r#"{"op":"spawn","args":["--lan","--future-flag"]}"#).unwrap(),
+            v(&["--lan", "--json-status"])
+        );
+        // Known flags with bad values still error.
+        assert!(parse_spawn_line(r#"{"op":"spawn","args":["--fps","abc"]}"#).is_err());
+        assert!(parse_spawn_line(r#"{"op":"spawn","args":["--fps"]}"#).is_err());
     }
 
     #[test]
