@@ -41,6 +41,13 @@ pub struct WinInjector {
     /// Rate limit for touch diagnostics (last log time, suppressed count).
     touch_log_at: Option<Instant>,
     touch_log_suppressed: u32,
+    /// Keys currently held down on the host (scancode, extended). A lost key-up (client gone,
+    /// desktop switch) would leave e.g. Ctrl/Win stuck so that typing turns into shortcuts;
+    /// they are lifted in [`release_all`](Self::release_all).
+    held_keys: std::collections::BTreeSet<(u16, bool)>,
+    /// Rate limit for key diagnostics (last log time, suppressed count).
+    key_log_at: Option<Instant>,
+    key_log_suppressed: u32,
 }
 
 // The synthetic device handles are plain handles, used from one thread.
@@ -96,6 +103,9 @@ impl WinInjector {
             pen_pos: (0, 0),
             touch_log_at: None,
             touch_log_suppressed: 0,
+            held_keys: std::collections::BTreeSet::new(),
+            key_log_at: None,
+            key_log_suppressed: 0,
         })
     }
 
@@ -137,6 +147,27 @@ impl WinInjector {
         if self.fallback_touch_id.take().is_some() {
             let _ = self.send_inputs(&[self.mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)]);
         }
+        // Lift keys still held (stuck Ctrl/Alt/Win/Shift would turn typing into shortcuts).
+        let held = std::mem::take(&mut self.held_keys);
+        for (sc, ext) in held {
+            let mut f = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+            if ext {
+                f |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let _ = self.send_inputs(&[self.key(0, sc, f)]);
+        }
+    }
+
+    /// Warn-level key diagnostic ("input: key: ..."), at most one line per 2 s.
+    fn key_warn(&mut self, msg: &str) {
+        let now = Instant::now();
+        if self.key_log_at.map_or(false, |t| now.duration_since(t) < Duration::from_secs(2)) {
+            self.key_log_suppressed += 1;
+            return;
+        }
+        self.key_log_at = Some(now);
+        let n = std::mem::take(&mut self.key_log_suppressed);
+        crate::control::log(crate::control::Level::Warn, &format!("input: key: {msg} (+{n} suppressed)"));
     }
 
     /// Warn-level touch diagnostic, at most one line per 2 s (suppressed count is appended).
@@ -588,9 +619,34 @@ impl InputInjector for WinInjector {
                 if !*down {
                     f |= KEYEVENTF_KEYUP;
                 }
-                self.send_inputs(&[self.key(0, *scancode, f)])
+                let r = self.send_inputs(&[self.key(0, *scancode, f)]);
+                match &r {
+                    Ok(()) => {
+                        if *down {
+                            self.held_keys.insert((*scancode, *extended));
+                        } else {
+                            self.held_keys.remove(&(*scancode, *extended));
+                        }
+                    }
+                    Err(e) => {
+                        let err = std::io::Error::last_os_error();
+                        self.key_warn(&format!(
+                            "scancode 0x{scancode:02x}{} {}: {e} (os: {err})",
+                            if *extended { " ext" } else { "" },
+                            if *down { "down" } else { "up" },
+                        ));
+                    }
+                }
+                r
             }
-            InputEvent::Text(s) => self.inject_text(s),
+            InputEvent::Text(s) => {
+                let r = self.inject_text(s);
+                if let Err(e) = &r {
+                    let err = std::io::Error::last_os_error();
+                    self.key_warn(&format!("text ({} chars): {e} (os: {err})", s.chars().count()));
+                }
+                r
+            }
             InputEvent::Touch { points } => self.inject_touch(points),
             InputEvent::Pen { x, y, pressure, tilt_x, tilt_y, buttons, phase } => {
                 self.inject_pen(*x, *y, *pressure, *tilt_x, *tilt_y, *buttons, *phase)

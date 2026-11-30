@@ -24,6 +24,7 @@ updated: 2026-11-30
 - [[bugs/2026-11-30-service-wedge-boot-disable-black-video-touch-flood]] – service supervisor treo, Dừng tắt boot, Android không IDR, touch flood
 
 - [[bugs/2026-11-30-gui-service-version-skew-idle-fps]] – GUI mới + dịch vụ cũ từ chối `--idle-fps` -> vòng lặp restart; parser bỏ qua cờ lạ, GUI hiện lỗi thật, tự cập nhật dịch vụ
+- [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`
 
 ## Recent sessions
 - [[sessions/2026-11-30]] (service treo, Dừng tắt boot daemon, Android tự phục hồi hình, touch flood)

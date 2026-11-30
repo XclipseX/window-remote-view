@@ -1895,12 +1895,19 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                                 inj.set_display(*r);
                             }
                         }
+                        // Keys/text must not be dropped for 2 s after a failed injection (a lost key-up leaves
+                        // modifiers stuck): re-attach quickly for them; touch floods keep the 2 s limit.
+                        let reattach_gap = if matches!(event, rv_proto::InputEvent::Key { .. } | rv_proto::InputEvent::Text(_)) {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_secs(2)
+                        };
                         let mut res = inj.inject(&event);
                         // Forced re-attach + device re-creation at most once per 2 s: a persistent
                         // error must not destroy/create synthetic devices on every event.
                         if res.is_err()
                             && input_follow.active()
-                            && last_input_reattach.map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+                            && last_input_reattach.map_or(true, |t| t.elapsed() >= reattach_gap)
                         {
                             last_input_reattach = Some(Instant::now());
                             input_follow.force_poll();

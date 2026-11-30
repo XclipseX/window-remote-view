@@ -146,22 +146,23 @@ mod imp {
 
     pub struct Detector {
         uia: Option<IUIAutomation>,
-        follower: crate::session_state::DesktopFollower,
     }
 
     impl Detector {
         pub fn new() -> Self {
+            // SYSTEM: attach to the input desktop BEFORE COM init. An STA creates a hidden window, and
+            // a thread owning a window can never SetThreadDesktop again (ERROR_BUSY 0x800700AA,
+            // which spammed the log every 250 ms). Later desktop changes are not followed here.
+            let _ = crate::session_state::follow_input_desktop();
             // Dedicated STA thread: UIA wants a single-threaded apartment.
             let uia = unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
             };
-            let follower = crate::session_state::DesktopFollower::new("textfocus", Duration::from_millis(250), false);
-            Self { uia, follower }
+            Self { uia }
         }
 
         pub fn detect(&mut self, cap: Rect) -> Option<TextFocus> {
-            self.follower.poll(); // SYSTEM: follow the input desktop (Winlogon); no-op otherwise
             if let Some(f) = self.uia.as_ref().and_then(|u| uia_focus(u, cap)) {
                 return f;
             }
