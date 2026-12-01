@@ -74,7 +74,8 @@ class DirectTouchMapper(private val sink: InputSink) {
                 emit(ev, ev.actionIndex, TouchPhase.DOWN, w, h)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                dropPending()
+                view.removeCallbacks(flushRunnable)
+                flushPending()
                 emit(ev, ev.actionIndex, TouchPhase.DOWN, w, h)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -92,7 +93,8 @@ class DirectTouchMapper(private val sink: InputSink) {
                 }
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
-                dropPending()
+                view.removeCallbacks(flushRunnable)
+                flushPending()
                 emit(ev, ev.actionIndex, TouchPhase.UP, w, h)
             }
             MotionEvent.ACTION_CANCEL -> {

@@ -56,7 +56,7 @@ pub struct KbDevice {
 /// Real keyboard (not a consumer-control / precision-touchpad collection that is reported as a keyboard):
 /// `keys == 0` (unknown) is given the benefit of the doubt, otherwise needs a full key set.
 pub fn is_external_keyboard(d: &KbDevice) -> bool {
-    (d.keys == 0 || d.keys >= 30) && is_external_keyboard_name(&d.name)
+    (d.keys == 0 || d.keys >= 60) && is_external_keyboard_name(&d.name)
 }
 
 /// Compact one-line description for the log.
@@ -180,7 +180,7 @@ pub fn run(
         }
         // Detached keyboard: polled every 3 s and re-sent each time (1 byte) so that a client that
         // connects later learns it too; logged on change only.
-        if ext_at.map_or(true, |t| t.elapsed() >= EXT_KEYBOARD_POLL) {
+        if ext_at.is_none_or(|t| t.elapsed() >= EXT_KEYBOARD_POLL) {
             ext_at = Some(Instant::now());
             let devs = imp::keyboard_devices();
             let present = devs.iter().any(is_external_keyboard);
@@ -224,7 +224,9 @@ mod imp {
     use windows::core::w;
     use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
         UIA_ValuePatternId,
@@ -297,27 +299,59 @@ mod imp {
 
     pub struct Detector {
         uia: Option<IUIAutomation>,
+        com_init: bool,
+        desktop: crate::session_state::DesktopFollower,
     }
 
     impl Detector {
         pub fn new() -> Self {
-            // SYSTEM: attach to the input desktop BEFORE COM init. An STA creates a hidden window, and
-            // a thread owning a window can never SetThreadDesktop again (ERROR_BUSY 0x800700AA,
-            // which spammed the log every 250 ms). Later desktop changes are not followed here.
-            let _ = crate::session_state::follow_input_desktop();
-            // Dedicated STA thread: UIA wants a single-threaded apartment.
-            let uia = unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-            };
-            Self { uia }
+            let desktop = crate::session_state::DesktopFollower::new();
+            let (uia, com_init) = Self::init_com();
+            Self { uia, com_init, desktop }
+        }
+
+        fn init_com() -> (Option<IUIAutomation>, bool) {
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let com_init = hr.is_ok();
+                let uia = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                (uia, com_init)
+            }
+        }
+
+        fn uninit_com(&mut self) {
+            self.uia = None;
+            if self.com_init {
+                unsafe { CoUninitialize() };
+                self.com_init = false;
+            }
         }
 
         pub fn detect(&mut self, cap: Rect) -> Option<TextFocus> {
+            if self.desktop.poll() {
+                self.uninit_com();
+                let _ = crate::session_state::follow_input_desktop();
+                let (uia, com_init) = Self::init_com();
+                self.uia = uia;
+                self.com_init = com_init;
+            }
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
             if let Some(f) = self.uia.as_ref().and_then(|u| uia_focus(u, cap)) {
                 return f;
             }
             caret_focus(cap)
+        }
+    }
+
+    impl Drop for Detector {
+        fn drop(&mut self) {
+            self.uninit_com();
         }
     }
 

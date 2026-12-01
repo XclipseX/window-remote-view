@@ -280,9 +280,11 @@ impl Client {
                     if let Some(est) = &self.lan_established {
                         est.store(false, Ordering::SeqCst);
                     }
-                    // The client may vanish with fingers down: lift every contact.
-                    if let Some(inj) = ctx.injector.as_mut() {
-                        inj.release_all();
+                    // The client may vanish with fingers down: lift every contact if no other client is active.
+                    if !other_established {
+                        if let Some(inj) = ctx.injector.as_mut() {
+                            inj.release_all();
+                        }
                     }
                     self.state = State::Waiting;
                     self.message = "Thiết bị đã ngắt kết nối, đang chờ kết nối lại...".into();
@@ -326,11 +328,12 @@ impl Client {
                         let mut res = inj.inject(&event);
                         if res.is_err()
                             && self.input_follow.active()
-                            && self.last_input_reattach.map_or(true, |t| t.elapsed() >= reattach_gap)
+                            && self.last_input_reattach.is_none_or(|t| t.elapsed() >= reattach_gap)
                         {
                             self.last_input_reattach = Some(Instant::now());
-                            self.input_follow.force_poll();
-                            inj.on_desktop_changed();
+                            if self.input_follow.force_poll() {
+                                inj.on_desktop_changed();
+                            }
                             res = inj.inject(&event);
                         }
                         match res {
@@ -353,11 +356,11 @@ impl Client {
                 }
                 HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
                     self.paused = p;
-                    if p {
+                    if p && !other_established {
                         if let Some(inj) = ctx.injector.as_mut() {
                             inj.release_all();
                         }
-                    } else {
+                    } else if !p {
                         self.need_key = true;
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                         ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
@@ -366,7 +369,7 @@ impl Client {
                 }
                 HostSessionEvent::Control(ControlMessage::QualitySliderUpdate { quality, width, height, fps }) => {
                     let sh = &ctx.sh;
-                    self.quality = Some(quality.clamp(1, 100) as u8);
+                    self.quality = Some(quality.clamp(1, 100));
                     // Size / fps follow the primary client only; quality is the minimum of all clients.
                     if is_primary {
                         if width > 0 && height > 0 {
@@ -447,15 +450,13 @@ impl Client {
 
     /// Sends one encoded frame; returns true when it went out.
     fn send_video(&mut self, ctx: &Ctx, v: &VideoOut) -> bool {
-        if self.need_key {
-            if !v.key {
-                return false;
-            }
-            self.need_key = false;
+        if self.need_key && !v.key {
+            return false;
         }
         if self.reliable {
             self.session.set_loss(0.0); // ordered, lossless pipe: FEC parity is wasted bytes
         }
+        self.session.set_codec(v.codec_flag);
         match self.session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
             Err(e) => {
                 warn!("video send to {} ({} B, key={}): {e}", self.link, v.data.len(), v.key);
@@ -463,6 +464,7 @@ impl Client {
                 false
             }
             Ok(_) => {
+                self.need_key = false;
                 if !self.streaming {
                     self.streaming = true;
                     self.state = State::Streaming;
@@ -549,7 +551,7 @@ fn publish(ctx: &mut Ctx, usb: &Option<Client>, lan: &Option<Client>) {
         .collect();
     let mut best: Option<&Client> = None;
     for c in &cs {
-        if best.map_or(true, |b| state_rank(c.state) > state_rank(b.state)) {
+        if best.is_none_or(|b| state_rank(c.state) > state_rank(b.state)) {
             best = Some(*c);
         }
     }
@@ -715,8 +717,10 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             ctx.sh.usb_link_open.store(false, Ordering::Relaxed);
             *ctx.sh.peer_name.lock().unwrap() = None;
             ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
-            if let Some(inj) = ctx.injector.as_mut() {
-                inj.release_all();
+            if !lan_est {
+                if let Some(inj) = ctx.injector.as_mut() {
+                    inj.release_all();
+                }
             }
             ctx.sh.usb_slot_free.store(true, Ordering::Relaxed);
             sync_needed = true;

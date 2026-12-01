@@ -416,7 +416,7 @@ impl Transport {
 }
 
 fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanHandle, String> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(512);
     let (ready_tx, ready_rx) = mpsc::channel();
     let established = Arc::new(AtomicBool::new(false));
     let est_reader = established.clone();
@@ -500,7 +500,7 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                                 *guard = Some(from);
                             }
                         }
-                        if tx.send(buf[..n].to_vec()).is_err() {
+                        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(buf[..n].to_vec()) {
                             break;
                         }
                     }
@@ -607,6 +607,7 @@ struct VideoOut {
     frame_id: u32,
     ts_us: u32,
     key: bool,
+    codec_flag: u8,
     data: Vec<u8>,
 }
 
@@ -982,7 +983,8 @@ fn video_thread(
                 w_frames += 1;
                 w_bytes += data.len() as u64;
                 w_enc += dt;
-                let out = VideoOut { frame_id, ts_us: start.elapsed().as_micros() as u32, key: force, data };
+                let codec_flag = enc.as_ref().map_or(rv_proto::codec_flags::CODEC_H264, |e| e.codec());
+                let out = VideoOut { frame_id, ts_us: start.elapsed().as_micros() as u32, key: force, codec_flag, data };
                 frame_id = frame_id.wrapping_add(1);
                 last_sent = Instant::now();
                 if tx.try_send(out).is_err() {
@@ -1907,11 +1909,12 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         // error must not destroy/create synthetic devices on every event.
                         if res.is_err()
                             && input_follow.active()
-                            && last_input_reattach.map_or(true, |t| t.elapsed() >= reattach_gap)
+                            && last_input_reattach.is_none_or(|t| t.elapsed() >= reattach_gap)
                         {
                             last_input_reattach = Some(Instant::now());
-                            input_follow.force_poll();
-                            inj.on_desktop_changed();
+                            if input_follow.force_poll() {
+                                inj.on_desktop_changed();
+                            }
                             res = inj.inject(&event);
                         }
                         match res {

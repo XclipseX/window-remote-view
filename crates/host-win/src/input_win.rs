@@ -184,7 +184,7 @@ impl WinInjector {
 
     /// Creates the touch device again after a failure streak, at most every [`DEVICE_RETRY_BACKOFF`].
     fn maybe_recreate_touch_dev(&mut self) {
-        if self.touch_dev.is_some() {
+        if self.touch_dev.is_some() || self.fallback_touch_id.is_some() {
             return;
         }
         let Some(at) = self.touch_retry_at else { return };
@@ -441,10 +441,7 @@ impl WinInjector {
         let (px, py) = self.map(x, y);
         self.pen_pos = (px, py);
         let mut flags = match ph {
-            phase::DOWN => {
-                self.pen_down = true;
-                POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN
-            }
+            phase::DOWN => POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
             phase::MOVE if self.pen_down => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
             phase::MOVE => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE, // hover
             _ => {
@@ -479,6 +476,9 @@ impl WinInjector {
             Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen },
         };
         unsafe { InjectSyntheticPointerInput(pen_dev, &[info])? };
+        if ph == phase::DOWN {
+            self.pen_down = true;
+        }
         Ok(())
     }
 
