@@ -440,14 +440,17 @@ impl App {
             let removed = rv_host_win::sudovda::remove_leftover_monitors();
             self.log(LogLevel::Info, format!("vdd: dọn màn hình ảo cũ còn sót ({})", if removed { "đã gửi lệnh gỡ" } else { "không có gì để gỡ" }));
         }
-        // Stale size of the previous device: forget it so the next Hello decides.
-        if let Some(p) = rv_host_win::control::shared_data_dir().map(|d| d.join("client_mode.txt")) {
-            if std::fs::remove_file(&p).is_ok() {
-                self.log(LogLevel::Info, "vdd: xóa kích thước màn hình ảo cũ (client_mode.txt)".into());
+        // Only reset virtual display when driver is unhealthy or service is not installed;
+        // otherwise keep any active Winlogon/daemon stream intact.
+        if self.vdd_needs_install || !driver::service_installed() {
+            if let Some(p) = rv_host_win::control::shared_data_dir().map(|d| d.join("client_mode.txt")) {
+                if std::fs::remove_file(&p).is_ok() {
+                    self.log(LogLevel::Info, "vdd: xóa kích thước màn hình ảo cũ (client_mode.txt)".into());
+                }
             }
+            self.reset_display_pending = true;
+            self.log(LogLevel::Info, "vdd: tạo lại màn hình ảo theo thiết bị đang cắm khi thiết bị kết nối".into());
         }
-        self.reset_display_pending = true;
-        self.log(LogLevel::Info, "vdd: tạo lại màn hình ảo theo thiết bị đang cắm khi thiết bị kết nối".into());
     }
 
     /// Asks the SYSTEM service to reinstall SudoVDA (and self-update to this build when it differs).

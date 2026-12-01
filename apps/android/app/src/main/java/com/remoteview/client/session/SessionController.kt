@@ -236,6 +236,11 @@ class SessionController(
             RvLog.i("tự phục hồi hình: đã có khung giải mã trở lại sau $healAttempts lần thử")
             healAttempts = 0
         }
+        // Khi host đang gửi ít frame (--idle-fps) hoặc video đang pause (không có input mới chờ giải mã),
+        // không tự flush/dựng lại decoder.
+        if (dec != null && videoStarted && dec.framesOut.get() > 0L && dec.lastInputMs <= lastOut) {
+            return
+        }
         val ref = maxOf(lastOut, healRefMs, healLastAttemptMs)
         val need = if (healAttempts == 0) HEAL_FIRST_MS else minOf(HEAL_FIRST_MS shl minOf(healAttempts, 3), HEAL_MAX_MS)
         val stalled = now - ref

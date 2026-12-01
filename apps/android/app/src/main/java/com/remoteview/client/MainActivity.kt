@@ -307,8 +307,8 @@ class MainActivity : ComponentActivity() {
                 if (session != null || isDestroyed) return@runOnUiThread
                 when (route) {
                     is Route.Usb -> {
-                        val aoaLink = route.link as? AccessoryLink
-                        val otp = if (aoaLink != null) {
+                        var currentAoaLink: AccessoryLink? = route.link as? AccessoryLink
+                        val otp = if (currentAoaLink != null) {
                             accOtp ?: AccessoryLink.otpOf(AccessoryLink.findAccessory(this))
                         } else null
                         val s = SessionController(this, settings, usbDisplay = true, otp = otp)
@@ -318,21 +318,31 @@ class MainActivity : ComponentActivity() {
                                 usbError = null
                             }
                         }
+                        val isPermAuthError = { msg: String? ->
+                            msg != null && (
+                                msg.contains("OTP", ignoreCase = true) ||
+                                msg.contains("auth", ignoreCase = true) ||
+                                msg.contains("xác thực", ignoreCase = true) ||
+                                msg.contains("từ chối", ignoreCase = true)
+                            )
+                        }
                         s.onLinkClosed = { reason ->
                             runOnUiThread {
                                 if (session === s) {
                                     // Lỗi USB KHÔNG phải "dừng": giữ màn hình phiên + khung cuối, nối lại vô hạn
-                                    // cho tới khi người dùng bấm thoát (Back). Chỉ bị từ chối quyền mới thoát.
-                                    if (aoaLink?.permissionDenied != true) {
-                                        beginUsbRelink(s, aoaLink != null, reason)
+                                    // cho tới khi người dùng bấm thoát (Back). Chỉ bị từ chối quyền hoặc lỗi auth/OTP vĩnh viễn mới thoát.
+                                    if (currentAoaLink?.permissionDenied != true && !isPermAuthError(reason)) {
+                                        beginUsbRelink(s, currentAoaLink != null, reason) { newLink ->
+                                            currentAoaLink = newLink as? AccessoryLink
+                                        }
                                         return@runOnUiThread
                                     }
                                     endSession()
-                                    val detached = aoaLink?.detachedByCable == true
-                                    val denied = aoaLink?.permissionDenied == true
-                                    val stillAttached = !detached && aoaLink != null && AccessoryLink.isAttached(this)
+                                    val detached = currentAoaLink?.detachedByCable == true
+                                    val denied = currentAoaLink?.permissionDenied == true
+                                    val stillAttached = !detached && currentAoaLink != null && AccessoryLink.isAttached(this)
                                     screen = Screen.HOME
-                                    if (stillAttached && !denied && settings.autoConnectUsb) {
+                                    if (stillAttached && !denied && !isPermAuthError(reason) && settings.autoConnectUsb) {
                                         usbError = reason
                                         scheduleUsbAutoRetry(reason)
                                     } else {
@@ -349,11 +359,13 @@ class MainActivity : ComponentActivity() {
                         s.onNativeFailed = { msg ->
                             runOnUiThread {
                                 if (session === s) {
-                                    val detached = aoaLink?.detachedByCable == true
-                                    val stillAttached = !detached && aoaLink != null && AccessoryLink.isAttached(this)
-                                    if (otp != null && aoaLink != null) {
-                                        beginUsbRelink(s, true, msg)
-                                    } else if (stillAttached && settings.autoConnectUsb) {
+                                    val detached = currentAoaLink?.detachedByCable == true
+                                    val stillAttached = !detached && currentAoaLink != null && AccessoryLink.isAttached(this)
+                                    if (otp != null && currentAoaLink != null && currentAoaLink?.permissionDenied != true && !isPermAuthError(msg)) {
+                                        beginUsbRelink(s, true, msg) { newLink ->
+                                            currentAoaLink = newLink as? AccessoryLink
+                                        }
+                                    } else if (stillAttached && !isPermAuthError(msg) && currentAoaLink?.permissionDenied != true && settings.autoConnectUsb) {
                                         endSession()
                                         screen = Screen.HOME
                                         usbError = msg ?: "ghép đôi thất bại"
@@ -565,7 +577,12 @@ class MainActivity : ComponentActivity() {
      * Nối lại USB không giới hạn: giữ [s] (decoder/surface/khung cuối), thăm dò accessoryList mỗi 300 ms
      * (và được đánh thức ngay bởi USB_ACCESSORY_ATTACHED qua onNewIntent), mở lại liên kết rồi bắt tay lại.
      */
-    private fun beginUsbRelink(s: SessionController, wasAoa: Boolean, reason: String?) {
+    private fun beginUsbRelink(
+        s: SessionController,
+        wasAoa: Boolean,
+        reason: String?,
+        onNewLink: (DatagramLink) -> Unit = {},
+    ) {
         if (session !== s || isDestroyed) return
         val t0 = SystemClock.elapsedRealtime()
         RvLog.w("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị… (${reason ?: "-"})")
@@ -596,6 +613,7 @@ class MainActivity : ComponentActivity() {
                     relinkThread = null
                     relinkSession = null
                     usbHost = acc?.let { UsbHostInfo(it.description ?: "", it.serial) } ?: usbHost
+                    onNewLink(link)
                     s.attachLink(link)
                 }
                 return@Thread

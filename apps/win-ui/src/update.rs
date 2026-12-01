@@ -369,7 +369,19 @@ fn download(info: &UpdateInfo, tx: &Sender<UpdateMsg>, ctx: &eframe::egui::Conte
         return Err(format!("tải thiếu dữ liệu ({done}/{} byte)", info.size));
     }
     let actual_sha256 = hex_encode(&hasher.finalize());
-    if let Err(e) = verify_sha256(&actual_sha256, info.sha256.as_deref()) {
+    let from_sums = agent()
+        .get(SUMS_URL)
+        .call()
+        .ok()
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .and_then(|t| sums_hash(&t, ASSET_NAME));
+    if info.sha256.is_none() && from_sums.is_none() {
+        let _ = std::fs::remove_file(&dest);
+        return Err("không có mã SHA-256 để kiểm tra (release body và SHA256SUMS.txt)".into());
+    }
+    if let Err(e) = verify_sha256(&actual_sha256, info.sha256.as_deref())
+        .and_then(|()| verify_sha256(&actual_sha256, from_sums.as_deref()))
+    {
         let _ = std::fs::remove_file(&dest);
         return Err(e);
     }
@@ -407,12 +419,15 @@ pub const AFTER_UPDATE_FLAG: &str = "--after-update";
 /// Start the replaced exe detached from this process (own process group, no console, outside
 /// any job object that would kill it when we exit). The new instance gets `--after-update <pid>`
 /// so it waits for this process (and its single-instance mutex) to go away.
-pub fn relaunch(exe: &Path) -> Result<(), String> {
+pub fn relaunch(exe: &Path, minimized: bool) -> Result<(), String> {
     let pid = std::process::id().to_string();
     let dir = exe.parent().map(|p| p.to_path_buf());
     let build = |flags: u32| {
         let mut c = std::process::Command::new(exe);
         c.arg(AFTER_UPDATE_FLAG).arg(&pid);
+        if minimized {
+            c.arg("--minimized");
+        }
         if let Some(d) = &dir {
             c.current_dir(d);
         }
@@ -650,7 +665,8 @@ pub fn spawn_install(
             }
         };
         stage("Đang khởi động lại…");
-        if let Err(e) = relaunch(&exe) {
+        let minimized = std::env::args().any(|a| a == "--minimized");
+        if let Err(e) = relaunch(&exe, minimized) {
             let _ = tx.send(UpdateMsg::Failed(format!("không mở lại được: {e}")));
             ctx.request_repaint();
             return;

@@ -62,8 +62,9 @@ fun KeyboardBubble(
     val ctx = LocalContext.current
     val sizeDp = 48.dp
     val sizePx = with(LocalDensity.current) { sizeDp.toPx() }
-    var fx by remember { mutableFloatStateOf(loadPos(ctx).first) }
-    var fy by remember { mutableFloatStateOf(loadPos(ctx).second) }
+    val initPos = remember { loadPos(ctx) }
+    var fx by remember { mutableFloatStateOf(initPos.first) }
+    var fy by remember { mutableFloatStateOf(initPos.second) }
     if (rootW <= 0 || rootH <= 0) return
 
     val maxX = (rootW - sizePx).coerceAtLeast(0f)

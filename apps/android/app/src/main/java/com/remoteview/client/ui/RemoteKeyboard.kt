@@ -69,6 +69,14 @@ private fun KbKey(
     val down by rememberUpdatedState(onDown)
     val up by rememberUpdatedState(onUp)
     var pressed by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (pressed) {
+                pressed = false
+                up()
+            }
+        }
+    }
     Box(
         modifier = modifier
             .padding(2.dp)

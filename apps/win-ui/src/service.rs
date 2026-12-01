@@ -474,7 +474,8 @@ mod imp {
                 }
             }
         });
-        let exe_watch = thread::spawn(exe_change_watcher);
+        let exe_daemon = daemon.clone();
+        let exe_watch = thread::spawn(move || exe_change_watcher(exe_daemon));
         // Detached on purpose: a long download must never delay service stop.
         let maint_daemon = daemon.clone();
         thread::spawn(move || maintenance_loop(maint_daemon));
@@ -565,6 +566,25 @@ mod imp {
         DRIVER_JOB.store(false, Ordering::SeqCst);
     }
 
+    /// Stops any active `--host-worker` and waits briefly for it to exit before `std::process::exit(1)`
+    /// so SCM restarts the service without leaving an orphaned worker process.
+    fn stop_worker_before_exit(daemon: &Arc<std::sync::Mutex<DaemonState>>) -> ! {
+        {
+            let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
+            g.install_hold = true;
+            g.desired_enabled = false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let gone = daemon.lock().unwrap_or_else(|e| e.into_inner()).active_session.is_none();
+            if gone {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        std::process::exit(1);
+    }
+
     /// Self-update from the GitHub release (see `update::service_update`); restarts through the SCM
     /// failure action when a new exe was put in place.
     fn update_job(daemon: &Arc<std::sync::Mutex<DaemonState>>, gui_sha: Option<&str>) {
@@ -585,7 +605,7 @@ mod imp {
                 note_gui(daemon, Level::Warn, &format!("update dịch vụ: đã cài bản {sha} (SHA-256 khớp), dịch vụ tự khởi động lại"));
                 thread::sleep(Duration::from_secs(1));
                 // Non-zero exit while RUNNING => SCM failure action restarts the new exe.
-                std::process::exit(1);
+                stop_worker_before_exit(daemon);
             }
             Err(e) => note_gui(daemon, Level::Warn, &format!("update dịch vụ: thất bại ({e})")),
         }
@@ -614,7 +634,7 @@ mod imp {
     /// stable for a few seconds, exit with a failure code while RUNNING: the SCM failure actions set
     /// up by `install_service` (restart after 2 s) then bring up the new binary, and the new daemon
     /// spawns workers from the new exe. Also keeps GUI and daemon from running mismatched versions.
-    fn exe_change_watcher() {
+    fn exe_change_watcher(daemon: Arc<std::sync::Mutex<DaemonState>>) {
         let Ok(exe) = std::env::current_exe() else { return };
         let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
         let Some(initial) = stamp(&exe) else { return };
@@ -625,8 +645,8 @@ mod imp {
                 Some(cur) if cur != initial => {
                     let t = *changed_since.get_or_insert_with(Instant::now);
                     if t.elapsed() >= Duration::from_secs(5) {
-                        log("warn", "service exe on disk changed (self-update): exiting so the SCM restarts the new version");
-                        std::process::exit(1);
+                        log("warn", "service exe on disk changed (self-update): stopping worker and exiting so the SCM restarts the new version");
+                        stop_worker_before_exit(&daemon);
                     }
                 }
                 _ => changed_since = None,
@@ -1443,6 +1463,11 @@ mod imp {
         };
         // SAFETY: `actions` and `fa` live for the duration of the call.
         let _ = unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&fa as *const _ as *const c_void)) };
+        let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: windows::Win32::Foundation::TRUE,
+        };
+        // SAFETY: `flag` lives for the duration of the call.
+        let _ = unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, Some(&flag as *const _ as *const c_void)) };
         // Ensure a valid machine-wide boot config exists so the daemon starts immediately on boot.
         if let Some(p) = service_config_path() {
             if !p.exists() {

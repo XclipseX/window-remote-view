@@ -28,7 +28,7 @@ updated: 2026-11-30
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
 ## Recent sessions
-- [[sessions/2026-12-01]] (sửa mất cảm ứng Windows/Android, multi.rs codec_flag/need_key/open_lan, textfocus COM STA/desktop, clippy)
+- [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)
 - [[sessions/2026-11-30]] (service treo, Dừng tắt boot daemon, Android tự phục hồi hình, touch flood)
 - Bàn giao Gemini: [[../handoff/01-BAO-CAO-BAN-GIAO]]
 - [[sessions/2026-11-27]] (màn ảo SudoVDA, dịch vụ SYSTEM, AMD AMF gốc, OpenH264 đa slice, RTT/decode HUD, LAN UDP, tối ưu FPS 120Hz)

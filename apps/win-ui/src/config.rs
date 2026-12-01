@@ -129,7 +129,7 @@ impl Default for Config {
             monitor: None,
             autostart: false,
             auto_share: true,
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             vdd_auto_declined: false,
             auto_update_check: true,
             host_path: None,
