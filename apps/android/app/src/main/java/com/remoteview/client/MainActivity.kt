@@ -1,5 +1,7 @@
 package com.remoteview.client
 
+private const val LAN_OPEN_OTP = "000000"
+
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -405,7 +407,8 @@ class MainActivity : ComponentActivity() {
             RvLog.i("connectTo($target) bỏ qua: đã có phiên đang chạy")
             return
         }
-        val pin = otp ?: settings.usbOtp.takeIf { StreamSettings.isValidOtp(it) }
+        val pin = otp
+            ?: if (!usbDisplay) LAN_OPEN_OTP else settings.usbOtp.takeIf { StreamSettings.isValidOtp(it) }
         if (pin == null) {
             pinPrompt = PinPrompt(error = null, target = target, usbDisplay = usbDisplay)
             return
@@ -418,11 +421,15 @@ class MainActivity : ComponentActivity() {
                         if (session === s) {
                             endSession()
                             screen = Screen.HOME
-                            pinPrompt = PinPrompt(
-                                error = msg ?: "kết nối thất bại",
-                                target = target,
-                                usbDisplay = usbDisplay,
-                            )
+                            if (usbDisplay) {
+                                pinPrompt = PinPrompt(
+                                    error = msg ?: "kết nối thất bại",
+                                    target = target,
+                                    usbDisplay = true,
+                                )
+                            } else {
+                                usbError = msg ?: "kết nối Wi-Fi/LAN thất bại"
+                            }
                         }
                     }
                 }
@@ -457,7 +464,8 @@ class MainActivity : ComponentActivity() {
                     lanHosts = lanHosts,
                     recentHosts = recents,
                     onConnect = { target ->
-                        pinPrompt = PinPrompt(error = null, target = target, usbDisplay = false)
+                        rememberRecent(target)
+                        connectTo(target, usbDisplay = false, otp = LAN_OPEN_OTP)
                     },
                     widthClass = widthClass,
                     update = update,

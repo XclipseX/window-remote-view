@@ -275,9 +275,16 @@ impl ServiceBootConfig {
                 .map(|x| x.as_str().map(str::to_string))
                 .collect::<Option<Vec<String>>>()
         });
-        let args = parsed_args
+        let mut args = parsed_args
             .and_then(|a| validate_worker_args(&a).ok())
             .unwrap_or_else(default_boot_args);
+        if !args.iter().any(|a| a == "--both") {
+            for a in &mut args {
+                if a == "--usb" {
+                    *a = "--both".into();
+                }
+            }
+        }
         Self { enabled, args }
     }
 
@@ -681,7 +688,9 @@ mod tests {
             args: v(&["--usb", "--fps", "90", "--display", "virtual", "--json-status"]),
         };
         custom.save_to(&p).unwrap();
-        assert_eq!(ServiceBootConfig::load_from(&p), custom);
+        let loaded = ServiceBootConfig::load_from(&p);
+        assert_eq!(loaded.enabled, custom.enabled);
+        assert_eq!(loaded.args, v(&["--both", "--fps", "90", "--display", "virtual", "--json-status"]));
         let _ = std::fs::remove_file(&p);
 
         let mut cache = EventCache::default();

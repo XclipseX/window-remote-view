@@ -997,10 +997,8 @@ impl App {
             return;
         }
         if !self.running {
-            let want = if d.kind == "adb" { Mode::Adb } else { Mode::Usb };
-            // "USB + Wi-Fi" already covers a USB device: keep it.
-            let keep_both = self.cfg.mode == Mode::Both && want == Mode::Usb;
-            if !keep_both && (self.cfg.mode == Mode::Lan || self.cfg.mode != want) {
+            let want = if d.kind == "adb" { Mode::Adb } else { Mode::Both };
+            if self.cfg.mode != want {
                 self.cfg.mode = want;
                 self.cfg.save();
             }

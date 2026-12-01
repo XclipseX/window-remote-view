@@ -362,6 +362,8 @@ impl Transport {
         Self { kind: TransportKind::Stream(l), io: Arc::default() }
     }
     fn lan(h: LanHandle) -> Self {
+        h.established.store(false, Ordering::Relaxed);
+        *h.peer.lock().unwrap() = None;
         Self { kind: TransportKind::Lan(h), io: Arc::default() }
     }
     fn try_recv(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -484,17 +486,14 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                         {
                             continue;
                         }
-                        // Guard SharedPeer: while a session is established, do not let stray UDP
-                        // packets from another endpoint overwrite the active peer.
+                        // Guard SharedPeer: once a peer starts a handshake or establishes a session,
+                        // do not let stray UDP packets from another endpoint overwrite the active peer.
                         {
                             let mut guard = peer.lock().unwrap();
-                            if est_reader.load(Ordering::Relaxed) {
-                                if let Some(active_peer) = *guard {
-                                    if active_peer != from {
-                                        continue;
-                                    }
-                                } else {
-                                    *guard = Some(from);
+                            let _ = est_reader.load(Ordering::Relaxed);
+                            if let Some(active_peer) = *guard {
+                                if active_peer != from {
+                                    continue;
                                 }
                             } else {
                                 *guard = Some(from);
@@ -1438,12 +1437,14 @@ struct Ctx {
 }
 
 impl Ctx {
-    /// Session OTP for a link: the pairing token over USB, the PIN otherwise.
+    /// Session OTP for a link: the pairing token over USB, explicit `--otp` if set, or open LAN OTP.
     fn otp_for(&self, link: &str) -> String {
         if link == "usb" {
             self.usb_token.clone()
-        } else {
+        } else if self.args.otp.is_some() {
             self.otp.clone()
+        } else {
+            "000000".to_string()
         }
     }
 }
