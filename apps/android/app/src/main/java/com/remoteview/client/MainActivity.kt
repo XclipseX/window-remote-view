@@ -1,7 +1,5 @@
 package com.remoteview.client
 
-private const val LAN_OPEN_OTP = "000000"
-
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -56,7 +54,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 
-// UNBUILT: chưa biên dịch.
+private const val LAN_OPEN_OTP = "000000"
 
 internal enum class Screen { HOME, SETTINGS, SESSION, DIAG, BENCH, LOG }
 

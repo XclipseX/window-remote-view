@@ -232,7 +232,8 @@ mod imp {
         UIA_ValuePatternId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetGUIThreadInfo, PostMessageW, GUITHREADINFO, SC_CLOSE, WM_SYSCOMMAND,
+        DispatchMessageW, FindWindowW, GetGUIThreadInfo, PeekMessageW, PostMessageW,
+        TranslateMessage, GUITHREADINFO, MSG, PM_REMOVE, SC_CLOSE, WM_SYSCOMMAND,
     };
 
     /// All raw-input keyboards (`GetRawInputDeviceList`, `RIDI_DEVICENAME`, `RIDI_DEVICEINFO`).
@@ -305,7 +306,11 @@ mod imp {
 
     impl Detector {
         pub fn new() -> Self {
-            let desktop = crate::session_state::DesktopFollower::new();
+            let desktop = crate::session_state::DesktopFollower::new(
+                "textfocus",
+                std::time::Duration::from_millis(500),
+                false,
+            );
             let (uia, com_init) = Self::init_com();
             Self { uia, com_init, desktop }
         }
