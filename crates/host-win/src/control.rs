@@ -82,6 +82,7 @@ pub enum Command {
     SetFps(u32),
     /// Idle frame-rate cap while the screen is static and there is no input (0 = off).
     SetIdleFps(u32),
+    SetAudio { muted: bool, volume: u32 },
     SetResolution { width: u32, height: u32 },
     RequestIdr,
     RequestLog,
@@ -128,6 +129,14 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 return Err("fps must be in 0..=240 (0 = off)".into());
             }
             Ok(Command::SetIdleFps(f as u32))
+        }
+        "set_audio" => {
+            let muted = v.get("muted").and_then(|x| x.as_bool()).ok_or("muted must be bool")?;
+            let vol = get_u64(&v, "volume")?;
+            if vol > 200 {
+                return Err("volume must be in 0..=200".into());
+            }
+            Ok(Command::SetAudio { muted, volume: vol as u32 })
         }
         "set_resolution" => {
             let (w, h) = (get_u64(&v, "width")?, get_u64(&v, "height")?);

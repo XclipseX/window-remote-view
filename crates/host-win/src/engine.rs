@@ -108,6 +108,9 @@ struct Args {
     otp: Option<String>,
     scan_all: bool,
     list: bool,
+    audio_device: Option<String>,
+    audio_volume: u32,
+    audio_muted: bool,
     /// Unknown flags (and the value that followed) skipped instead of failing, so a newer GUI/service
     /// never kills an older worker (and vice versa). Logged once logging is up.
     ignored: Vec<String>,
@@ -139,6 +142,9 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         otp: None,
         scan_all: false,
         list: false,
+        audio_device: None,
+        audio_volume: 100,
+        audio_muted: false,
         ignored: Vec::new(),
     };
     let mut explicit_mode = false;
@@ -181,6 +187,14 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                     return Err("--idle-fps must be 0..=240".into());
                 }
             }
+            "--audio-device" => a.audio_device = Some(val("--audio-device")?).filter(|s| !s.trim().is_empty()),
+            "--audio-volume" => {
+                a.audio_volume = val("--audio-volume")?.parse().map_err(|_| "bad --audio-volume")?;
+                if a.audio_volume > 200 {
+                    return Err("--audio-volume must be 0..=200".into());
+                }
+            }
+            "--audio-mute" => a.audio_muted = true,
             "--width" => a.width = val("--width")?.parse().map_err(|_| "bad --width")?,
             "--height" => a.height = val("--height")?.parse().map_err(|_| "bad --height")?,
             "--quality" => {
@@ -557,6 +571,8 @@ struct Shared {
     fps: AtomicU32,
     /// Idle frame-rate cap (0 = off); applied live, does not rebuild the encoder.
     idle_fps: AtomicU32,
+    audio_volume: AtomicU32,
+    audio_muted: AtomicBool,
     /// `mono_ms()` of the last client input event (keystroke / pointer).
     last_input_ms: AtomicU64,
     /// 0 = native capture size.
@@ -1052,7 +1068,7 @@ fn video_thread(
     }
 }
 
-fn audio_thread(start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
+fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
     let mut enc = match OpusFrameEncoder::new(128_000) {
         Ok(e) => e,
         Err(e) => return warn!("audio: opus init failed: {e}"),
@@ -1061,7 +1077,7 @@ fn audio_thread(start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
     let mut backoff = Duration::from_secs(1);
     let mut warn_gate = WarnGate::new();
     while !sh.stop.load(Ordering::Relaxed) {
-        let mut cap = match LoopbackCapture::new() {
+        let mut cap = match LoopbackCapture::new(audio_device.as_deref()) {
             Ok(c) => {
                 if let Some(n) = warn_gate.recovered() {
                     info!("audio: loopback capture active (recovered after {n} retries)");
@@ -1096,6 +1112,9 @@ fn audio_thread(start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
             if pcm.is_empty() || !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
                 continue;
             }
+            let vol = sh.audio_volume.load(Ordering::Relaxed);
+            let muted = sh.audio_muted.load(Ordering::Relaxed);
+            crate::audio::apply_gain(&mut pcm, vol, muted);
             match enc.push(&pcm) {
                 Ok(pkts) => {
                     for p in pkts {
@@ -1493,6 +1512,11 @@ impl Ctx {
             Command::SetIdleFps(f) => {
                 sh.idle_fps.store(f, Ordering::Relaxed);
                 info!("idle fps -> {}", if f == 0 { "off".to_string() } else { f.to_string() });
+            }
+            Command::SetAudio { muted, volume } => {
+                sh.audio_muted.store(muted, Ordering::Relaxed);
+                sh.audio_volume.store(volume.min(200), Ordering::Relaxed);
+                info!("audio -> {}% muted={muted}", volume.min(200));
             }
             Command::SetResolution { width, height } => {
                 sh.width.store(width, Ordering::Relaxed);
@@ -2187,6 +2211,8 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         quality: AtomicU32::new(a.quality as u32),
         fps: AtomicU32::new(a.fps),
         idle_fps: AtomicU32::new(a.idle_fps),
+        audio_volume: AtomicU32::new(a.audio_volume),
+        audio_muted: AtomicBool::new(a.audio_muted),
         last_input_ms: AtomicU64::new(0),
         width: AtomicU32::new(a.width),
         height: AtomicU32::new(a.height),
@@ -2333,7 +2359,8 @@ fn run(argv: Vec<String>) -> Result<(), String> {
     }
     {
         let sh = sh.clone();
-        std::thread::spawn(move || audio_thread(start, sh, atx));
+        let dev = a.audio_device.clone();
+        std::thread::spawn(move || audio_thread(dev, start, sh, atx));
     }
     {
         let sh = sh.clone();
@@ -2523,6 +2550,8 @@ mod tests {
             quality: AtomicU32::new(80),
             fps: AtomicU32::new(60),
             idle_fps: AtomicU32::new(0),
+            audio_volume: AtomicU32::new(100),
+            audio_muted: AtomicBool::new(false),
             last_input_ms: AtomicU64::new(0),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),

@@ -134,6 +134,7 @@ pub enum HostCmd {
     SetQuality { quality: u8 },
     SetFps { fps: u32 },
     SetIdleFps { fps: u32 },
+    SetAudio { muted: bool, volume: u32 },
     SetResolution { width: u32, height: u32 },
     RequestIdr,
     RequestLog,

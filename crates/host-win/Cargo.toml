@@ -55,4 +55,5 @@ features = [
   "Win32_System_SystemInformation",
   "Win32_UI_HiDpi",
   "Win32_UI_Accessibility",
+  "Win32_UI_Shell_PropertiesSystem",
 ]

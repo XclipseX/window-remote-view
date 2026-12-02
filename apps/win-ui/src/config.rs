@@ -103,6 +103,12 @@ pub struct Config {
     pub display: Display,
     /// GDI name of the display to share (`\\.\DISPLAY1`); None = automatic (the laptop's own panel).
     pub monitor: Option<String>,
+    /// Optional WASAPI render endpoint ID for loopback capture (None = system default).
+    pub audio_device: Option<String>,
+    /// Stream audio gain percentage (`0..=200`, default 100).
+    pub audio_volume: u32,
+    /// Mute audio sent to the client without muting the laptop speaker.
+    pub audio_muted: bool,
     pub autostart: bool,
     /// Legacy toggle kept for config.json back-compat; the app now always starts the USB host on launch.
     pub auto_share: bool,
@@ -127,6 +133,9 @@ impl Default for Config {
             encoder: Encoder::Auto,
             display: Display::Virtual,
             monitor: None,
+            audio_device: None,
+            audio_volume: 100,
+            audio_muted: false,
             autostart: false,
             auto_share: true,
             minimize_to_tray: true,
@@ -261,6 +270,13 @@ impl Config {
         ]);
         if let Some(m) = self.monitor.as_deref().filter(|m| !m.trim().is_empty()) {
             a.extend(["--monitor".into(), m.to_string()]);
+        }
+        if let Some(d) = self.audio_device.as_deref().filter(|d| !d.trim().is_empty()) {
+            a.extend(["--audio-device".into(), d.to_string()]);
+        }
+        a.extend(["--audio-volume".into(), self.audio_volume.min(200).to_string()]);
+        if self.audio_muted {
+            a.push("--audio-mute".into());
         }
         a.push("--json-status".into());
         a

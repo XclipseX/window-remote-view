@@ -53,8 +53,36 @@ impl OpusFrameEncoder {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Applies volume percentage (`0..=200`) and mute flag in place before Opus encoding.
+pub fn apply_gain(samples: &mut [f32], volume_pct: u32, muted: bool) {
+    if muted || volume_pct == 0 {
+        samples.fill(0.0);
+        return;
+    }
+    if volume_pct == 100 {
+        return;
+    }
+    let gain = (volume_pct.min(200) as f32) / 100.0;
+    for s in samples.iter_mut() {
+        *s = (*s * gain).clamp(-1.0, 1.0);
+    }
+}
+
 #[cfg(windows)]
-pub use crate::audio_win::LoopbackCapture;
+pub use crate::audio_win::{list_audio_outputs, LoopbackCapture};
+
+/// Non-Windows stub.
+#[cfg(not(windows))]
+pub fn list_audio_outputs() -> Vec<AudioDevice> {
+    Vec::new()
+}
 
 /// Non-Windows stub.
 #[cfg(not(windows))]
@@ -62,7 +90,7 @@ pub struct LoopbackCapture;
 
 #[cfg(not(windows))]
 impl LoopbackCapture {
-    pub fn new() -> Result<Self> {
+    pub fn new(_device_id: Option<&str>) -> Result<Self> {
         Err(HostError::Unsupported("WASAPI loopback needs Windows"))
     }
     /// Appends any available 48 kHz stereo f32 samples to `out`.
@@ -87,5 +115,19 @@ mod tests {
         // leftover 100 samples + 860 more => 960/960 = 1 frame
         let p = e.push(&vec![0.0; 860]).unwrap();
         assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn gain_scales_clamps_and_mutes() {
+        let mut buf = vec![0.4, -0.8, 0.25];
+        apply_gain(&mut buf, 100, false);
+        assert_eq!(buf, vec![0.4, -0.8, 0.25]);
+
+        apply_gain(&mut buf, 150, false);
+        assert!((buf[0] - 0.6).abs() < 1e-5);
+        assert_eq!(buf[1], -1.0);
+
+        apply_gain(&mut buf, 150, true);
+        assert_eq!(buf, vec![0.0, 0.0, 0.0]);
     }
 }

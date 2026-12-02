@@ -98,6 +98,8 @@ pub struct App {
     upd: UpdateState,
     /// Outputs shown in the "Màn hình cần chia sẻ" picker.
     outputs: Vec<rv_host_win::capture::OutputInfo>,
+    /// Audio render endpoints shown in "Âm thanh".
+    audio_outputs: Vec<rv_host_win::audio::AudioDevice>,
     /// Result of the last "Xuất log" (success?, text).
     export_note: Option<(bool, String)>,
     /// Delayed ZIP export timer after asking Android for its log over the active session.
@@ -295,6 +297,7 @@ impl App {
             upd_rx,
             upd: UpdateState::Idle,
             outputs: Vec::new(),
+            audio_outputs: if demo { Vec::new() } else { rv_host_win::audio::list_audio_outputs() },
             export_note: None,
             pending_log_export: None,
             last_stats_log: None,
@@ -1616,6 +1619,47 @@ impl App {
                 });
             });
             card(ui, |ui| {
+                ui.label(RichText::new("Âm thanh truyền sang thiết bị nhận").strong());
+                egui::Grid::new("audio_grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                    ui.label("Nguồn âm thanh");
+                    ui.horizontal(|ui| {
+                        let cur = self
+                            .cfg
+                            .audio_device
+                            .as_deref()
+                            .and_then(|id| self.audio_outputs.iter().find(|d| d.id == id))
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Mặc định hệ thống".into());
+                        egui::ComboBox::from_id_salt("audio_device").selected_text(cur).width(240.0).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cfg.audio_device, None, "Mặc định hệ thống");
+                            for d in &self.audio_outputs {
+                                let label = if d.is_default {
+                                    format!("{} (Mặc định)", d.name)
+                                } else {
+                                    d.name.clone()
+                                };
+                                ui.selectable_value(&mut self.cfg.audio_device, Some(d.id.clone()), label);
+                            }
+                        });
+                        if ui.button("Làm mới").clicked() {
+                            self.audio_outputs = rv_host_win::audio::list_audio_outputs();
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Âm lượng truyền đi");
+                    ui.add_enabled_ui(!self.cfg.audio_muted, |ui| {
+                        ui.add(egui::Slider::new(&mut self.cfg.audio_volume, 0..=200).suffix("%"));
+                    });
+                    ui.end_row();
+
+                    ui.label("Tắt tiếng truyền đi");
+                    ui.checkbox(&mut self.cfg.audio_muted, "Tạm ngắt âm thanh gửi sang máy bảng/điện thoại");
+                    ui.end_row();
+                });
+                ui.weak("Âm lượng và tắt tiếng áp dụng ngay. Đổi nguồn âm thanh áp dụng ở lần chia sẻ kế tiếp. Để tách riêng âm thanh sang tablet (tắt tiếng loa laptop), hãy chọn một thiết bị phát phụ hoặc cài VB-Cable rồi chọn ở mục Nguồn âm thanh.");
+            });
+            card(ui, |ui| {
                 ui.label(RichText::new("Hệ thống").strong());
                 ui.add_enabled_ui(util::autostart_supported(), |ui| {
                     ui.checkbox(&mut self.cfg.autostart, "Khởi động cùng Windows");
@@ -1684,6 +1728,12 @@ impl App {
         }
         if self.cfg.idle_fps != before.idle_fps {
             self.send(HostCmd::SetIdleFps { fps: self.cfg.idle_fps });
+        }
+        if self.cfg.audio_muted != before.audio_muted || self.cfg.audio_volume != before.audio_volume {
+            self.send(HostCmd::SetAudio {
+                muted: self.cfg.audio_muted,
+                volume: self.cfg.audio_volume,
+            });
         }
         if self.cfg.resolution != before.resolution {
             let (width, height) = self.cfg.resolution.unwrap_or((0, 0));

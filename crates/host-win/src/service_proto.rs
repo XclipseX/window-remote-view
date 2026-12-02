@@ -28,11 +28,11 @@ pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// Flags without a value that the service lets through.
-const FLAGS: &[&str] = &["--both", "--usb", "--adb", "--lan", "--json-status"];
+const FLAGS: &[&str] = &["--both", "--usb", "--adb", "--lan", "--json-status", "--audio-mute"];
 /// Flags with exactly one value.
 const VALUE_FLAGS: &[&str] = &[
     "--display", "--mode", "--fps", "--idle-fps", "--width", "--height", "--quality", "--codec", "--encoder",
-    "--bitrate-mbps", "--otp", "--monitor",
+    "--bitrate-mbps", "--otp", "--monitor", "--audio-device", "--audio-volume",
 ];
 
 fn digits(v: &str, max_len: usize) -> bool {
@@ -44,12 +44,20 @@ fn gdi_name(v: &str) -> bool {
     v.strip_prefix(r"\\.\").is_some_and(|r| (1..=32).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
+fn audio_id_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'{' | b'}' | b'.' | b'-' | b'_'))
+}
+
 fn value_ok(flag: &str, v: &str) -> bool {
     match flag {
         "--display" => matches!(v, "extend" | "mirror" | "virtual"),
         "--codec" => matches!(v, "auto" | "hevc" | "h265" | "h264"),
         "--encoder" => matches!(v, "auto" | "hw" | "sw"),
         "--fps" | "--idle-fps" | "--width" | "--height" | "--quality" | "--bitrate-mbps" => digits(v, 6),
+        "--audio-volume" => digits(v, 3) && v.parse::<u32>().is_ok_and(|n| n <= 200),
+        "--audio-device" => audio_id_ok(v),
         "--otp" => (6..=9).contains(&v.len()) && digits(v, 9),
         "--mode" => v.len() <= 24 && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'x' | b'X' | b'@')) && crate::vdisplay::DisplayMode::parse(v).is_some(),
         "--monitor" => gdi_name(v),
