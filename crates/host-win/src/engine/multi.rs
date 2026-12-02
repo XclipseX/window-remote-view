@@ -1,0 +1,879 @@
+//! `--both`: USB (AOA / adb) and Wi-Fi/LAN served AT THE SAME TIME (ADR-0008).
+//!
+//! One capture + encode pipeline (`video_thread`, `audio_thread`, `cursor_thread`, unchanged) is
+//! fanned out by the single session thread to up to two clients: one USB/adb client and one LAN
+//! client, each with its own `HostSession` (own Noise keys, own FEC: LAN gets parity, USB none).
+//! Input from either client goes to the shared injector. Slot rules:
+//!
+//! * the LAN slot always exists (UDP socket + discovery beacon stay up, a new PIN session is created
+//!   as soon as the previous Wi-Fi client leaves);
+//! * the USB slot is filled by `usb_opener_thread` (opening AOA blocks for seconds, so it must not
+//!   run on the session thread); a broken USB link only frees the USB slot (sticky re-probe), the
+//!   Wi-Fi client keeps streaming undisturbed;
+//! * shared encoder settings are derived from all established clients by `sync_shared`
+//!   (lower quality wins, HEVC only if everybody decodes it, size follows the primary = USB client).
+//!
+//! Single-transport modes (`--usb`, `--lan`, `--adb`, auto) keep using `run_session` in `engine.rs`.
+
+use super::*;
+
+/// What a client said in `Hello`.
+#[derive(Clone, Copy)]
+struct HelloInfo {
+    hevc: bool,
+    max_w: u32,
+    max_h: u32,
+    max_fps: u32,
+}
+
+struct Client {
+    link: &'static str,
+    session: HostSession<Transport>,
+    reliable: bool,
+    io_stats: Arc<IoStats>,
+    usb_stats: Option<Arc<rv_usb_link::LinkStats>>,
+    lan_peer: Option<SharedPeer>,
+    lan_established: Option<Arc<AtomicBool>>,
+    established: bool,
+    streaming: bool,
+    connecting: bool,
+    /// Skip delta frames until the first key frame after (re)joining or resuming.
+    need_key: bool,
+    paused: bool,
+    hello: Option<HelloInfo>,
+    quality: Option<u8>,
+    name: Option<String>,
+    peer: Option<String>,
+    state: State,
+    message: String,
+    rtt_us: Option<u32>,
+    decode_us: Option<u32>,
+    /// Status / shared settings must be recomputed.
+    dirty: bool,
+    /// LAN client left: recreate the slot (a fresh session also picks up a new PIN).
+    done: bool,
+    /// The link broke (USB cable / power-role swap, UDP receiver died).
+    lost: bool,
+    last_tick: Instant,
+    last_dbg: Instant,
+    last_session_err: String,
+    session_err_gate: WarnGate,
+    last_rx_peer_key: u64,
+    locked_shown: bool,
+    logs: LogAssembler,
+    input_gate: WarnGate,
+    input_system: bool,
+    last_input_reattach: Option<Instant>,
+    last_log_flush: Instant,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(est) = &self.lan_established {
+            est.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Client {
+    fn new(ctx: &Ctx, transport: Transport, link: &'static str) -> Result<Self, String> {
+        let reliable = transport.reliable();
+        let io_stats = transport.io.clone();
+        let usb_stats = transport.usb_stats();
+        let (lan_peer, lan_established) = match &transport.kind {
+            TransportKind::Lan(h) => {
+                // Forget the previous client and any stale datagrams.
+                h.established.store(false, Ordering::SeqCst);
+                *h.peer.lock().unwrap() = None;
+                while h.rx.lock().unwrap().try_recv().is_ok() {}
+                (Some(h.peer.clone()), Some(h.established.clone()))
+            }
+            _ => (None, None),
+        };
+        let session_otp = ctx.otp_for(link);
+        let mut session =
+            HostSession::new(transport, ctx.kp.clone(), &session_otp, rv_session::USB_HOST_ID).map_err(|e| e.to_string())?;
+        session.set_codec(rv_proto::codec_flags::CODEC_H264);
+        session.set_reliable(reliable);
+        Ok(Self {
+            link,
+            session,
+            reliable,
+            io_stats,
+            usb_stats,
+            lan_peer,
+            lan_established,
+            established: false,
+            streaming: false,
+            connecting: false,
+            need_key: true,
+            paused: false,
+            hello: None,
+            quality: None,
+            name: None,
+            peer: None,
+            state: State::Waiting,
+            message: waiting_message(link).to_string(),
+            rtt_us: None,
+            decode_us: None,
+            dirty: true,
+            done: false,
+            lost: false,
+            last_tick: Instant::now(),
+            last_dbg: Instant::now(),
+            last_session_err: String::new(),
+            session_err_gate: WarnGate::new(),
+            last_rx_peer_key: rv_session::PEER_UNKNOWN,
+            locked_shown: false,
+            logs: LogAssembler::new(),
+            input_gate: WarnGate::new(),
+            input_system: crate::session_state::running_as_system(),
+            last_input_reattach: None,
+            last_log_flush: Instant::now(),
+        })
+    }
+
+    fn lan_addr(&self) -> Option<String> {
+        self.lan_peer.as_ref().and_then(|p| p.lock().unwrap().map(|a| a.to_string()))
+    }
+
+    /// Receives datagrams, ticks the session and handles its events. `is_primary`: this client
+    /// decides the stream size / fps (USB, else the only client). `other_established`: another
+    /// client is streaming, so this one must not block the loop waiting for packets.
+    fn pump(&mut self, ctx: &mut Ctx, is_primary: bool, other_established: bool) {
+        let blocking = !self.established && !other_established;
+        let max_rx_batch = if self.established { 64 } else { 1 };
+        for _ in 0..max_rx_batch {
+            let rx_res = if blocking {
+                self.session.io_mut().recv(Duration::from_millis(2))
+            } else {
+                self.session.io_mut().try_recv()
+            };
+            match rx_res {
+                Ok(Some(dg)) => {
+                    if let Some(addr) = self.lan_peer.as_ref().and_then(|p| *p.lock().unwrap()) {
+                        self.last_rx_peer_key = rv_session::peer_key(&addr);
+                    }
+                    if !self.established && !self.connecting && dg.first() == Some(&rv_session::HS_MAGIC) {
+                        self.connecting = true;
+                        self.peer = self.lan_addr();
+                        self.state = State::Connecting;
+                        self.message = "Đang bắt tay bảo mật với thiết bị...".into();
+                        self.dirty = true;
+                    }
+                    if let Err(e) = self.session.handle_datagram_from(self.last_rx_peer_key, &dg, Instant::now()) {
+                        match e {
+                            rv_session::SessionError::RateLimited => {
+                                if self.session_err_gate.should_log("rate_limited") {
+                                    warn!("handshake rate limited ({})", self.link);
+                                }
+                            }
+                            rv_session::SessionError::Locked(ms) => {
+                                warn!("peer locked out after wrong OTP ({ms} ms left, {})", self.link);
+                                if !self.established {
+                                    self.state = State::Waiting;
+                                    self.message = format!("Sai mã OTP nhiều lần, thiết bị bị khóa tạm thời ({} giây)", ms / 1000 + 1);
+                                    self.dirty = true;
+                                }
+                            }
+                            e => {
+                                let msg = e.to_string();
+                                self.last_session_err = msg.clone();
+                                if self.session_err_gate.should_log(&msg) {
+                                    warn!("session ({}): {msg}", self.link);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("link lost ({}): {e}", self.link);
+                    self.lost = true;
+                    return;
+                }
+            }
+        }
+        if self.last_tick.elapsed() >= Duration::from_millis(100) {
+            self.session.tick(Instant::now());
+            self.last_tick = Instant::now();
+        }
+        if self.last_dbg.elapsed() >= Duration::from_secs(2) {
+            self.last_dbg = Instant::now();
+            let stage = if self.streaming {
+                "streaming"
+            } else if self.established {
+                "established (waiting for first video frame)"
+            } else if self.connecting {
+                "handshake in progress (client msg1 seen, not yet established)"
+            } else if self.io_stats.dg_in.load(Ordering::Relaxed) == 0 {
+                "idle (no datagram received from client yet)"
+            } else {
+                "handshake (datagrams seen, not established)"
+            };
+            let raw = self
+                .usb_stats
+                .as_ref()
+                .map(|u| {
+                    let loc = u.location();
+                    format!(
+                        " usb_dev={}-{} usb_raw_in={}B usb_raw_out={}B write_errors={} pipe_err={:?}",
+                        loc.bus,
+                        loc.address,
+                        u.raw_in_bytes.load(Ordering::Relaxed),
+                        u.raw_out_bytes.load(Ordering::Relaxed),
+                        u.write_errors.load(Ordering::Relaxed),
+                        u.last_error().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
+            debug!(
+                "link-stats link={} stage={stage} in={}dg/{}B out={}dg/{}B{raw} last_session_err={:?}",
+                self.link,
+                self.io_stats.dg_in.load(Ordering::Relaxed),
+                self.io_stats.bytes_in.load(Ordering::Relaxed),
+                self.io_stats.dg_out.load(Ordering::Relaxed),
+                self.io_stats.bytes_out.load(Ordering::Relaxed),
+                self.last_session_err,
+            );
+        }
+
+        while let Some(ev) = self.session.poll_session_event() {
+            match ev {
+                HostSessionEvent::Established { client_static } => {
+                    self.established = true;
+                    self.connecting = false;
+                    self.streaming = false;
+                    self.need_key = true;
+                    self.paused = false;
+                    self.last_session_err.clear();
+                    let _ = self.session_err_gate.recovered();
+                    if let Some(est) = &self.lan_established {
+                        est.store(true, Ordering::SeqCst);
+                    }
+                    let peer = self
+                        .lan_addr()
+                        .unwrap_or_else(|| client_static[..6].iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    if self.link == "lan" {
+                        *ctx.sh.lan_peer_name.lock().unwrap() = Some(("Thiết bị Wi-Fi".to_string(), peer.clone()));
+                        ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+                    }
+                    info!("both: client {} đã kết nối ({peer})", self.link);
+                    self.peer = Some(peer);
+                    self.state = State::Connected;
+                    self.message = "Đã kết nối, đang chuẩn bị truyền hình ảnh".into();
+                    ctx.send_stream_config(&mut self.session);
+                    ctx.sh.idr.store(true, Ordering::Relaxed);
+                    ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    self.dirty = true;
+                }
+                HostSessionEvent::Disconnected => {
+                    info!("client {} disconnected; waiting for a new connection", self.link);
+                    self.established = false;
+                    self.streaming = false;
+                    self.connecting = false;
+                    self.paused = false;
+                    self.hello = None;
+                    self.quality = None;
+                    self.rtt_us = None;
+                    self.decode_us = None;
+                    if let Some(est) = &self.lan_established {
+                        est.store(false, Ordering::SeqCst);
+                    }
+                    // The client may vanish with fingers down: lift every contact if no other client is active.
+                    if !other_established {
+                        if let Some(inj) = ctx.injector.as_mut() {
+                            inj.release_all();
+                        }
+                    }
+                    self.state = State::Waiting;
+                    self.message = "Thiết bị đã ngắt kết nối, đang chờ kết nối lại...".into();
+                    self.peer = None;
+                    self.name = None;
+                    if self.link == "lan" {
+                        self.done = true; // recreate the slot (new session = current PIN)
+                    } else {
+                        *ctx.sh.peer_name.lock().unwrap() = None;
+                    }
+                    ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+                    self.dirty = true;
+                }
+                HostSessionEvent::Input { event, .. } => {
+                    ctx.sh.last_input_ms.store(mono_ms(), Ordering::Relaxed);
+                    if matches!(event, rv_proto::InputEvent::SecureAttention)
+                        && control::json_mode()
+                        && crate::session_state::running_as_system()
+                    {
+                        control::emit(&serde_json::json!({"event": "sas_req"}));
+                    } else if ctx.sh.locked.load(Ordering::Relaxed) {
+                        if self.input_gate.should_log("locked") {
+                            warn!("input: bỏ qua thao tác vì màn hình đang khóa");
+                        }
+                    } else if let Some(inj) = ctx.injector.as_mut() {
+                        if let Ok(r) = ctx.sh.cap_rect.lock() {
+                            if r.width() > 0 && r.height() > 0 {
+                                inj.set_display(*r);
+                            }
+                        }
+                        // Keys/text must not be dropped for 2 s after a failed injection (a lost key-up leaves
+                        // modifiers stuck): re-attach quickly for them; touch floods keep the 2 s limit.
+                        let reattach_gap = if matches!(event, rv_proto::InputEvent::Key { .. } | rv_proto::InputEvent::Text(_)) {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_secs(2)
+                        };
+                        let mut res = inj.inject(&event);
+                        if res.is_err()
+                            && self.input_system
+                            && self.last_input_reattach.is_none_or(|t| t.elapsed() >= reattach_gap)
+                        {
+                            self.last_input_reattach = Some(Instant::now());
+                            inj.on_desktop_changed();
+                            res = inj.inject(&event);
+                        }
+                        match res {
+                            Ok(()) => {
+                                if let Some(n) = self.input_gate.recovered() {
+                                    info!("input: hoạt động trở lại (đã ẩn {n} cảnh báo lặp lại)");
+                                }
+                            }
+                            Err(e) => {
+                                if self.input_gate.should_log(&e.to_string()) {
+                                    warn!("input: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                HostSessionEvent::Control(ControlMessage::RequestIdr) => {
+                    ctx.sh.idr.store(true, Ordering::Relaxed);
+                    ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                }
+                HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
+                    self.paused = p;
+                    if p && !other_established {
+                        if let Some(inj) = ctx.injector.as_mut() {
+                            inj.release_all();
+                        }
+                    } else if !p {
+                        self.need_key = true;
+                        ctx.sh.idr.store(true, Ordering::Relaxed);
+                        ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    }
+                    self.dirty = true;
+                }
+                HostSessionEvent::Control(ControlMessage::QualitySliderUpdate { quality, width, height, fps }) => {
+                    let sh = &ctx.sh;
+                    self.quality = Some(quality.clamp(1, 100));
+                    // Size / fps follow the primary client only; quality is the minimum of all clients.
+                    if is_primary {
+                        if width > 0 && height > 0 {
+                            sh.width.store(width as u32, Ordering::Relaxed);
+                            sh.height.store(height as u32, Ordering::Relaxed);
+                        }
+                        if fps > 0 {
+                            sh.fps.store((fps as u32).min(240), Ordering::Relaxed);
+                        }
+                    }
+                    sh.bump();
+                    self.dirty = true;
+                    info!("client {} slider: quality {quality}, {width}x{height}@{fps}", self.link);
+                }
+                HostSessionEvent::Control(ControlMessage::Hello { codecs, max_w, max_h, max_fps, .. }) => {
+                    let hevc = codecs & rv_proto::codec_mask::H265 != 0;
+                    self.hello = Some(HelloInfo { hevc, max_w: max_w as u32, max_h: max_h as u32, max_fps: max_fps as u32 });
+                    self.dirty = true;
+                    info!("client {} Hello: codecs mask {codecs:#x} (hevc={hevc}), max {max_w}x{max_h}@{max_fps}", self.link);
+                    // Rebuild the virtual display only for the first client (never kick the other
+                    // one off); a Wi-Fi client alone does not resize it while a USB device is attached.
+                    let adopt = !other_established
+                        && (self.link != "lan"
+                            || (!ctx.sh.usb_present.load(Ordering::Relaxed) && ctx.sh.usb_slot_free.load(Ordering::Relaxed)));
+                    if adopt {
+                        adopt_client_mode(&ctx.sh, max_w as u32, max_h as u32);
+                    }
+                }
+                HostSessionEvent::Control(ControlMessage::DeviceInfo { name }) => {
+                    info!("client {} DeviceInfo: {name:?}", self.link);
+                    if self.link == "lan" {
+                        let addr = self.lan_addr().unwrap_or_default();
+                        *ctx.sh.lan_peer_name.lock().unwrap() = Some((name.clone(), addr));
+                    } else {
+                        *ctx.sh.peer_name.lock().unwrap() = Some(name.clone());
+                    }
+                    ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+                    self.name = Some(name.clone());
+                    self.peer = Some(name);
+                    self.dirty = true;
+                }
+                HostSessionEvent::Control(ControlMessage::FeedbackStats { rtt_us, decode_us, .. }) => {
+                    self.rtt_us = Some(rtt_us);
+                    self.decode_us = (decode_us > 0).then_some(decode_us);
+                }
+                HostSessionEvent::Control(ControlMessage::LogChunk { name, seq, last, data }) => {
+                    if let Some(done) = self.logs.push(&name, seq, last, &data, Instant::now()) {
+                        save_android_log(&done);
+                    }
+                }
+                HostSessionEvent::Control(ControlMessage::ShowWindowsKeyboard { show }) => {
+                    std::thread::spawn(move || crate::textfocus::set_windows_keyboard(show));
+                }
+                HostSessionEvent::Control(_) => {}
+            }
+        }
+
+        // Lock-screen transitions: tell the user (GUI status) what to do.
+        let locked = ctx.sh.locked.load(Ordering::Relaxed);
+        if locked != self.locked_shown && self.established {
+            self.locked_shown = locked;
+            self.message = if locked {
+                crate::session_state::LOCKED_MESSAGE.to_string()
+            } else if self.streaming {
+                "Đang truyền màn hình".to_string()
+            } else {
+                "Đã kết nối, đang chuẩn bị truyền hình ảnh".to_string()
+            };
+            self.dirty = true;
+        }
+        if self.last_log_flush.elapsed() >= Duration::from_secs(1) {
+            self.last_log_flush = Instant::now();
+            for done in self.logs.flush_stale(Instant::now(), Duration::from_secs(3)) {
+                save_android_log(&done);
+            }
+        }
+    }
+
+    /// Sends one encoded frame; returns true when it went out.
+    fn send_video(&mut self, ctx: &Ctx, v: &VideoOut) -> bool {
+        if self.need_key && !v.key {
+            return false;
+        }
+        if self.reliable {
+            self.session.set_loss(0.0); // ordered, lossless pipe: FEC parity is wasted bytes
+        }
+        self.session.set_codec(v.codec_flag);
+        match self.session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
+            Err(e) => {
+                warn!("video send to {} ({} B, key={}): {e}", self.link, v.data.len(), v.key);
+                ctx.sh.idr.store(true, Ordering::Relaxed);
+                false
+            }
+            Ok(_) => {
+                self.need_key = false;
+                if !self.streaming {
+                    self.streaming = true;
+                    self.state = State::Streaming;
+                    self.message = if ctx.sh.locked.load(Ordering::Relaxed) {
+                        crate::session_state::LOCKED_MESSAGE.to_string()
+                    } else {
+                        "Đang truyền màn hình".to_string()
+                    };
+                    self.dirty = true;
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Derives the shared encoder inputs from every established client.
+fn sync_shared(sh: &Shared, usb: &Option<Client>, lan: &Option<Client>) {
+    // Order = priority: USB first, so it is the "primary" whose panel sizes the stream.
+    let est: Vec<&Client> = usb.iter().chain(lan.iter()).filter(|c| c.established).collect();
+    let ready = !est.is_empty();
+    sh.ready.store(ready, Ordering::Relaxed);
+    let paused = ready && est.iter().all(|c| c.paused);
+    if sh.paused.swap(paused, Ordering::Relaxed) && !paused {
+        sh.idr.store(true, Ordering::Relaxed);
+        sh.cursor_reset.store(true, Ordering::Relaxed);
+    }
+    let mut changed = false;
+    let hellos: Vec<HelloInfo> = est.iter().filter_map(|c| c.hello).collect();
+    let (mut mw, mut mh, mut mf) = (0u32, 0u32, 0u32);
+    if let Some(p) = hellos.first() {
+        // HEVC only when every client decodes it; size from the primary; fps = the slowest panel.
+        let hevc = hellos.iter().all(|h| h.hevc);
+        if sh.client_hevc.swap(hevc, Ordering::SeqCst) != hevc {
+            changed = true;
+        }
+        mw = p.max_w;
+        mh = p.max_h;
+        mf = hellos.iter().map(|h| h.max_fps).filter(|f| *f > 0).min().unwrap_or(0);
+    }
+    if sh.client_max_w.swap(mw, Ordering::Relaxed) != mw {
+        changed = true;
+    }
+    if sh.client_max_h.swap(mh, Ordering::Relaxed) != mh {
+        changed = true;
+    }
+    if sh.client_max_fps.swap(mf, Ordering::Relaxed) != mf {
+        changed = true;
+    }
+    // Both clients get the same bitrate: the lower requested quality.
+    if let Some(q) = est.iter().filter_map(|c| c.quality).min() {
+        if sh.quality.swap(q as u32, Ordering::Relaxed) != q as u32 {
+            changed = true;
+        }
+        sh.bitrate_override_bps.store(0, Ordering::Relaxed);
+    }
+    if changed {
+        sh.bump();
+    }
+}
+
+fn state_rank(s: State) -> u8 {
+    match s {
+        State::Streaming => 4,
+        State::Connected => 3,
+        State::Connecting => 2,
+        _ => 1,
+    }
+}
+
+/// One `status` event summarising both slots (`clients` carries the per-client detail).
+fn publish(ctx: &mut Ctx, usb: &Option<Client>, lan: &Option<Client>) {
+    let cs: Vec<&Client> = usb.iter().chain(lan.iter()).collect();
+    ctx.clients_json = cs
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "link": c.link,
+                "state": c.state.as_str(),
+                "peer": c.peer,
+                "name": c.name,
+            })
+        })
+        .collect();
+    let mut best: Option<&Client> = None;
+    for c in &cs {
+        if best.is_none_or(|b| state_rank(c.state) > state_rank(b.state)) {
+            best = Some(*c);
+        }
+    }
+    let active: Vec<&Client> = cs.iter().copied().filter(|c| c.established).collect();
+    match best {
+        Some(b) if b.established || b.connecting => {
+            let (state, link) = (b.state, b.link);
+            let (peer, message) = if active.len() >= 2 {
+                let names: Vec<String> = active.iter().map(|c| c.peer.clone().unwrap_or_else(|| c.link.to_string())).collect();
+                let msg = if matches!(state, State::Streaming) {
+                    "Đang truyền tới 2 thiết bị (USB + Wi-Fi)".to_string()
+                } else {
+                    b.message.clone()
+                };
+                (Some(names.join(" + ")), msg)
+            } else {
+                (b.peer.clone(), b.message.clone())
+            };
+            ctx.set_status(state, link, peer, &message);
+        }
+        Some(b) if b.state == State::Waiting && !b.message.is_empty() && b.message.starts_with("Sai mã") => {
+            let (link, msg) = (b.link, b.message.clone());
+            ctx.set_status(State::Waiting, link, None, &msg);
+        }
+        _ => {
+            ctx.set_status(State::Waiting, "none", None, "Đang chờ thiết bị: cắm cáp USB hoặc kết nối qua Wi-Fi/LAN");
+        }
+    }
+}
+
+/// Probes the USB device in the background; hands every opened link to the session thread.
+fn usb_opener_thread(sh: Arc<Shared>, scan_all: bool, token: String, tx: Sender<(Transport, &'static str)>) {
+    let mut next_try = Instant::now();
+    let mut gate = WarnGate::new();
+    while !sh.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        if !sh.usb_slot_free.load(Ordering::Relaxed) {
+            continue;
+        }
+        let kicked = sh.usb_kick.swap(false, Ordering::Relaxed);
+        let lost = sh.usb_lost_ms.load(Ordering::Relaxed);
+        // Right after a USB loss (charging-role swap re-enumerates the device) probe every 200 ms
+        // without waiting for the 2 s device poller; later fall back to "device present" + 2 s.
+        let fast = lost != 0 && mono_ms().saturating_sub(lost - 1) < 15_000;
+        if !kicked && (Instant::now() < next_try || !(fast || sh.usb_present.load(Ordering::Relaxed))) {
+            continue;
+        }
+        match open_usb_opts(false, scan_all, &token) {
+            Ok(t) => {
+                if let Some(n) = gate.recovered() {
+                    info!("usb: mở được link sau {n} lần thử");
+                }
+                let was = sh.usb_lost_ms.swap(0, Ordering::Relaxed);
+                if was != 0 {
+                    info!("usb: nối lại sau {} ms", mono_ms().saturating_sub(was - 1));
+                }
+                sh.usb_slot_free.store(false, Ordering::Relaxed);
+                if tx.send(t).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                if gate.should_log(&e) {
+                    warn!("usb: {e}; thử lại");
+                }
+                next_try = Instant::now() + Duration::from_millis(if fast { 200 } else { 2000 });
+            }
+        }
+    }
+}
+
+pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
+    info!("both: phục vụ USB và Wi-Fi/LAN đồng thời (tối đa 2 thiết bị, một encoder dùng chung)");
+    let (utx, urx) = mpsc::channel::<(Transport, &'static str)>();
+    {
+        let (sh, token, scan_all) = (ctx.sh.clone(), ctx.usb_token.clone(), ctx.args.scan_all);
+        std::thread::spawn(move || usb_opener_thread(sh, scan_all, token, utx));
+    }
+    let mut usb: Option<Client> = None;
+    let mut lan: Option<Client> = None;
+    let mut lan_retry = Instant::now();
+    let mut pending_video: Option<VideoOut> = None;
+    let mut last_activity = Instant::now();
+    let mut last_stats_emit = Instant::now();
+    let mut last_stats: Option<(f64, u64, f64)> = None;
+    let stats_epoch = Instant::now();
+    let mut frame_stats = crate::frame_stats::FrameStats::new();
+    let mut sync_needed = true;
+    ctx.set_status(State::Waiting, "none", None, "Đang chờ thiết bị: cắm cáp USB hoặc kết nối qua Wi-Fi/LAN");
+
+    loop {
+        let (stop, otp_changed) = ctx.poll_commands();
+        if stop {
+            ctx.sh.ready.store(false, Ordering::Relaxed);
+            return Ok(());
+        }
+        // The PSK is bound at session creation: a pending Wi-Fi session restarts with the new PIN.
+        if otp_changed && lan.as_ref().is_some_and(|c| !c.established) {
+            lan = None;
+            sync_needed = true;
+        }
+
+        // ---- LAN slot (always present) ----
+        if lan.is_none() && Instant::now() >= lan_retry {
+            if ctx.lan.is_none() {
+                let mut host_id = [0u8; 16];
+                host_id.copy_from_slice(&ctx.kp.public_bytes()[..16]);
+                match open_lan(ctx.args.bind, host_id, ctx.sh.clone()) {
+                    Ok(h) => ctx.lan = Some(h),
+                    Err(e) => {
+                        warn!("LAN: {e}; USB vẫn hoạt động, thử lại sau 5 s");
+                        lan_retry = Instant::now() + Duration::from_secs(5);
+                    }
+                }
+            }
+            if let Some(h) = ctx.lan.clone() {
+                match Client::new(ctx, Transport::lan(h), "lan") {
+                    Ok(c) => {
+                        lan = Some(c);
+                        sync_needed = true;
+                    }
+                    Err(e) => {
+                        warn!("LAN session: {e}");
+                        lan_retry = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
+        }
+        // ---- USB slot (filled by the opener thread) ----
+        while let Ok((t, link)) = urx.try_recv() {
+            if usb.is_some() {
+                continue; // cannot happen (slot_free gate); dropping closes the extra link
+            }
+            match Client::new(ctx, t, link) {
+                Ok(c) => {
+                    ctx.sh.usb_link_open.store(true, Ordering::Relaxed);
+                    ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+                    usb = Some(c);
+                    sync_needed = true;
+                }
+                Err(e) => {
+                    warn!("USB session: {e}");
+                    ctx.sh.usb_slot_free.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        // ---- network / handshake / input for every client ----
+        let usb_est = usb.as_ref().is_some_and(|c| c.established);
+        let lan_est = lan.as_ref().is_some_and(|c| c.established);
+        if let Some(c) = usb.as_mut() {
+            c.pump(ctx, true, lan_est);
+        }
+        if let Some(c) = lan.as_mut() {
+            c.pump(ctx, !usb_est, usb_est);
+        }
+
+        // ---- broken / finished links ----
+        if usb.as_ref().is_some_and(|c| c.lost) {
+            warn!("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị…");
+            ctx.sh.usb_lost_ms.store(mono_ms() + 1, Ordering::Relaxed);
+            usb = None; // closes the link before the opener may probe again
+            ctx.sh.usb_link_open.store(false, Ordering::Relaxed);
+            *ctx.sh.peer_name.lock().unwrap() = None;
+            ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+            if !lan_est {
+                if let Some(inj) = ctx.injector.as_mut() {
+                    inj.release_all();
+                }
+            }
+            ctx.sh.usb_slot_free.store(true, Ordering::Relaxed);
+            sync_needed = true;
+        }
+        if lan.as_ref().is_some_and(|c| c.lost || c.done) {
+            if lan.as_ref().is_some_and(|c| c.lost) {
+                ctx.lan = None; // the UDP receiver died: bind a fresh socket
+                lan_retry = Instant::now() + Duration::from_secs(1);
+            }
+            lan = None;
+            *ctx.sh.lan_peer_name.lock().unwrap() = None;
+            ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+            sync_needed = true;
+        }
+
+        // ---- shared settings + status ----
+        if sync_needed || usb.iter().chain(lan.iter()).any(|c| c.dirty) {
+            sync_needed = false;
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                c.dirty = false;
+            }
+            sync_shared(&ctx.sh, &usb, &lan);
+            publish(ctx, &usb, &lan);
+        }
+
+        // ---- video-thread notifications ----
+        loop {
+            match ctx.evrx.try_recv() {
+                Ok(VideoEvent::Active(a)) => {
+                    ctx.active = Some(a);
+                    for c in usb.iter_mut().chain(lan.iter_mut()) {
+                        if c.established {
+                            ctx.send_stream_config(&mut c.session);
+                        }
+                    }
+                }
+                Ok(VideoEvent::Bitrate(bps)) => {
+                    if let Some(a) = ctx.active.as_mut() {
+                        a.bitrate_bps = bps;
+                    }
+                    for c in usb.iter_mut().chain(lan.iter_mut()) {
+                        if c.established {
+                            ctx.send_stream_config_only(&mut c.session);
+                        }
+                    }
+                }
+                Ok(VideoEvent::Stats { fps, kbps, encode_ms }) => {
+                    ctx.last_video_kbps = kbps;
+                    last_stats = Some((fps, kbps, encode_ms));
+                }
+                Ok(VideoEvent::Fatal(m)) => return Err(m),
+                Err(_) => break,
+            }
+        }
+        if let Some(cf) = ctx.sh.codec_flag.load(Ordering::SeqCst).try_into().ok().filter(|c: &u8| *c != 0) {
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                c.session.set_codec(cf);
+            }
+        }
+
+        if !usb.iter().chain(lan.iter()).any(|c| c.established) {
+            // Nobody is listening: drop what the pipeline queued.
+            pending_video = None;
+            while ctx.vrx.try_recv().is_ok() {}
+            while ctx.arx.try_recv().is_ok() {}
+            while ctx.curx.try_recv().is_ok() {}
+            if usb.is_none() && lan.is_none() {
+                std::thread::sleep(Duration::from_millis(5)); // no recv timeout to pace the loop
+            }
+            continue;
+        }
+        if ctx.sh.log_request.swap(false, Ordering::SeqCst) {
+            if let Some(c) = usb.iter_mut().chain(lan.iter_mut()).find(|c| c.established) {
+                let _ = c.session.send_control(ControlMessage::RequestLog);
+                info!("đã gửi yêu cầu lấy log từ thiết bị Android ({})", c.link);
+            }
+        }
+
+        // ---- fan-out: cursor, video, audio ----
+        let mut did_work = false;
+        while let Ok(u) = ctx.curx.try_recv() {
+            did_work = true;
+            let msg = match u {
+                CursorUpdate::Shape { w, h, hot_x, hot_y, rgba } => ControlMessage::CursorShape { w, h, hot_x, hot_y, rgba },
+                CursorUpdate::Pos { x, y, visible } => ControlMessage::CursorPos { x, y, visible },
+                CursorUpdate::TextFocus { active, x, y, w, h, password } => {
+                    ControlMessage::TextInputFocus { active, x, y, w, h, password }
+                }
+                CursorUpdate::ExternalKeyboard { present } => ControlMessage::ExternalKeyboard { present },
+            };
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                if c.established {
+                    let _ = c.session.send_control(msg.clone());
+                }
+            }
+        }
+        loop {
+            let next = if let Some(v) = pending_video.take() { Ok(v) } else { ctx.vrx.try_recv() };
+            match next {
+                Ok(v) => {
+                    did_work = true;
+                    let mut any = false;
+                    for c in usb.iter_mut().chain(lan.iter_mut()) {
+                        if c.established && !c.paused && c.send_video(&*ctx, &v) {
+                            any = true;
+                        }
+                    }
+                    if any {
+                        frame_stats.record(stats_epoch.elapsed().as_secs_f64());
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err("video thread stopped".into()),
+            }
+        }
+        while let Ok(au) = ctx.arx.try_recv() {
+            did_work = true;
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                if c.established && !c.paused {
+                    let _ = c.session.send_audio(au.seq, au.ts_us, FRAME_MS, CHANNELS_RATE, au.payload.clone());
+                }
+            }
+        }
+
+        if last_stats_emit.elapsed() >= Duration::from_secs(1) {
+            last_stats_emit = Instant::now();
+            let lead = usb.iter().chain(lan.iter()).find(|c| c.streaming).map(|c| (c.rtt_us, c.decode_us));
+            if let (Some((rtt_us, decode_us)), Some((fps, kbps, encode_ms)), Some(a)) = (lead, last_stats, ctx.active) {
+                if control::json_mode() {
+                    control::emit(&control::stats_json(&Stats {
+                        fps,
+                        bitrate_kbps: kbps,
+                        encode_ms,
+                        rtt_ms: rtt_us.map(|r| r as f64 / 1000.0),
+                        decode_ms: decode_us.map(|u| u as f64 / 1000.0),
+                        encoder: a.kind.name().to_string(),
+                        width: a.width,
+                        height: a.height,
+                        frame: frame_stats.summary(stats_epoch.elapsed().as_secs_f64()),
+                    }));
+                }
+            }
+        }
+
+        // Wait for the next encoded frame (wakes immediately on send), 1 ms while active, 4 ms idle.
+        if did_work {
+            last_activity = Instant::now();
+        } else {
+            let wait = if last_activity.elapsed() < Duration::from_millis(50) {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(4)
+            };
+            match ctx.vrx.recv_timeout(wait) {
+                Ok(v) => pending_video = Some(v),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("video thread stopped".into()),
+            }
+        }
+    }
+}

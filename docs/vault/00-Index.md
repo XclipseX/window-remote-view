@@ -1,0 +1,35 @@
+---
+type: index
+updated: 2026-11-30
+---
+# Project Index (Map of Content)
+
+> AI agents: read this note first, then the latest note in sessions/.
+
+## Architecture
+
+## Decisions
+- [[decisions/ADR-0002-large-frames]] – protocol v2, FEC theo block
+- [[decisions/ADR-0003-sudovda-virtual-display]] – RemoteView tự tạo màn hình ảo (SudoVDA), hết màn đen khi không có TeamViewer
+- [[decisions/ADR-0004-system-service-lock-screen]] – dịch vụ SYSTEM `RemoteViewSvc` để xem/điều khiển màn hình khóa
+- [[decisions/ADR-0005-native-amf-and-telemetry]] – AMD AMF DX11 gốc, OpenH264 đa slice, đo RTT/decode_ms, LAN UDP + discovery, SendSAS, tray/icon/SHA-256
+- [[decisions/ADR-0006-always-on-boot-daemon]] – `RemoteViewSvc` tự chạy ngay từ Winlogon lúc boot, `%ProgramData%` dùng chung, bền bỉ chuyển desktop/sleep-wake, Android tự attach & reconnect tức thì
+- [[decisions/ADR-0007-service-self-update]] – dịch vụ SYSTEM tự cài lại SudoVDA và tự cập nhật từ GitHub Release (SHA-256), chạy từ Program Files, UAC chỉ lần đầu
+- [[decisions/ADR-0008-usb-and-wifi-simultaneous]] – `--both`: USB + Wi-Fi/LAN cùng lúc, một pipeline encode fan-out tới 2 client (mặc định của GUI và dịch vụ)
+- [[decisions/ADR-0009-auto-keyboard-text-focus]] – host phát hiện ô nhập chữ (UIA/caret) -> Android tự bật bàn phím (hệ thống+thanh phím / RemoteView / Windows OSK)
+
+## Known bugs / gotchas
+- Tab S10+ Android 17 không bật được USB tethering
+- [[bugs/2026-11-27-low-fps-timer-sw-decoder]] – tối ưu FPS 120 Hz (timer 1ms, tách vòng lặp session, AMF/MF speed, SudoVDA 120Hz, FramePresenter, xuất log GUI)
+- [[bugs/2026-11-30-service-wedge-boot-disable-black-video-touch-flood]] – service supervisor treo, Dừng tắt boot, Android không IDR, touch flood
+
+- [[bugs/2026-11-30-gui-service-version-skew-idle-fps]] – GUI mới + dịch vụ cũ từ chối `--idle-fps` -> vòng lặp restart; parser bỏ qua cờ lạ, GUI hiện lỗi thật, tự cập nhật dịch vụ
+- [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`
+- [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
+
+## Recent sessions
+- [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)
+- [[sessions/2026-11-30]] (service treo, Dừng tắt boot daemon, Android tự phục hồi hình, touch flood)
+- Bàn giao Gemini: [[../handoff/01-BAO-CAO-BAN-GIAO]]
+- [[sessions/2026-11-27]] (màn ảo SudoVDA, dịch vụ SYSTEM, AMD AMF gốc, OpenH264 đa slice, RTT/decode HUD, LAN UDP, tối ưu FPS 120Hz)
+- [[sessions/2026-11-26]] (USB auto-pair, single exe)

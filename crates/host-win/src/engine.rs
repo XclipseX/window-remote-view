@@ -1,0 +1,2616 @@
+//! Host engine: Windows host for the USB second display (`rv-host`, and
+//! `RemoteView.exe --host-worker`).
+//!
+//! Threads: video (capture+encode), audio (loopback+Opus), devices (USB/adb
+//! polling), stdin (GUI commands, `--json-status` only), main (session, link
+//! I/O, input). Frames cross threads as already-encoded bytes.
+//!
+//! The control contract for a GUI front-end is in `CONTROL_PROTOCOL.md`.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rv_crypto::Keypair;
+use crate::audio::{LoopbackCapture, OpusFrameEncoder, CHANNELS_RATE, FRAME_MS};
+use crate::capture::{list_outputs, pick_output, CapturedFrame, Capturer, DesktopDuplicator};
+use crate::control::{self, Command, DeviceItem, Level, State, Stats};
+use crate::cursor::{CursorTracker, CursorUpdate};
+use crate::logfile::{LogAssembler, WarnGate};
+use crate::encode::{
+    cap_software, create_encoder, hw_exhausted, on_hw_failure, CodecPref, EncoderConfig, EncoderKind, EncoderPref, HwFailAction,
+    HwSupervisor, VideoEncoder,
+};
+use crate::input::{InputInjector, WinInjector};
+use crate::vdisplay::{DisplayMode, ExistingOutput, VirtualDisplay};
+use rv_proto::ControlMessage;
+use rv_session::udp::{SharedPeer, UdpIo};
+use rv_session::{slider_to_bitrate, DatagramIo, HostSession, HostSessionEvent};
+use rv_usb_link::{adb, aoa, UsbDatagramLink};
+
+const USAGE: &str = "rv-host [--both | --usb | --adb | --lan] [--otp N] [--width W --height H] [--fps F]
+        [--idle-fps N (0 = off, default 10)]
+        [--quality 1-100] [--codec auto|hevc|h264] [--encoder auto|hw|sw]
+        [--display mirror|extend] [--json-status]
+        [--mode WxH@Hz] [--output N] [--monitor NAME] [--bitrate-mbps N] [--bind ADDR:PORT]
+        [--scan-all] [--list]
+  --both  USB (AOA) AND Wi-Fi/LAN at the same time: one capture+encode pipeline fanned out to up to
+          two clients (one per transport); same as `--usb --lan` together
+  --usb   AOA bulk link, falls back to `adb reverse` (default when a device is attached)
+  --adb   only the adb-reverse TCP fallback
+  --lan   UDP on --bind (default 0.0.0.0:47800)
+  --monitor NAME  display to share, e.g. \\\\.\\DISPLAY1 (default: the laptop's own panel)
+  --json-status  machine-readable JSON lines on stdout / commands on stdin
+                 (see CONTROL_PROTOCOL.md)";
+
+macro_rules! info {
+    ($($a:tt)*) => { control::log(Level::Info, &format!($($a)*)) };
+}
+/// Debug lines go to the log file only (no stdout `log` event, no GUI spam).
+macro_rules! debug {
+    ($($a:tt)*) => { crate::logfile::write_line("debug", &format!($($a)*)) };
+}
+macro_rules! warn {
+    ($($a:tt)*) => { control::log(Level::Warn, &format!($($a)*)) };
+}
+macro_rules! error {
+    ($($a:tt)*) => { control::log(Level::Error, &format!($($a)*)) };
+}
+
+/// Default idle frame rate (`--idle-fps`).
+const DEFAULT_IDLE_FPS: u32 = 10;
+/// No screen change and no input for this long -> idle pacing.
+const IDLE_AFTER_MS: u64 = 500;
+/// Two captured frames closer than this are "continuous change" (leave idle); a lone frame
+/// (e.g. a blinking caret) is sent at once but does not end idle mode.
+const IDLE_BURST: Duration = Duration::from_millis(250);
+
+/// Milliseconds since the first call (monotonic, shared by the input and video threads).
+fn mono_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Auto,
+    Usb,
+    Adb,
+    Lan,
+    /// USB and LAN served simultaneously (see `multi.rs`).
+    Both,
+}
+
+mod multi;
+
+struct Args {
+    mode: Mode,
+    mirror: bool,
+    /// `--display virtual`: own SudoVDA monitor, made the primary display.
+    virtual_primary: bool,
+    display_mode: DisplayMode,
+    output: Option<usize>,
+    /// GDI device name of the output to share in mirror mode (None = auto: internal panel).
+    monitor: Option<String>,
+    fps: u32,
+    /// Adaptive frame rate cap while the screen is static and there is no input (0 = off).
+    idle_fps: u32,
+    width: u32,
+    height: u32,
+    quality: u8,
+    codec: CodecPref,
+    encoder: EncoderPref,
+    json: bool,
+    bitrate_mbps: Option<u32>,
+    bind: SocketAddr,
+    otp: Option<String>,
+    scan_all: bool,
+    list: bool,
+    audio_device: Option<String>,
+    audio_volume: u32,
+    audio_muted: bool,
+    /// Unknown flags (and the value that followed) skipped instead of failing, so a newer GUI/service
+    /// never kills an older worker (and vice versa). Logged once logging is up.
+    ignored: Vec<String>,
+}
+
+/// Whether the engine's own parser accepts `argv` (used by the service to vet client requests).
+pub fn check_args(argv: &[String]) -> Result<(), String> {
+    parse_args(argv.to_vec()).map(|_| ())
+}
+
+fn parse_args(argv: Vec<String>) -> Result<Args, String> {
+    let mut a = Args {
+        mode: Mode::Auto,
+        mirror: false,
+        virtual_primary: false,
+        display_mode: DisplayMode::TAB_S10_PLUS,
+        output: None,
+        monitor: None,
+        fps: 60,
+        idle_fps: DEFAULT_IDLE_FPS,
+        width: 0,
+        height: 0,
+        quality: rv_session::DEFAULT_QUALITY,
+        codec: CodecPref::Auto,
+        encoder: EncoderPref::Auto,
+        json: false,
+        bitrate_mbps: None,
+        bind: "0.0.0.0:47800".parse().unwrap(),
+        otp: None,
+        scan_all: false,
+        list: false,
+        audio_device: None,
+        audio_volume: 100,
+        audio_muted: false,
+        ignored: Vec::new(),
+    };
+    let mut explicit_mode = false;
+    let (mut saw_usb, mut saw_lan) = (false, false);
+    let mut it = argv.into_iter().peekable();
+    while let Some(k) = it.next() {
+        let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        match k.as_str() {
+            "--usb" => {
+                a.mode = Mode::Usb;
+                saw_usb = true;
+            }
+            "--adb" => a.mode = Mode::Adb,
+            "--lan" => {
+                a.mode = Mode::Lan;
+                saw_lan = true;
+            }
+            "--both" => a.mode = Mode::Both,
+            "--display" => match val("--display")?.as_str() {
+                "extend" => (a.mirror, a.virtual_primary) = (false, false),
+                "mirror" => (a.mirror, a.virtual_primary) = (true, false),
+                "virtual" => (a.mirror, a.virtual_primary) = (false, true),
+                o => return Err(format!("--display: extend|mirror|virtual, got {o}")),
+            },
+            "--mode" => {
+                a.display_mode = DisplayMode::parse(&val("--mode")?).ok_or("bad --mode, want WxH@Hz")?;
+                explicit_mode = true;
+            }
+            "--output" => a.output = Some(val("--output")?.parse().map_err(|_| "bad --output")?),
+            "--monitor" => a.monitor = Some(val("--monitor")?).filter(|m| !m.trim().is_empty()),
+            "--fps" => {
+                a.fps = val("--fps")?.parse().map_err(|_| "bad --fps")?;
+                if !(1..=240).contains(&a.fps) {
+                    return Err("--fps must be 1..=240".into());
+                }
+            }
+            "--idle-fps" => {
+                a.idle_fps = val("--idle-fps")?.parse().map_err(|_| "bad --idle-fps")?;
+                if a.idle_fps > 240 {
+                    return Err("--idle-fps must be 0..=240".into());
+                }
+            }
+            "--audio-device" => a.audio_device = Some(val("--audio-device")?).filter(|s| !s.trim().is_empty()),
+            "--audio-volume" => {
+                a.audio_volume = val("--audio-volume")?.parse().map_err(|_| "bad --audio-volume")?;
+                if a.audio_volume > 200 {
+                    return Err("--audio-volume must be 0..=200".into());
+                }
+            }
+            "--audio-mute" => a.audio_muted = true,
+            "--width" => a.width = val("--width")?.parse().map_err(|_| "bad --width")?,
+            "--height" => a.height = val("--height")?.parse().map_err(|_| "bad --height")?,
+            "--quality" => {
+                a.quality = val("--quality")?.parse().map_err(|_| "bad --quality")?;
+                if !(1..=100).contains(&a.quality) {
+                    return Err("--quality must be 1..=100".into());
+                }
+            }
+            "--codec" => {
+                a.codec = match val("--codec")?.as_str() {
+                    "auto" => CodecPref::Auto,
+                    "hevc" | "h265" => CodecPref::Hevc,
+                    "h264" => CodecPref::H264,
+                    o => return Err(format!("--codec: auto|hevc|h264, got {o}")),
+                }
+            }
+            "--encoder" => {
+                a.encoder = match val("--encoder")?.as_str() {
+                    "auto" => EncoderPref::Auto,
+                    "hw" => EncoderPref::Hw,
+                    "sw" => EncoderPref::Sw,
+                    o => return Err(format!("--encoder: auto|hw|sw, got {o}")),
+                }
+            }
+            "--json-status" => a.json = true,
+            "--bitrate-mbps" => a.bitrate_mbps = Some(val("--bitrate-mbps")?.parse().map_err(|_| "bad bitrate")?),
+            "--bind" => a.bind = val("--bind")?.parse().map_err(|_| "bad --bind")?,
+            "--otp" => {
+                let o = val("--otp")?;
+                if o.len() < 6 || o.len() > 9 || !o.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("--otp must be 6-9 digits".into());
+                }
+                a.otp = Some(o);
+            }
+            "--scan-all" => a.scan_all = true,
+            "--list" => a.list = true,
+            "-h" | "--help" => return Err(String::new()),
+            o => {
+                // Forward compatibility: skip the unknown flag and, if the next token is not itself
+                // a flag, its value.
+                let mut skipped = o.to_string();
+                if o.starts_with('-') && it.peek().is_some_and(|n| !n.starts_with('-')) {
+                    skipped.push(' ');
+                    skipped.push_str(&it.next().unwrap_or_default());
+                }
+                a.ignored.push(skipped);
+            }
+        }
+    }
+    // `--usb --lan` (in any order) = both transports at once.
+    if saw_usb && saw_lan {
+        a.mode = Mode::Both;
+    }
+    if (a.width == 0) != (a.height == 0) {
+        return Err("--width and --height must be given together".into());
+    }
+    if a.width > 0 && !explicit_mode {
+        a.display_mode.width = a.width;
+        a.display_mode.height = a.height;
+    } else if a.width == 0 && !explicit_mode {
+        // "Theo thiết bị nhận": size the virtual display like the last connected client.
+        if let Some((w, h)) = read_client_mode() {
+            a.display_mode.width = w;
+            a.display_mode.height = h;
+        }
+    }
+    Ok(a)
+}
+
+// --------------------------------------------------------------------------
+// transports
+// --------------------------------------------------------------------------
+
+/// Cloneable handle on the LAN socket so it survives session restarts.
+#[derive(Clone)]
+struct LanHandle {
+    io: Arc<Mutex<UdpIo>>,
+    rx: Arc<Mutex<Receiver<Vec<u8>>>>,
+    peer: SharedPeer,
+    established: Arc<AtomicBool>,
+}
+
+/// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting a char.
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Datagram / byte counters of one link (black-screen debugging).
+#[derive(Default)]
+struct IoStats {
+    dg_in: AtomicU64,
+    dg_out: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+}
+
+enum TransportKind {
+    Stream(UsbDatagramLink),
+    Lan(LanHandle),
+}
+
+/// Link abstraction so one session loop serves USB, adb and LAN.
+struct Transport {
+    kind: TransportKind,
+    io: Arc<IoStats>,
+}
+
+impl DatagramIo for Transport {
+    fn send(&mut self, buf: &[u8]) {
+        self.io.dg_out.fetch_add(1, Ordering::Relaxed);
+        self.io.bytes_out.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        match &mut self.kind {
+            TransportKind::Stream(l) => l.send(buf),
+            TransportKind::Lan(h) => h.io.lock().unwrap().send(buf),
+        }
+    }
+}
+
+/// Keeps Windows system timer resolution at 1 ms for the host engine's lifetime
+/// (without this, `sleep` / `recv_timeout` / `AcquireNextFrame` quantize to 15.625 ms,
+/// capping streaming at ~58-64 FPS).
+struct HighResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            let r = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+            if r == 0 {
+                info!("timer: Windows timeBeginPeriod(1) enabled");
+                Self { active: true }
+            } else {
+                warn!("timer: timeBeginPeriod(1) returned {r}");
+                Self { active: false }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            unsafe {
+                let _ = windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+fn boost_thread_priority(name: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        if let Err(e) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+            warn!("priority: SetThreadPriority({name}) failed: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+}
+
+impl Transport {
+    fn stream(l: UsbDatagramLink) -> Self {
+        Self { kind: TransportKind::Stream(l), io: Arc::default() }
+    }
+    fn lan(h: LanHandle) -> Self {
+        h.established.store(false, Ordering::Relaxed);
+        *h.peer.lock().unwrap() = None;
+        Self { kind: TransportKind::Lan(h), io: Arc::default() }
+    }
+    fn try_recv(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let r = match &mut self.kind {
+            TransportKind::Stream(l) => {
+                if l.is_broken() {
+                    return Err(format!("link write failed ({})", l.stats().last_error().unwrap_or_default()));
+                }
+                l.try_recv().map_err(|e| format!("{e} ({})", l.stats().last_error().unwrap_or_default()))
+            }
+            TransportKind::Lan(h) => match h.rx.lock().unwrap().try_recv() {
+                Ok(v) => Ok(Some(v)),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err("udp receiver stopped".into()),
+            },
+        };
+        if let Ok(Some(v)) = &r {
+            self.io.dg_in.fetch_add(1, Ordering::Relaxed);
+            self.io.bytes_in.fetch_add(v.len() as u64, Ordering::Relaxed);
+        }
+        r
+    }
+    fn recv(&mut self, t: Duration) -> Result<Option<Vec<u8>>, String> {
+        let r = match &mut self.kind {
+            TransportKind::Stream(l) => {
+                if l.is_broken() {
+                    return Err(format!("link write failed ({})", l.stats().last_error().unwrap_or_default()));
+                }
+                l.recv_timeout(t).map_err(|e| format!("{e} ({})", l.stats().last_error().unwrap_or_default()))
+            }
+            TransportKind::Lan(h) => match h.rx.lock().unwrap().recv_timeout(t) {
+                Ok(v) => Ok(Some(v)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(_) => Err("udp receiver stopped".into()),
+            },
+        };
+        if let Ok(Some(v)) = &r {
+            self.io.dg_in.fetch_add(1, Ordering::Relaxed);
+            self.io.bytes_in.fetch_add(v.len() as u64, Ordering::Relaxed);
+        }
+        r
+    }
+    fn reliable(&self) -> bool {
+        matches!(self.kind, TransportKind::Stream(_))
+    }
+    fn usb_stats(&self) -> Option<Arc<rv_usb_link::LinkStats>> {
+        match &self.kind {
+            TransportKind::Stream(l) => Some(l.stats()),
+            TransportKind::Lan(_) => None,
+        }
+    }
+}
+
+fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanHandle, String> {
+    let (tx, rx) = mpsc::sync_channel(512);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let established = Arc::new(AtomicBool::new(false));
+    let est_reader = established.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            match UdpIo::bind(bind, None) {
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                }
+                Ok((io, sock)) => {
+                    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(bind.port());
+                    let peer = io.peer_handle();
+                    let _ = ready_tx.send(Ok(io));
+
+                    // Broadcast LAN discovery beacons while LAN mode is active.
+                    let announce = rv_transport::discovery::Announce {
+                        host_id,
+                        name: truncate_utf8(&control::computer_name(), rv_transport::discovery::MAX_NAME_LEN),
+                        port: local_port,
+                    };
+                    let beacon_sh = sh.clone();
+                    let beacon_task = tokio::spawn(async move {
+                        let beacon = rv_transport::discovery::run_beacon(
+                            announce,
+                            Duration::from_secs(1),
+                            rv_transport::discovery::DISCOVERY_PORT,
+                        );
+                        tokio::pin!(beacon);
+                        let mut check = tokio::time::interval(Duration::from_millis(250));
+                        loop {
+                            tokio::select! {
+                                res = &mut beacon => {
+                                    if let Err(e) = res {
+                                        warn!("LAN discovery beacon stopped: {e}");
+                                    }
+                                    break;
+                                }
+                                _ = check.tick() => {
+                                    if beacon_sh.stop.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    let mut buf = vec![0u8; 65536]; // control packets (cursor, Android logs) can exceed one MTU
+                    loop {
+                        let (n, from) = tokio::select! {
+                            r = sock.recv_from(&mut buf) => match r {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            },
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                                if sh.stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        // Ignore LAN discovery beacons (including our own broadcast on port 47800).
+                        if n >= rv_transport::discovery::MAGIC.len()
+                            && buf[..rv_transport::discovery::MAGIC.len()] == rv_transport::discovery::MAGIC
+                        {
+                            continue;
+                        }
+                        // Guard SharedPeer: once a peer starts a handshake or establishes a session,
+                        // do not let stray UDP packets from another endpoint overwrite the active peer.
+                        {
+                            let mut guard = peer.lock().unwrap();
+                            let _ = est_reader.load(Ordering::Relaxed);
+                            if let Some(active_peer) = *guard {
+                                if active_peer != from {
+                                    continue;
+                                }
+                            } else {
+                                *guard = Some(from);
+                            }
+                        }
+                        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(buf[..n].to_vec()) {
+                            break;
+                        }
+                    }
+                    beacon_task.abort();
+                }
+            }
+        });
+    });
+    let io: UdpIo = ready_rx.recv().map_err(|e| e.to_string())??;
+    info!("LAN: listening on {bind} (discovery beacon on UDP {})", rv_transport::discovery::DISCOVERY_PORT);
+    let peer = io.peer_handle();
+    Ok(LanHandle { io: Arc::new(Mutex::new(io)), rx: Arc::new(Mutex::new(rx)), peer, established })
+}
+
+fn open_usb(a: &Args, token: &str) -> Result<(Transport, &'static str), String> {
+    open_usb_opts(a.mode == Mode::Adb, a.scan_all, token)
+}
+
+fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str) -> Result<(Transport, &'static str), String> {
+    if !adb_only {
+        let info = aoa::AccessoryInfo::new(&control::computer_name(), token);
+        match aoa::AoaDevice::connect(&info, scan_all, Duration::from_secs(8)) {
+            Ok(dev) => {
+                let loc = dev.location();
+                info!("USB: AOA accessory open bus={} addr={} iface={} ep_in=0x{:02x} ep_out=0x{:02x}", loc.bus, loc.address, loc.iface, loc.ep_in, loc.ep_out);
+                info!("USB: AOA accessory open (identity {}/{} v{}, description \"{}\")", info.manufacturer, info.model, info.version, info.description);
+                return Ok((Transport::stream(UsbDatagramLink::from_aoa(dev)), "usb"));
+            }
+            Err(e) => warn!("USB: AOA failed: {e}"),
+        }
+    }
+    if adb::device_present() {
+        info!("USB: trying adb reverse tcp:{}", rv_usb_link::ADB_PORT);
+        let l = adb::connect(Duration::from_secs(30)).map_err(|e| e.to_string())?;
+        return Ok((Transport::stream(l), "adb"));
+    }
+    Err("no USB link: AOA failed and no adb device".into())
+}
+
+// --------------------------------------------------------------------------
+// shared state between threads
+// --------------------------------------------------------------------------
+
+struct Shared {
+    ready: AtomicBool,
+    idr: AtomicBool,
+    paused: AtomicBool,
+    /// Make the cursor thread forget its state: shape + position are re-sent (new session, IDR request).
+    cursor_reset: AtomicBool,
+    /// Pending `ControlMessage::RequestLog` to send to the connected Android client.
+    log_request: AtomicBool,
+    stop: AtomicBool,
+    usb_present: AtomicBool,
+    quality: AtomicU32,
+    fps: AtomicU32,
+    /// Idle frame-rate cap (0 = off); applied live, does not rebuild the encoder.
+    idle_fps: AtomicU32,
+    audio_volume: AtomicU32,
+    audio_muted: AtomicBool,
+    /// `mono_ms()` of the last client input event (keystroke / pointer).
+    last_input_ms: AtomicU64,
+    /// 0 = native capture size.
+    width: AtomicU32,
+    height: AtomicU32,
+    /// 0 = derive from the quality slider.
+    bitrate_override_bps: AtomicU32,
+    /// Bumped whenever quality/fps/size/bitrate settings change.
+    cfg_gen: AtomicU32,
+    /// `codec_flags` of the live encoder (0 = none yet).
+    codec_flag: AtomicU32,
+    /// Client advertised HEVC decode in Hello (assumed until a Hello says otherwise).
+    client_hevc: AtomicBool,
+    /// Client panel / decoder hints from `Hello` (0 = unspecified).
+    client_max_w: AtomicU32,
+    client_max_h: AtomicU32,
+    client_max_fps: AtomicU32,
+    /// A USB/adb link is open right now (do not probe accessory devices).
+    usb_link_open: AtomicBool,
+    /// Friendly name from the client's `DeviceInfo`.
+    peer_name: Mutex<Option<String>>,
+    /// Ask the device poller to publish a fresh list now.
+    dev_refresh: AtomicBool,
+    /// The input desktop is the lock screen / a secure desktop (nothing can be captured or injected).
+    locked: AtomicBool,
+    /// Both mode: no USB client / pending transport exists, the opener thread may probe the device.
+    usb_slot_free: AtomicBool,
+    /// Both mode: probe USB right now (GUI "Kết nối").
+    usb_kick: AtomicBool,
+    /// Both mode: `mono_ms() + 1` when an open USB link broke (0 = none): probe fast for a while.
+    usb_lost_ms: AtomicU64,
+    /// Both mode: (name, address) of the connected Wi-Fi client, shown in the device list.
+    lan_peer_name: Mutex<Option<(String, String)>>,
+    /// Desktop rectangle of the display being captured (follows mode changes).
+    cap_rect: Mutex<crate::Rect>,
+    /// Updated GDI output name if SudoVDA is renumbered after Winlogon -> Default or sleep/wake.
+    preferred_output: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn bump(&self) {
+        self.cfg_gen.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct VideoOut {
+    frame_id: u32,
+    ts_us: u32,
+    key: bool,
+    codec_flag: u8,
+    data: Vec<u8>,
+}
+
+struct AudioOut {
+    seq: u16,
+    ts_us: u32,
+    payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveEnc {
+    kind: EncoderKind,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+}
+
+enum VideoEvent {
+    Active(ActiveEnc),
+    Bitrate(u32),
+    Stats { fps: f64, kbps: u64, encode_ms: f64 },
+    Fatal(String),
+}
+
+struct VideoPrefs {
+    codec: CodecPref,
+    encoder: EncoderPref,
+    prefer_virtual: bool,
+}
+
+/// A hardware encoder was declared broken: retry it once without D3D, else
+/// switch to OpenH264 for the rest of the process.
+fn hw_gave_up(kind: EncoderKind, uses_d3d: bool, hevc_ok: bool, reason: &str) {
+    warn!("video: hardware encoder {} failed ({reason})", kind.name());
+    match on_hw_failure(kind, uses_d3d, hevc_ok) {
+        HwFailAction::RetryWithoutD3d => {
+            info!("video: {} will be retried in system-memory mode (no D3D11 manager) after the other encoder's D3D path", kind.name())
+        }
+        HwFailAction::NextEncoder => {
+            info!("video: {} blocked; trying the next hardware encoder", kind.name())
+        }
+        HwFailAction::UseSoftware => {
+            warn!("video: falling back to OpenH264 (software H.264) for the rest of the session")
+        }
+    }
+}
+
+/// Encode size for a capture of `nw x nh` when the client / GUI asked for at
+/// most `rw x rh` (0 = no limit): the capture's own aspect ratio is kept (the
+/// client letterboxes), the picture is never stretched or enlarged.
+/// Near-identical aspect ratios (< 1% difference, e.g. 2800x1752 -> 2560x1600)
+/// snap to the exact requested dimensions so hardware decoders receive clean
+/// 16-px aligned resolutions instead of odd sizes like 2556x1600.
+static VDD_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the `reset_display` command: the next client Hello rebuilds the virtual display even
+/// when the remembered size already matches (so it always follows the device plugged in now).
+static RESET_DISPLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn client_mode_path() -> Option<std::path::PathBuf> {
+    crate::control::shared_data_dir().map(|d| d.join("client_mode.txt"))
+}
+
+fn read_client_mode() -> Option<(u32, u32)> {
+    let t = std::fs::read_to_string(client_mode_path()?).ok()?;
+    let (w, h) = t.trim().split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    ((640..=7680).contains(&w) && (480..=4320).contains(&h)).then_some((w & !1, h & !1))
+}
+
+/// Auto-resolution: remember the client's native size; if the virtual display was built for a
+/// different size, restart the worker (the service respawns it) so SudoVDA matches the client.
+fn adopt_client_mode(sh: &Shared, max_w: u32, max_h: u32) {
+    if !VDD_ACTIVE.load(Ordering::Relaxed)
+        || sh.width.load(Ordering::Relaxed) != 0
+        || sh.height.load(Ordering::Relaxed) != 0
+        || !(640..=7680).contains(&max_w)
+        || !(480..=4320).contains(&max_h)
+    {
+        return;
+    }
+    let want = (max_w & !1, max_h & !1);
+    let have = read_client_mode().unwrap_or((2800, 1752));
+    let forced = RESET_DISPLAY_PENDING.swap(false, Ordering::SeqCst);
+    if want == have && !forced {
+        return;
+    }
+    if forced {
+        info!("vdd: tạo lại màn hình ảo theo thiết bị {}x{} (reset khi mở ứng dụng)", want.0, want.1);
+    }
+    if let Some(p) = client_mode_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if std::fs::write(&p, format!("{}x{}", want.0, want.1)).is_ok() {
+            info!("auto resolution: client {}x{} != virtual display {}x{}; restarting host", want.0, want.1, have.0, have.1);
+            std::thread::sleep(Duration::from_millis(300));
+            std::process::exit(0);
+        }
+    }
+}
+
+fn fit_size(nw: u32, nh: u32, rw: u32, rh: u32) -> (u32, u32) {
+    if rw == 0 || rh == 0 || nw == 0 || nh == 0 || (rw >= nw && rh >= nh) {
+        return (nw, nh);
+    }
+    if rw <= nw && rh <= nh {
+        let ar_cap = f64::from(nw) / f64::from(nh);
+        let ar_req = f64::from(rw) / f64::from(rh);
+        if (ar_req / ar_cap - 1.0).abs() < 0.01 {
+            return (rw, rh);
+        }
+    }
+    let k = (f64::from(rw) / f64::from(nw)).min(f64::from(rh) / f64::from(nh));
+    (((f64::from(nw) * k).round() as u32).max(2), ((f64::from(nh) * k).round() as u32).max(2))
+}
+
+fn is_gpu_frame(frame: &CapturedFrame) -> bool {
+    #[cfg(windows)]
+    {
+        frame.texture().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = frame;
+        false
+    }
+}
+
+fn video_thread(
+    out_name: String,
+    out_rect: crate::Rect,
+    prefs: VideoPrefs,
+    start: Instant,
+    sh: Arc<Shared>,
+    tx: SyncSender<VideoOut>,
+    ev: Sender<VideoEvent>,
+) {
+    boost_thread_priority("video");
+    let mut cap = Capturer::new(Some(out_name), out_rect);
+    cap.set_prefer_virtual(prefs.prefer_virtual);
+    let mut ready_since: Option<Instant> = None;
+    let mut sup = HwSupervisor::new();
+    let mut first_input: Option<Instant> = None;
+    let mut force_sw = false;
+    let mut enc: Option<Box<dyn VideoEncoder>> = None;
+    let mut enc_from_gpu = false;
+    let mut enc_device_id: Option<u64> = None;
+    let mut active: Option<ActiveEnc> = None;
+    let mut seen_gen = u32::MAX;
+    let mut fail_streak: u32 = 0;
+    let mut empty_since: Option<Instant> = None;
+    let mut frame_id = 0u32;
+    let mut last_sent = Instant::now();
+    let mut last_encode = Instant::now() - Duration::from_secs(1);
+    let mut last_frame: Option<CapturedFrame> = None;
+    let mut dirty = false;
+    // idle pacing state
+    let mut idle = false;
+    let mut last_change = Instant::now();
+    let mut last_acq: Option<Instant> = None;
+    // stats window
+    let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
+
+    while !sh.stop.load(Ordering::Relaxed) {
+        if let Ok(mut g) = sh.preferred_output.lock() {
+            if let Some(name) = g.take() {
+                cap.set_preferred_name(name);
+            }
+        }
+        if !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+            ready_since = None;
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let rs = *ready_since.get_or_insert_with(Instant::now);
+        // Compute target cadence before acquire so wait timeout matches the target FPS.
+        let sw_mode = force_sw
+            || prefs.encoder == EncoderPref::Sw
+            || hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
+        let mut fps = sh.fps.load(Ordering::Relaxed).max(1);
+        let client_max_fps = sh.client_max_fps.load(Ordering::Relaxed);
+        if client_max_fps > 0 {
+            fps = fps.min(client_max_fps);
+        }
+        let fps = if sw_mode { fps.min(crate::encode::SW_MAX_FPS) } else { fps };
+
+        let locked = sh.locked.load(Ordering::Relaxed);
+        let acquired = if locked {
+            // Lock screen / secure desktop: nothing can be captured. Keep the last frame flowing.
+            std::thread::sleep(Duration::from_millis(8));
+            None
+        } else {
+            // If we already have an unencoded dirty frame, poll non-blockingly for an even fresher one;
+            // otherwise wait up to one frame interval (clamped to 2..=8 ms) for DWM to present.
+            let wait_ms = if dirty { 0 } else { (1000 / fps).clamp(2, 8) };
+            cap.acquire(wait_ms).unwrap_or(None)
+        };
+        if cap.take_reset_flag() {
+            // Desktop switched (Winlogon <-> Default / UAC) or DXGI reopened on a new ID3D11Device:
+            // drop any stale frame tied to the previous device and ask for a fresh IDR.
+            last_frame = None;
+            dirty = false;
+            sh.idr.store(true, Ordering::Relaxed);
+        }
+        if let Some(f) = acquired {
+            // A lone frame while idle (caret blink) does not end idle; a second one within
+            // IDLE_BURST does. Outside idle every frame counts as activity.
+            let burst = last_acq.is_some_and(|t| t.elapsed() < IDLE_BURST);
+            if !idle || burst {
+                last_change = Instant::now();
+            }
+            last_acq = Some(Instant::now());
+            last_frame = Some(f);
+            dirty = true;
+        }
+        // Idle fps: static screen and no input for IDLE_AFTER_MS -> cap capture/encode pacing.
+        // Any input event / continuous change drops back to full fps on this very iteration.
+        let idle_fps = sh.idle_fps.load(Ordering::Relaxed);
+        let input_recent = mono_ms().saturating_sub(sh.last_input_ms.load(Ordering::Relaxed)) < IDLE_AFTER_MS;
+        let want_idle = idle_fps > 0
+            && idle_fps < fps
+            && !input_recent
+            && last_change.elapsed() >= Duration::from_millis(IDLE_AFTER_MS);
+        if want_idle != idle {
+            idle = want_idle;
+            if idle {
+                debug!("video: idle pacing on ({idle_fps} fps, screen static + no input)");
+            } else {
+                debug!("video: idle pacing off (back to {fps} fps)");
+            }
+        }
+        let min_interval = Duration::from_micros(1_000_000 / (if idle { idle_fps } else { fps }) as u64);
+        let r = cap.desktop_rect();
+        if let Ok(mut g) = sh.cap_rect.lock() {
+            if *g != r && r.width() > 0 && r.height() > 0 {
+                *g = r;
+            }
+        }
+        if last_frame.is_none() && (locked || rs.elapsed() > Duration::from_millis(1500)) {
+            // Nothing captured yet (locked at start, or capture failing): send black so the client does not time out.
+            let (w, h) = ((r.width().max(2) as u32) & !1, (r.height().max(2) as u32) & !1);
+            last_frame = Some(CapturedFrame::from_bgra(w, h, vec![0u8; (w * h * 4) as usize]));
+            dirty = true;
+        }
+        let Some(frame) = last_frame.as_ref() else { continue };
+
+        let want_idr = sh.idr.load(Ordering::Relaxed);
+        let tol = (min_interval / 4).min(Duration::from_millis(2));
+        let elapsed = last_encode.elapsed();
+        let due = dirty && elapsed + tol >= min_interval;
+        let keepalive = last_sent.elapsed() > Duration::from_secs(1);
+        if !(due || want_idr || keepalive) {
+            if dirty {
+                let rem = min_interval.saturating_sub(elapsed).min(Duration::from_millis(2));
+                if !rem.is_zero() {
+                    std::thread::sleep(rem);
+                }
+            }
+            continue;
+        }
+
+        // (Re)configure the encoder when settings, capture size, D3D device, or GPU availability changed.
+        let gen = sh.cfg_gen.load(Ordering::SeqCst);
+        let (nw, nh) = (frame.width, frame.height);
+        let rw = sh.width.load(Ordering::Relaxed);
+        let rh = sh.height.load(Ordering::Relaxed);
+        let (eff_rw, eff_rh) = if rw == 0 && rh == 0 {
+            (sh.client_max_w.load(Ordering::Relaxed), sh.client_max_h.load(Ordering::Relaxed))
+        } else {
+            (rw, rh)
+        };
+        let (tw, th) = fit_size(nw, nh, eff_rw, eff_rh);
+        let (tw, th) = (tw & !1, th & !1);
+        let (tw, th) = if sw_mode { let c = cap_software(tw, th, fps); (c.0, c.1) } else { (tw, th) };
+        let q = sh.quality.load(Ordering::Relaxed) as u8;
+        let over = sh.bitrate_override_bps.load(Ordering::Relaxed);
+        let bitrate_for = |c: rv_session::Codec| -> u32 {
+            if over > 0 {
+                over
+            } else {
+                slider_to_bitrate(q, tw, th, fps, c).clamp(300_000, 400_000_000) as u32
+            }
+        };
+        let eff_codec = if prefs.codec == CodecPref::Auto && !sh.client_hevc.load(Ordering::Relaxed) {
+            CodecPref::H264
+        } else {
+            prefs.codec
+        };
+        let codec_mismatch = eff_codec == CodecPref::H264
+            && enc.as_ref().is_some_and(|e| e.codec() == rv_proto::codec_flags::CODEC_H265);
+        let gpu_frame = is_gpu_frame(frame);
+        let frame_device_id = frame.device_id();
+        let gpu_upgraded = enc.is_some() && gpu_frame && !enc_from_gpu && !sw_mode && prefs.encoder != EncoderPref::Sw;
+        let gpu_downgraded = enc.is_some() && enc_from_gpu && !gpu_frame;
+        let device_changed = enc.is_some() && enc_from_gpu && gpu_frame && frame_device_id != enc_device_id;
+        if gpu_upgraded {
+            info!("video: DXGI GPU frame arrived; upgrading encoder from CPU init to GPU zero-copy");
+        } else if device_changed {
+            info!("video: DXGI D3D11 device changed (desktop switch / reset); rebuilding GPU encoder cleanly");
+        } else if gpu_downgraded {
+            info!("video: capture switched to CPU/GDI fallback; rebuilding encoder for CPU input");
+        }
+        let geometry_changed = codec_mismatch
+            || gpu_upgraded
+            || gpu_downgraded
+            || device_changed
+            || active.is_none_or(|a| (a.width, a.height, a.fps) != (tw, th, fps));
+        if enc.is_none() || geometry_changed || gen != seen_gen {
+            seen_gen = gen;
+            let mut applied_live = false;
+            if let (Some(e), Some(a)) = (enc.as_mut(), active.as_mut()) {
+                if !geometry_changed {
+                    let b = bitrate_for(e.kind().slider_codec());
+                    if b == a.bitrate_bps {
+                        applied_live = true;
+                    } else if matches!(e.set_bitrate(b), Ok(true)) {
+                        a.bitrate_bps = b;
+                        applied_live = true;
+                        info!("encoder: bitrate -> {} kbps (live)", b / 1000);
+                        let _ = ev.send(VideoEvent::Bitrate(b));
+                    }
+                }
+            }
+            if !applied_live {
+                drop(enc.take());
+                let cfg = EncoderConfig { width: tw, height: th, fps, bitrate_bps: 0 };
+                let mut log = |m: &str| info!("{m}");
+                match create_encoder(eff_codec, if sw_mode { EncoderPref::Sw } else { prefs.encoder }, cfg, frame, &bitrate_for, &mut log) {
+                    Ok(e) => {
+                        let a = ActiveEnc {
+                            kind: e.kind(),
+                            width: tw,
+                            height: th,
+                            fps,
+                            bitrate_bps: bitrate_for(e.kind().slider_codec()),
+                        };
+                        info!("encoder active: {} {}x{}@{} {} kbps", a.kind.name(), tw, th, fps, a.bitrate_bps / 1000);
+                        sh.codec_flag.store(e.codec() as u32, Ordering::SeqCst);
+                        enc_from_gpu = gpu_frame;
+                        enc_device_id = frame_device_id;
+                        active = Some(a);
+                        enc = Some(e);
+                        empty_since = None;
+                        sup = HwSupervisor::new();
+                        first_input = None;
+                        sh.idr.store(true, Ordering::Relaxed);
+                        let _ = ev.send(VideoEvent::Active(a));
+                    }
+                    Err(e) => {
+                        let _ = ev.send(VideoEvent::Fatal(format!("encoder init failed: {e}")));
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(e) = enc.as_mut() else { continue };
+
+        let force = sh.idr.swap(false, Ordering::Relaxed) || frame_id == 0;
+        let t0 = Instant::now();
+        let fi = *first_input.get_or_insert(t0);
+        let r = e.encode(frame, force);
+        let dt = t0.elapsed();
+        dirty = false;
+        // Pace from the start of the frame so the encode time is not added as an idle penalty.
+        last_encode = t0;
+        match r {
+            Ok(data) if !data.is_empty() => {
+                sup.on_output();
+                fail_streak = 0;
+                empty_since = None;
+                w_frames += 1;
+                w_bytes += data.len() as u64;
+                w_enc += dt;
+                let codec_flag = enc.as_ref().map_or(rv_proto::codec_flags::CODEC_H264, |e| e.codec());
+                let out = VideoOut { frame_id, ts_us: start.elapsed().as_micros() as u32, key: force, codec_flag, data };
+                frame_id = frame_id.wrapping_add(1);
+                last_sent = Instant::now();
+                if tx.try_send(out).is_err() {
+                    sh.idr.store(true, Ordering::Relaxed); // dropped a delta: resync
+                }
+            }
+            Ok(_) => {
+                if force {
+                    sh.idr.store(true, Ordering::Relaxed);
+                }
+                let k = e.kind();
+                let d3d = e.uses_d3d();
+                if k != EncoderKind::OpenH264 {
+                    // Hardware MFT silent for >1 s after its first input: give up on it.
+                    if let Some(reason) = sup.on_empty(fi.elapsed()) {
+                        hw_gave_up(k, d3d, sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
+                        force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
+                        sh.idr.store(true, Ordering::Relaxed);
+                        empty_since = None;
+                        enc = None;
+                        active = None;
+                    }
+                } else {
+                    // A software encoder that accepts input but never produces output for 2 s is broken.
+                    let since = *empty_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(2) {
+                        warn!("video: encoder {} produced no output for 2 s; rebuilding", k.name());
+                        empty_since = None;
+                        enc = None;
+                        active = None;
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("video: encode error: {err}");
+                fail_streak += 1;
+                let k = e.kind();
+                if k != EncoderKind::OpenH264 {
+                    // Error before any output, or repeated errors: stop using this hardware path now.
+                    let first = sup.on_error();
+                    let reason = first.or(if fail_streak >= 3 { Some("3 consecutive errors") } else { None });
+                    if let Some(reason) = reason {
+                        hw_gave_up(k, e.uses_d3d(), sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
+                        force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
+                        fail_streak = 0;
+                    }
+                }
+                sh.idr.store(true, Ordering::Relaxed);
+                // A wedged encoder: rebuild it on the next frame.
+                empty_since = None;
+                enc = None;
+                active = None;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let el = w_start.elapsed();
+        if el >= Duration::from_secs(1) {
+            let s = el.as_secs_f64();
+            let _ = ev.send(VideoEvent::Stats {
+                fps: w_frames as f64 / s,
+                kbps: (w_bytes as f64 * 8.0 / 1000.0 / s) as u64,
+                encode_ms: if w_frames > 0 { w_enc.as_secs_f64() * 1000.0 / w_frames as f64 } else { 0.0 },
+            });
+            (w_start, w_frames, w_bytes, w_enc) = (Instant::now(), 0, 0, Duration::ZERO);
+        }
+    }
+}
+
+fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
+    let mut enc = match OpusFrameEncoder::new(128_000) {
+        Ok(e) => e,
+        Err(e) => return warn!("audio: opus init failed: {e}"),
+    };
+    let (mut seq, mut pcm) = (0u16, Vec::new());
+    let mut backoff = Duration::from_secs(1);
+    let mut warn_gate = WarnGate::new();
+    while !sh.stop.load(Ordering::Relaxed) {
+        let mut cap = match LoopbackCapture::new(audio_device.as_deref()) {
+            Ok(c) => {
+                if let Some(n) = warn_gate.recovered() {
+                    info!("audio: loopback capture active (recovered after {n} retries)");
+                }
+                backoff = Duration::from_secs(1);
+                c
+            }
+            Err(e) => {
+                let msg = format!("audio: waiting for loopback device ({e})");
+                if warn_gate.should_log(&msg) {
+                    warn!("{msg}");
+                }
+                let deadline = Instant::now() + backoff;
+                while Instant::now() < deadline && !sh.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+                continue;
+            }
+        };
+        while !sh.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+            pcm.clear();
+            if let Err(e) = cap.poll(&mut pcm) {
+                let msg = format!("audio: capture interrupted ({e}); re-initializing");
+                if warn_gate.should_log(&msg) {
+                    warn!("{msg}");
+                }
+                break;
+            }
+            // Drained above; drop it while no client is ready or the client paused (backgrounded).
+            if pcm.is_empty() || !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            let vol = sh.audio_volume.load(Ordering::Relaxed);
+            let muted = sh.audio_muted.load(Ordering::Relaxed);
+            crate::audio::apply_gain(&mut pcm, vol, muted);
+            match enc.push(&pcm) {
+                Ok(pkts) => {
+                    for p in pkts {
+                        let out = AudioOut { seq, ts_us: start.elapsed().as_micros() as u32, payload: p };
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.try_send(out); // audio: drop on overflow, never block
+                    }
+                }
+                Err(e) => warn!("audio: encode error: {e}"),
+            }
+        }
+    }
+}
+
+/// While a client is connected: keep Windows awake (no sleep / display off /
+/// screen saver), nudge the idle timer, re-apply SudoVDA after Winlogon -> Default
+/// login transitions, and publish whether the desktop is locked.
+fn session_monitor_thread(
+    sh: Arc<Shared>,
+    vdd: Option<Arc<Mutex<crate::sudovda::SudoVdaMonitor>>>,
+    virtual_primary: bool,
+) {
+    let mut awake = false;
+    let mut last_nudge = Instant::now();
+    // SYSTEM: this is the one thread that logs "desktop: Default -> Winlogon"; it also follows
+    // the input desktop so the idle nudge below reaches it.
+    let mut follower = crate::session_state::DesktopFollower::new("monitor", Duration::from_millis(250), true);
+    let system = follower.active();
+    let mut prev_desktop: Option<String> = None;
+    let mut pending_vdd_reapply: Option<Instant> = None;
+    while !sh.stop.load(Ordering::Relaxed) {
+        if follower.poll() {
+            let now_name = follower.current_name().map(str::to_string);
+            let left_locked = prev_desktop
+                .as_deref()
+                .is_some_and(crate::session_state::is_locked_desktop_name)
+                && now_name
+                    .as_deref()
+                    .is_some_and(|n| !crate::session_state::is_locked_desktop_name(n));
+            if left_locked && vdd.is_some() {
+                // Give Windows ~500 ms to apply the logged-in user's CCD display profile,
+                // then re-assert SudoVDA's 120 Hz mode and primary status.
+                pending_vdd_reapply = Some(Instant::now() + Duration::from_millis(500));
+            }
+            prev_desktop = now_name;
+        }
+        if let Some(at) = pending_vdd_reapply {
+            if Instant::now() >= at {
+                pending_vdd_reapply = None;
+                if let Some(ref vdd_arc) = vdd {
+                    if let Ok(mut guard) = vdd_arc.lock() {
+                        if guard.reapply(virtual_primary) {
+                            let name = guard.gdi_name().to_string();
+                            if let Ok(mut p) = sh.preferred_output.lock() {
+                                *p = Some(name);
+                            }
+                            sh.idr.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        let ready = sh.ready.load(Ordering::Relaxed);
+        if ready != awake {
+            awake = ready;
+            crate::session_state::set_keep_awake(awake);
+            info!("power: {}", if awake { "giữ máy và màn hình luôn bật khi đang chia sẻ" } else { "thôi giữ máy thức" });
+        } else if awake && last_nudge.elapsed() >= Duration::from_secs(20) {
+            crate::session_state::set_keep_awake(true); // re-assert
+        }
+        // As SYSTEM the lock screen is capturable and controllable: never treated as "locked".
+        let locked = ready && !system && crate::session_state::desktop_locked();
+        if sh.locked.swap(locked, Ordering::Relaxed) != locked {
+            if locked {
+                warn!("session: màn hình đang khóa / secure desktop; không thể ghi hình hay điều khiển cho tới khi mở khóa");
+            } else {
+                info!("session: đã mở khóa màn hình");
+            }
+        }
+        if awake && !locked && last_nudge.elapsed() >= Duration::from_secs(30) {
+            last_nudge = Instant::now();
+            crate::session_state::nudge_idle();
+        }
+        std::thread::sleep(Duration::from_millis(if system { 250 } else { 500 }));
+    }
+    crate::session_state::set_keep_awake(false);
+}
+
+/// Polls the mouse cursor and forwards shape / position changes.
+fn cursor_thread(sh: Arc<Shared>, tx: Sender<CursorUpdate>) {
+    {
+        // Text-input focus detector (own COM STA thread); shares the cursor channel.
+        let (sh2, tx2) = (sh.clone(), tx.clone());
+        std::thread::spawn(move || {
+            crate::textfocus::run(
+                || sh2.stop.load(Ordering::Relaxed),
+                || sh2.ready.load(Ordering::Relaxed),
+                || sh2.cap_rect.lock().map(|g| *g).unwrap_or_default(),
+                tx2,
+            )
+        });
+    }
+    let mut tracker = CursorTracker::new();
+    let mut last_rect = crate::Rect::default();
+    let mut scale = 1.0f64;
+    // SYSTEM: the cursor of the input desktop (lock screen) is only readable from that desktop.
+    let mut follower = crate::session_state::DesktopFollower::new("cursor", Duration::from_millis(100), false);
+    while !sh.stop.load(Ordering::Relaxed) {
+        if follower.poll() {
+            tracker.reset(); // shapes / handles differ per desktop
+        }
+        if !sh.ready.load(Ordering::Relaxed) {
+            tracker.reset(); // the next client gets shape + position again
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if sh.paused.load(Ordering::Relaxed) {
+            // Video is paused (client in background): nothing to draw the cursor on.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if sh.cursor_reset.swap(false, Ordering::Relaxed) {
+            tracker.reset();
+        }
+        let rect = sh.cap_rect.lock().map(|g| *g).unwrap_or_default();
+        if rect != last_rect {
+            last_rect = rect;
+            let ns = crate::cursor::monitor_dpi_scale(rect);
+            if (ns - scale).abs() > 1e-6 {
+                info!("cursor: DPI scale vs system DPI {scale:.2} -> {ns:.2}");
+                scale = ns;
+                tracker.reset(); // re-render the shape at the new scale
+            }
+        }
+        for u in crate::cursor::poll(&mut tracker, rect, scale, Instant::now()) {
+            if tx.send(u).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+// --------------------------------------------------------------------------
+// device list + stdin helpers
+// --------------------------------------------------------------------------
+
+fn adb_serials() -> Vec<String> {
+    let mut cmd = std::process::Command::new("adb");
+    cmd.arg("devices");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(out) = cmd.output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut p = l.split_whitespace();
+            match (p.next(), p.next()) {
+                (Some(s), Some("device")) => Some(s.to_string()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn vendor_name(vid: u16) -> &'static str {
+    match vid {
+        0x04E8 => "Samsung",
+        0x18D1 => "Google",
+        0x2717 => "Xiaomi",
+        0x12D1 => "Huawei",
+        0x22B8 => "Motorola",
+        0x2A70 => "OnePlus",
+        0x1004 => "LG",
+        0x0FCE => "Sony",
+        0x0BB4 => "HTC",
+        0x0B05 => "ASUS",
+        0x22D9 => "OPPO",
+        0x17EF => "Lenovo",
+        _ => "USB",
+    }
+}
+
+/// Best available display name for a normal-mode candidate.
+fn candidate_name(c: &aoa::Candidate) -> String {
+    match (&c.manufacturer, &c.product) {
+        (Some(m), Some(p)) if !p.starts_with(m.as_str()) => format!("{m} {p}"),
+        (_, Some(p)) => p.clone(),
+        (Some(m), None) => m.clone(),
+        _ => format!("{} {:04x}:{:04x}", vendor_name(c.vid), c.vid, c.pid),
+    }
+}
+
+/// `last_name` remembers the last normal-mode device name so the same device
+/// keeps it after it re-enumerates as an accessory (18D1:2D00).
+fn list_devices_with(scan_all: bool, link_open: bool, probe_accessory: bool, peer_name: Option<&str>, last_name: &mut Option<String>) -> Vec<DeviceItem> {
+    let mut v = Vec::new();
+    for c in aoa::list_candidates_opts(scan_all, probe_accessory).unwrap_or_default() {
+        let acc = c.is_accessory();
+        let name = if acc {
+            peer_name.map(str::to_string).or_else(|| last_name.clone()).unwrap_or_else(|| "Thiết bị Android".to_string())
+        } else {
+            let n = candidate_name(&c);
+            if c.can_open && c.product.is_some() {
+                *last_name = Some(n.clone());
+            }
+            n
+        };
+        v.push(DeviceItem {
+            kind: "usb".into(),
+            name,
+            serial: format!("{}-{}", c.bus, c.address),
+            vid: c.vid,
+            pid: c.pid,
+            accessory: acc,
+            driver_ok: c.can_open,
+            connected: acc && link_open,
+        });
+    }
+    for s in adb_serials() {
+        v.push(DeviceItem { kind: "adb".into(), name: format!("adb {s}"), serial: s, vid: 0, pid: 0, accessory: false, driver_ok: true, connected: false });
+    }
+    v
+}
+
+/// Both mode: the connected Wi-Fi client as a device row (`kind: "lan"`).
+fn lan_device_item(sh: &Shared) -> Option<DeviceItem> {
+    let (name, addr) = sh.lan_peer_name.lock().ok()?.clone()?;
+    Some(DeviceItem { kind: "lan".into(), name, serial: addr, vid: 0, pid: 0, accessory: false, driver_ok: true, connected: true })
+}
+
+/// One-shot device scan for the GUI. The GUI process must call this ONLY while
+/// no host worker runs (it opens devices to read strings / test the driver);
+/// while the worker runs the GUI uses the worker's `devices` events instead.
+pub fn scan_devices(last_name: &mut Option<String>) -> Vec<DeviceItem> {
+    list_devices_with(false, false, true, None, last_name)
+}
+
+fn list_devices(scan_all: bool, sh: &Shared, last_name: &mut Option<String>) -> Vec<DeviceItem> {
+    let peer_name = sh.peer_name.lock().unwrap().clone();
+    let link_open = sh.usb_link_open.load(Ordering::Relaxed);
+    let mut v = list_devices_with(scan_all, link_open, !link_open, peer_name.as_deref(), last_name);
+    v.extend(lan_device_item(sh));
+    v
+}
+
+fn devices_thread(scan_all: bool, sh: Arc<Shared>) {
+    let mut last: Option<Vec<DeviceItem>> = None;
+    let mut last_name: Option<String> = None;
+    while !sh.stop.load(Ordering::Relaxed) {
+        let items = list_devices(scan_all, &sh, &mut last_name);
+        sh.usb_present.store(items.iter().any(|d| d.kind != "lan"), Ordering::Relaxed);
+        if last.as_ref() != Some(&items) {
+            if control::json_mode() {
+                control::emit(&control::devices_json(&items));
+            }
+            info!("devices: {}", if items.is_empty() { "none".to_string() } else { items.iter().map(|d| format!("{} [{:04x}:{:04x} driver_ok={}]", d.name, d.vid, d.pid, d.driver_ok)).collect::<Vec<_>>().join(", ") });
+            last = Some(items);
+        }
+        for _ in 0..40 {
+            if sh.stop.load(Ordering::Relaxed) || sh.dev_refresh.swap(false, Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn stdin_thread(tx: Sender<Command>, sh: Arc<Shared>) {
+    use std::io::BufRead;
+    let stop = |tx: &Sender<Command>| {
+        sh.stop.store(true, Ordering::SeqCst);
+        let _ = tx.send(Command::Stop);
+        // Main may be blocked in a link open (up to ~30 s): do not hang the GUI.
+        std::thread::sleep(Duration::from_secs(2));
+        std::process::exit(0);
+    };
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match control::parse_command(&line) {
+            Ok(Command::Stop) => stop(&tx),
+            Ok(c) => {
+                let _ = tx.send(c);
+            }
+            Err(e) => warn!("stdin: {e}"),
+        }
+    }
+    // GUI went away: do not linger as an orphan.
+    stop(&tx);
+}
+
+// --------------------------------------------------------------------------
+// host context + session loop
+// --------------------------------------------------------------------------
+
+enum End {
+    Stop,
+    Reopen,
+}
+
+struct Ctx {
+    args: Args,
+    sh: Arc<Shared>,
+    kp: Keypair,
+    /// LAN PIN (shown to the user).
+    otp: String,
+    /// Persistent per-user 8-digit pairing token for USB: AOA serial and session OTP.
+    usb_token: String,
+    lan: Option<LanHandle>,
+    injector: Option<WinInjector>,
+    vrx: Receiver<VideoOut>,
+    arx: Receiver<AudioOut>,
+    evrx: Receiver<VideoEvent>,
+    cmdrx: Receiver<Command>,
+    curx: Receiver<CursorUpdate>,
+    active: Option<ActiveEnc>,
+    rtt_us: Option<u32>,
+    decode_us: Option<u32>,
+    last_video_kbps: u64,
+    // last status, so `new_otp` can re-emit it
+    state: State,
+    link: &'static str,
+    peer: Option<String>,
+    message: String,
+    usb_backoff_until: Instant,
+    /// Set when an open USB/adb link broke (e.g. USB-C power-role swap re-enumerates the
+    /// device): while set we poll the device every ~200 ms and re-run the AOA switch, for
+    /// unlimited time (never falls back to LAN once a USB session existed; only Stop ends it), without touching the virtual display or the video worker.
+    usb_lost_at: Option<Instant>,
+    /// Both mode: per-client summary appended to every `status` event (`clients`); empty otherwise.
+    clients_json: Vec<serde_json::Value>,
+}
+
+impl Ctx {
+    /// Session OTP for a link: the pairing token over USB, explicit `--otp` if set, or open LAN OTP.
+    fn otp_for(&self, link: &str) -> String {
+        if link == "usb" {
+            self.usb_token.clone()
+        } else if self.args.otp.is_some() {
+            self.otp.clone()
+        } else {
+            "000000".to_string()
+        }
+    }
+}
+
+/// What a command asks the session loop to do.
+enum Action {
+    None,
+    Stop,
+    NewOtp,
+}
+
+impl Ctx {
+    fn set_status(&mut self, state: State, link: &'static str, peer: Option<String>, message: &str) {
+        self.state = state;
+        self.link = link;
+        self.peer = peer;
+        self.message = message.to_string();
+        self.emit_status();
+    }
+
+    fn emit_status(&self) {
+        info!("status: {} link={} peer={:?} otp={} - {}", self.state.as_str(), self.link, self.peer, self.otp, self.message);
+        if control::json_mode() {
+            let mut v = control::status_json(self.state, self.link, self.peer.as_deref(), &self.otp, &self.message);
+            if !self.clients_json.is_empty() {
+                v["clients"] = serde_json::Value::Array(self.clients_json.clone());
+            }
+            control::emit(&v);
+        }
+    }
+
+    fn apply(&mut self, cmd: Command) -> Action {
+        let sh = &self.sh;
+        match cmd {
+            Command::SetQuality(q) => {
+                sh.quality.store(q as u32, Ordering::Relaxed);
+                sh.bitrate_override_bps.store(0, Ordering::Relaxed);
+                sh.bump();
+                info!("quality -> {q}");
+            }
+            Command::SetFps(f) => {
+                sh.fps.store(f, Ordering::Relaxed);
+                sh.bump();
+                info!("fps -> {f}");
+            }
+            Command::SetIdleFps(f) => {
+                sh.idle_fps.store(f, Ordering::Relaxed);
+                info!("idle fps -> {}", if f == 0 { "off".to_string() } else { f.to_string() });
+            }
+            Command::SetAudio { muted, volume } => {
+                sh.audio_muted.store(muted, Ordering::Relaxed);
+                sh.audio_volume.store(volume.min(200), Ordering::Relaxed);
+                info!("audio -> {}% muted={muted}", volume.min(200));
+            }
+            Command::SetResolution { width, height } => {
+                sh.width.store(width, Ordering::Relaxed);
+                sh.height.store(height, Ordering::Relaxed);
+                sh.bump();
+                if width == 0 && height == 0 {
+                    info!("resolution -> native (theo thiết bị nhận)");
+                } else {
+                    info!("resolution -> {width}x{height}");
+                }
+            }
+            Command::ResetDisplay => {
+                if let Some(p) = client_mode_path() {
+                    let _ = std::fs::remove_file(&p);
+                }
+                RESET_DISPLAY_PENDING.store(true, Ordering::SeqCst);
+                info!("vdd: reset màn hình ảo: bỏ kích thước cũ, sẽ tạo lại theo thiết bị ở lần kết nối kế tiếp");
+            }
+            Command::RequestIdr => {
+                sh.idr.store(true, Ordering::Relaxed);
+                sh.cursor_reset.store(true, Ordering::Relaxed);
+            }
+            Command::RequestLog => {
+                sh.log_request.store(true, Ordering::SeqCst);
+            }
+            Command::NewOtp => {
+                self.otp = control::random_otp();
+                self.emit_status();
+                return Action::NewOtp;
+            }
+            Command::Connect { serial } => {
+                info!("connect requested (device {serial:?}): retrying USB now");
+                self.usb_backoff_until = Instant::now();
+                sh.usb_kick.store(true, Ordering::Relaxed);
+                sh.dev_refresh.store(true, Ordering::Relaxed);
+            }
+            Command::Stop => {
+                sh.stop.store(true, Ordering::SeqCst);
+                return Action::Stop;
+            }
+        }
+        Action::None
+    }
+
+    /// Drains GUI commands; `Some(End::Stop)` if stop was requested.
+    fn poll_commands(&mut self) -> (bool, bool) {
+        let (mut stop, mut otp) = (false, false);
+        while let Ok(c) = self.cmdrx.try_recv() {
+            match self.apply(c) {
+                Action::Stop => stop = true,
+                Action::NewOtp => otp = true,
+                Action::None => {}
+            }
+        }
+        (stop, otp)
+    }
+
+    fn send_stream_config_only<I: DatagramIo>(&self, session: &mut HostSession<I>) {
+        let Some(a) = self.active else { return };
+        let _ = session.send_control(ControlMessage::StreamConfig {
+            codec: a.kind.codec_flag(),
+            width: a.width.min(u16::MAX as u32) as u16,
+            height: a.height.min(u16::MAX as u32) as u16,
+            fps: a.fps as u16,
+            bitrate_kbps: a.bitrate_bps / 1000,
+        });
+    }
+
+    fn send_stream_config<I: DatagramIo>(&self, session: &mut HostSession<I>) {
+        let Some(a) = self.active else { return };
+        let _ = session.send_control(ControlMessage::DisplayConfigChange {
+            w: a.width.min(u16::MAX as u32) as u16,
+            h: a.height.min(u16::MAX as u32) as u16,
+            fps: a.fps as u16,
+        });
+        self.send_stream_config_only(session);
+    }
+
+    /// Sleep that keeps servicing GUI commands. Returns true on stop.
+    fn idle(&mut self, dur: Duration) -> bool {
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            let (stop, _) = self.poll_commands();
+            if stop {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn open_transport(&mut self) -> Result<(Transport, &'static str), String> {
+        let sticky = self.usb_lost_at.is_some() && self.args.mode == Mode::Auto;
+        let want_usb = match self.args.mode {
+            Mode::Usb | Mode::Adb => true,
+            Mode::Lan => false,
+            // Both never goes through here (multi::run_both); behaves like Auto if it ever did.
+            Mode::Auto | Mode::Both => {
+                sticky || (self.sh.usb_present.load(Ordering::Relaxed) && Instant::now() >= self.usb_backoff_until)
+            }
+        };
+        if want_usb {
+            match open_usb(&self.args, &self.usb_token) {
+                Ok(t) => {
+                    if let Some(t0) = self.usb_lost_at.take() {
+                        info!("usb: nối lại sau {} ms", t0.elapsed().as_millis());
+                    }
+                    return Ok(t);
+                }
+                Err(e) if sticky => return Err(e),
+                Err(e) if self.args.mode == Mode::Auto => {
+                    warn!("{e}; falling back to LAN for a while");
+                    self.usb_backoff_until = Instant::now() + Duration::from_secs(30);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if self.lan.is_none() {
+            let mut host_id = [0u8; 16];
+            host_id.copy_from_slice(&self.kp.public_bytes()[..16]);
+            self.lan = Some(open_lan(self.args.bind, host_id, self.sh.clone())?);
+        }
+        Ok((Transport::lan(self.lan.clone().unwrap()), "lan"))
+    }
+}
+
+/// Clears link-active flags however `run_session` returns.
+struct LinkGuard {
+    sh: Arc<Shared>,
+    lan_established: Option<Arc<AtomicBool>>,
+}
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        self.sh.usb_link_open.store(false, Ordering::Relaxed);
+        self.sh.dev_refresh.store(true, Ordering::Relaxed);
+        if let Some(est) = &self.lan_established {
+            est.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Writes a received Android log to the logs folder and notes it in the log.
+fn save_android_log(done: &crate::logfile::FinishedLog) {
+    match crate::logfile::save_android_log(&crate::logfile::logs_dir(), &done.name, &done.data) {
+        Ok(p) => info!(
+            "đã nhận log Android \"{}\" ({} byte{}) -> {}",
+            done.name,
+            done.data.len(),
+            if done.missing > 0 { format!(", thiếu {} đoạn", done.missing) } else { String::new() },
+            p.display()
+        ),
+        Err(e) => warn!("không lưu được log Android \"{}\": {e}", done.name),
+    }
+}
+
+fn waiting_message(link: &str) -> &'static str {
+    match link {
+        "usb" | "adb" => "Đang chờ thiết bị Android qua USB...",
+        "lan" => "Đang chờ thiết bị kết nối qua mạng LAN...",
+        _ => "Đang chờ thiết bị kết nối...",
+    }
+}
+
+fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Result<End, String> {
+    boost_thread_priority("session");
+    let reliable = transport.reliable();
+    let io_stats = transport.io.clone();
+    let usb_stats = transport.usb_stats();
+    let (lan_peer, lan_established) = match &transport.kind {
+        TransportKind::Lan(h) => {
+            // Forget the previous client and any stale datagrams.
+            h.established.store(false, Ordering::SeqCst);
+            *h.peer.lock().unwrap() = None;
+            while h.rx.lock().unwrap().try_recv().is_ok() {}
+            (Some(h.peer.clone()), Some(h.established.clone()))
+        }
+        _ => (None, None),
+    };
+    let session_otp = ctx.otp_for(link);
+    let mut session =
+        HostSession::new(transport, ctx.kp.clone(), &session_otp, rv_session::USB_HOST_ID).map_err(|e| e.to_string())?;
+    session.set_codec(rv_proto::codec_flags::CODEC_H264);
+    session.set_reliable(reliable);
+    ctx.sh.usb_link_open.store(link != "lan", Ordering::Relaxed);
+    ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+    let _guard = LinkGuard { sh: ctx.sh.clone(), lan_established: lan_established.clone() };
+    let mut last_dbg = Instant::now();
+    let mut last_session_err = String::new();
+    let mut session_err_gate = WarnGate::new();
+    ctx.set_status(State::Waiting, link, None, waiting_message(link));
+
+    let (mut established, mut streaming, mut connecting) = (false, false, false);
+    let mut last_tick = Instant::now();
+    let mut last_stats_emit = Instant::now();
+    let mut last_stats: Option<(f64, u64, f64)> = None;
+    let stats_epoch = Instant::now();
+    let mut frame_stats = crate::frame_stats::FrameStats::new();
+    let mut last_rx_peer_key = rv_session::PEER_UNKNOWN;
+    let mut locked_shown = false;
+    let mut logs = LogAssembler::new();
+    let mut input_gate = WarnGate::new();
+    // Input injection runs on WinInjector's own clean thread (`rv-input`) which follows the input desktop.
+    let input_system = crate::session_state::running_as_system();
+    let mut last_input_reattach: Option<Instant> = None;
+    let mut last_log_flush = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut pending_video: Option<VideoOut> = None;
+
+    loop {
+        let (stop, otp_changed) = ctx.poll_commands();
+        if stop {
+            ctx.sh.ready.store(false, Ordering::Relaxed);
+            return Ok(End::Stop);
+        }
+        if otp_changed && !established && link != "usb" {
+            // The PSK is bound at session creation: restart with the new OTP.
+            return Ok(End::Reopen);
+        }
+        if ctx.args.mode == Mode::Auto
+            && link == "lan"
+            && !established
+            && ctx.sh.usb_present.load(Ordering::Relaxed)
+            && Instant::now() >= ctx.usb_backoff_until
+        {
+            info!("USB device appeared; switching from LAN to USB");
+            return Ok(End::Reopen);
+        }
+
+        let mut got_rx = false;
+        let max_rx_batch = if established { 64 } else { 1 };
+        for _ in 0..max_rx_batch {
+            let rx_res = if established {
+                session.io_mut().try_recv()
+            } else {
+                session.io_mut().recv(Duration::from_millis(2))
+            };
+            match rx_res {
+                Ok(Some(dg)) => {
+                    got_rx = true;
+                    if let Some(p) = &lan_peer {
+                        if let Some(addr) = *p.lock().unwrap() {
+                            last_rx_peer_key = rv_session::peer_key(&addr);
+                        }
+                    }
+                    if !established && !connecting && dg.first() == Some(&rv_session::HS_MAGIC) {
+                        connecting = true;
+                        let peer = lan_peer.as_ref().and_then(|p| p.lock().unwrap().map(|a| a.to_string()));
+                        ctx.set_status(State::Connecting, link, peer, "Đang bắt tay bảo mật với thiết bị...");
+                    }
+                    if let Err(e) = session.handle_datagram_from(last_rx_peer_key, &dg, Instant::now()) {
+                        match e {
+                            rv_session::SessionError::RateLimited => {
+                                if session_err_gate.should_log("rate_limited") {
+                                    warn!("handshake rate limited");
+                                }
+                            }
+                            rv_session::SessionError::Locked(ms) => {
+                                warn!("peer locked out after wrong OTP ({ms} ms left)");
+                                if !established {
+                                    let msg = format!("Sai mã OTP nhiều lần, thiết bị bị khóa tạm thời ({} giây)", ms / 1000 + 1);
+                                    let (l, p) = (link, ctx.peer.clone());
+                                    ctx.set_status(State::Waiting, l, p, &msg);
+                                }
+                            }
+                            e => {
+                                let msg = e.to_string();
+                                last_session_err = msg.clone();
+                                if session_err_gate.should_log(&msg) {
+                                    warn!("session: {msg}");
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("link lost: {e}");
+                    if link != "lan" && ctx.args.mode != Mode::Lan {
+                        warn!("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị…");
+                        ctx.usb_lost_at = Some(Instant::now());
+                        ctx.usb_backoff_until = Instant::now();
+                    }
+                    ctx.sh.ready.store(false, Ordering::Relaxed);
+                    return Ok(End::Reopen);
+                }
+            }
+        }
+        if last_tick.elapsed() >= Duration::from_millis(100) {
+            session.tick(Instant::now());
+            last_tick = Instant::now();
+        }
+        if last_dbg.elapsed() >= Duration::from_secs(2) {
+            last_dbg = Instant::now();
+            let stage = if streaming {
+                "streaming"
+            } else if established {
+                "established (waiting for first video frame)"
+            } else if connecting {
+                "handshake in progress (client msg1 seen, not yet established)"
+            } else if io_stats.dg_in.load(Ordering::Relaxed) == 0 {
+                "idle (no datagram received from client yet)"
+            } else {
+                "handshake (datagrams seen, not established)"
+            };
+            let raw = usb_stats
+                .as_ref()
+                .map(|u| {
+                    let loc = u.location();
+                    format!(
+                        " usb_ep_in=0x{:02x} usb_ep_out=0x{:02x} usb_dev={}-{} usb_first_in={:?} usb_raw_in={}B usb_raw_out={}B write_errors={} pipe_err={:?}",
+                        loc.ep_in,
+                        loc.ep_out,
+                        loc.bus,
+                        loc.address,
+                        u.first_bytes().unwrap_or_default(),
+                        u.raw_in_bytes.load(Ordering::Relaxed),
+                        u.raw_out_bytes.load(Ordering::Relaxed),
+                        u.write_errors.load(Ordering::Relaxed),
+                        u.last_error().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
+            info!(
+                "link-stats link={link} stage={stage} in={}dg/{}B out={}dg/{}B{raw} last_session_err={:?}",
+                io_stats.dg_in.load(Ordering::Relaxed),
+                io_stats.bytes_in.load(Ordering::Relaxed),
+                io_stats.dg_out.load(Ordering::Relaxed),
+                io_stats.bytes_out.load(Ordering::Relaxed),
+                last_session_err,
+            );
+        }
+
+        while let Some(ev) = session.poll_session_event() {
+            match ev {
+                HostSessionEvent::Established { client_static } => {
+                    established = true;
+                    connecting = false;
+                    streaming = false;
+                    last_session_err.clear();
+                    let _ = session_err_gate.recovered();
+                    if let Some(est) = &lan_established {
+                        est.store(true, Ordering::SeqCst);
+                    }
+                    let peer = lan_peer
+                        .as_ref()
+                        .and_then(|p| p.lock().unwrap().map(|a| a.to_string()))
+                        .unwrap_or_else(|| client_static[..6].iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    ctx.set_status(State::Connected, link, Some(peer), "Đã kết nối, đang chuẩn bị truyền hình ảnh");
+                    ctx.send_stream_config(&mut session);
+                    ctx.sh.idr.store(true, Ordering::Relaxed);
+                    ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    ctx.sh.ready.store(true, Ordering::Relaxed);
+                }
+                HostSessionEvent::Disconnected => {
+                    info!("client disconnected; waiting for a new connection");
+                    established = false;
+                    streaming = false;
+                    connecting = false;
+                    if let Some(est) = &lan_established {
+                        est.store(false, Ordering::SeqCst);
+                    }
+                    ctx.sh.ready.store(false, Ordering::Relaxed);
+                    ctx.sh.paused.store(false, Ordering::Relaxed);
+                    // The client may vanish with fingers down (cable pulled, app killed): lift every
+                    // contact so Windows does not keep a touch "held" (apps freeze / misbehave).
+                    if let Some(inj) = ctx.injector.as_mut() {
+                        inj.release_all();
+                    }
+                    ctx.rtt_us = None;
+                    ctx.decode_us = None;
+                    ctx.sh.client_max_w.store(0, Ordering::Relaxed);
+                    ctx.sh.client_max_h.store(0, Ordering::Relaxed);
+                    ctx.sh.client_max_fps.store(0, Ordering::Relaxed);
+                    ctx.set_status(State::Waiting, link, None, "Thiết bị đã ngắt kết nối, đang chờ kết nối lại...");
+                    *ctx.sh.peer_name.lock().unwrap() = None;
+                    ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+                    if session_otp != ctx.otp_for(link) {
+                        return Ok(End::Reopen);
+                    }
+                }
+                HostSessionEvent::Input { event, .. } => {
+                    ctx.sh.last_input_ms.store(mono_ms(), Ordering::Relaxed);
+                    if matches!(event, rv_proto::InputEvent::SecureAttention)
+                        && control::json_mode()
+                        && crate::session_state::running_as_system()
+                    {
+                        // Delegate Ctrl+Alt+Del to the Session-0 RemoteViewSvc parent so
+                        // `sas.dll!SendSAS(FALSE)` runs in Session 0 per Microsoft's contract.
+                        control::emit(&serde_json::json!({"event": "sas_req"}));
+                    } else if ctx.sh.locked.load(Ordering::Relaxed) {
+                        // Injection into the lock screen is refused by Windows; say so once, not per event.
+                        if input_gate.should_log("locked") {
+                            warn!("input: bỏ qua thao tác vì màn hình đang khóa");
+                        }
+                    } else if let Some(inj) = ctx.injector.as_mut() {
+                        // The captured output's rect follows mode changes: map onto the live one.
+                        if let Ok(r) = ctx.sh.cap_rect.lock() {
+                            if r.width() > 0 && r.height() > 0 {
+                                inj.set_display(*r);
+                            }
+                        }
+                        // Keys/text must not be dropped for 2 s after a failed injection (a lost key-up leaves
+                        // modifiers stuck): re-attach quickly for them; touch floods keep the 2 s limit.
+                        let reattach_gap = if matches!(event, rv_proto::InputEvent::Key { .. } | rv_proto::InputEvent::Text(_)) {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_secs(2)
+                        };
+                        let mut res = inj.inject(&event);
+                        // Forced re-attach + device re-creation at most once per 2 s: a persistent
+                        // error must not destroy/create synthetic devices on every event.
+                        if res.is_err()
+                            && input_system
+                            && last_input_reattach.is_none_or(|t| t.elapsed() >= reattach_gap)
+                        {
+                            last_input_reattach = Some(Instant::now());
+                            inj.on_desktop_changed();
+                            res = inj.inject(&event);
+                        }
+                        match res {
+                            Ok(()) => {
+                                if let Some(n) = input_gate.recovered() {
+                                    info!("input: hoạt động trở lại (đã ẩn {n} cảnh báo lặp lại)");
+                                }
+                            }
+                            Err(e) => {
+                                if input_gate.should_log(&e.to_string()) {
+                                    warn!("input: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                HostSessionEvent::Control(ControlMessage::RequestIdr) => {
+                    ctx.sh.idr.store(true, Ordering::Relaxed);
+                    ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                }
+                HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
+                    ctx.sh.paused.store(p, Ordering::Relaxed);
+                    if p {
+                        // App went to the background: its touch stream stops without UP events.
+                        if let Some(inj) = ctx.injector.as_mut() {
+                            inj.release_all();
+                        }
+                    }
+                    if !p {
+                        ctx.sh.idr.store(true, Ordering::Relaxed);
+                        ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    }
+                }
+                HostSessionEvent::Control(ControlMessage::QualitySliderUpdate { quality, width, height, fps }) => {
+                    let sh = &ctx.sh;
+                    sh.quality.store(quality.clamp(1, 100) as u32, Ordering::Relaxed);
+                    sh.bitrate_override_bps.store(0, Ordering::Relaxed);
+                    if width > 0 && height > 0 {
+                        sh.width.store(width as u32, Ordering::Relaxed);
+                        sh.height.store(height as u32, Ordering::Relaxed);
+                    }
+                    if fps > 0 {
+                        sh.fps.store((fps as u32).min(240), Ordering::Relaxed);
+                    }
+                    sh.bump();
+                    info!("client slider: quality {quality}, {width}x{height}@{fps}");
+                }
+                HostSessionEvent::Control(ControlMessage::Hello { codecs, max_w, max_h, max_fps, .. }) => {
+                    let hevc = codecs & rv_proto::codec_mask::H265 != 0;
+                    let mut changed = ctx.sh.client_hevc.swap(hevc, Ordering::SeqCst) != hevc;
+                    if ctx.sh.client_max_w.swap(max_w as u32, Ordering::Relaxed) != max_w as u32 {
+                        changed = true;
+                    }
+                    if ctx.sh.client_max_h.swap(max_h as u32, Ordering::Relaxed) != max_h as u32 {
+                        changed = true;
+                    }
+                    if ctx.sh.client_max_fps.swap(max_fps as u32, Ordering::Relaxed) != max_fps as u32 {
+                        changed = true;
+                    }
+                    if changed {
+                        ctx.sh.bump();
+                    }
+                    info!("client Hello: codecs mask {codecs:#x} (hevc={hevc}), max {max_w}x{max_h}@{max_fps}");
+                    adopt_client_mode(&ctx.sh, max_w as u32, max_h as u32);
+                }
+                HostSessionEvent::Control(ControlMessage::DeviceInfo { name }) => {
+                    info!("client DeviceInfo: {name:?}");
+                    *ctx.sh.peer_name.lock().unwrap() = Some(name.clone());
+                    ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
+                    let (st, msg) = (ctx.state, ctx.message.clone());
+                    ctx.set_status(st, link, Some(name), &msg);
+                }
+                HostSessionEvent::Control(ControlMessage::FeedbackStats { rtt_us, decode_us, .. }) => {
+                    ctx.rtt_us = Some(rtt_us);
+                    ctx.decode_us = (decode_us > 0).then_some(decode_us);
+                }
+                HostSessionEvent::Control(ControlMessage::LogChunk { name, seq, last, data }) => {
+                    if let Some(done) = logs.push(&name, seq, last, &data, Instant::now()) {
+                        save_android_log(&done);
+                    }
+                }
+                HostSessionEvent::Control(ControlMessage::ShowWindowsKeyboard { show }) => {
+                    std::thread::spawn(move || crate::textfocus::set_windows_keyboard(show));
+                }
+                HostSessionEvent::Control(_) => {}
+            }
+        }
+
+        // Lock-screen transitions: tell the user (GUI status) what to do.
+        let locked = ctx.sh.locked.load(Ordering::Relaxed);
+        if locked != locked_shown && established {
+            locked_shown = locked;
+            let (st, l, p) = (ctx.state, link, ctx.peer.clone());
+            if locked {
+                ctx.set_status(st, l, p, crate::session_state::LOCKED_MESSAGE);
+            } else {
+                ctx.set_status(st, l, p, if streaming { "Đang truyền màn hình" } else { "Đã kết nối, đang chuẩn bị truyền hình ảnh" });
+            }
+        }
+        if last_log_flush.elapsed() >= Duration::from_secs(1) {
+            last_log_flush = Instant::now();
+            for done in logs.flush_stale(Instant::now(), Duration::from_secs(3)) {
+                save_android_log(&done);
+            }
+        }
+
+        // Video-thread notifications.
+        loop {
+            match ctx.evrx.try_recv() {
+                Ok(VideoEvent::Active(a)) => {
+                    ctx.active = Some(a);
+                    if established {
+                        ctx.send_stream_config(&mut session);
+                    }
+                }
+                Ok(VideoEvent::Bitrate(bps)) => {
+                    if let Some(a) = ctx.active.as_mut() {
+                        a.bitrate_bps = bps;
+                        if established {
+                            ctx.send_stream_config_only(&mut session);
+                        }
+                    }
+                }
+                Ok(VideoEvent::Stats { fps, kbps, encode_ms }) => {
+                    ctx.last_video_kbps = kbps;
+                    last_stats = Some((fps, kbps, encode_ms));
+                }
+                Ok(VideoEvent::Fatal(m)) => return Err(m),
+                Err(_) => break,
+            }
+        }
+        if let Some(c) = ctx.sh.codec_flag.load(Ordering::SeqCst).try_into().ok().filter(|c: &u8| *c != 0) {
+            session.set_codec(c);
+        }
+
+        if !established {
+            // Drop anything queued while nobody was listening.
+            pending_video = None;
+            while ctx.vrx.try_recv().is_ok() {}
+            while ctx.arx.try_recv().is_ok() {}
+            while ctx.curx.try_recv().is_ok() {}
+            continue;
+        }
+        if ctx.sh.log_request.swap(false, Ordering::SeqCst) {
+            let _ = session.send_control(ControlMessage::RequestLog);
+            info!("đã gửi yêu cầu lấy log từ thiết bị Android");
+        }
+        let mut did_work = got_rx;
+        while let Ok(u) = ctx.curx.try_recv() {
+            did_work = true;
+            let msg = match u {
+                CursorUpdate::Shape { w, h, hot_x, hot_y, rgba } => ControlMessage::CursorShape { w, h, hot_x, hot_y, rgba },
+                CursorUpdate::Pos { x, y, visible } => ControlMessage::CursorPos { x, y, visible },
+                CursorUpdate::TextFocus { active, x, y, w, h, password } => {
+                    ControlMessage::TextInputFocus { active, x, y, w, h, password }
+                }
+                CursorUpdate::ExternalKeyboard { present } => ControlMessage::ExternalKeyboard { present },
+            };
+            let _ = session.send_control(msg);
+        }
+        if reliable {
+            session.set_loss(0.0); // ordered, lossless pipe: FEC parity is wasted bytes
+        }
+        loop {
+            let next = if let Some(v) = pending_video.take() {
+                Ok(v)
+            } else {
+                ctx.vrx.try_recv()
+            };
+            match next {
+                Ok(v) => {
+                    did_work = true;
+                    if let Err(e) = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
+                        warn!("video send ({} B, key={}): {e}", v.data.len(), v.key);
+                        ctx.sh.idr.store(true, Ordering::Relaxed);
+                    } else {
+                        frame_stats.record(stats_epoch.elapsed().as_secs_f64());
+                        if !streaming {
+                            streaming = true;
+                            let peer = ctx.peer.clone();
+                            let msg = if ctx.sh.locked.load(Ordering::Relaxed) {
+                                crate::session_state::LOCKED_MESSAGE
+                            } else {
+                                "Đang truyền màn hình"
+                            };
+                            ctx.set_status(State::Streaming, link, peer, msg);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err("video thread stopped".into()),
+            }
+        }
+        while let Ok(au) = ctx.arx.try_recv() {
+            did_work = true;
+            let _ = session.send_audio(au.seq, au.ts_us, FRAME_MS, CHANNELS_RATE, au.payload);
+        }
+
+        if streaming && last_stats_emit.elapsed() >= Duration::from_secs(1) {
+            last_stats_emit = Instant::now();
+            if let (Some((fps, kbps, encode_ms)), Some(a)) = (last_stats, ctx.active) {
+                if control::json_mode() {
+                    control::emit(&control::stats_json(&Stats {
+                        fps,
+                        bitrate_kbps: kbps,
+                        encode_ms,
+                        rtt_ms: ctx.rtt_us.map(|r| r as f64 / 1000.0),
+                        decode_ms: ctx.decode_us.map(|u| u as f64 / 1000.0),
+                        encoder: a.kind.name().to_string(),
+                        width: a.width,
+                        height: a.height,
+                        frame: frame_stats.summary(stats_epoch.elapsed().as_secs_f64()),
+                    }));
+                }
+            }
+        }
+
+        // Wait for the next encoded video frame (wakes immediately on send):
+        // 1 ms when active for minimal input latency, backing off to 4 ms when the desktop
+        // has been static for > 50 ms so idle CPU wakeups drop 4x.
+        if did_work {
+            last_activity = Instant::now();
+        } else {
+            let wait = if last_activity.elapsed() < Duration::from_millis(50) {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(4)
+            };
+            match ctx.vrx.recv_timeout(wait) {
+                Ok(v) => pending_video = Some(v),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("video thread stopped".into()),
+            }
+        }
+    }
+}
+
+fn run(argv: Vec<String>) -> Result<(), String> {
+    let a = match parse_args(argv) {
+        Ok(a) => a,
+        Err(m) => {
+            if !m.is_empty() {
+                eprintln!("error: {m}");
+            }
+            eprintln!("{USAGE}");
+            return Err(String::new());
+        }
+    };
+    control::set_json_mode(a.json);
+    for ig in &a.ignored {
+        warn!("bỏ qua tham số không biết: {ig} (khác phiên bản giữa GUI/dịch vụ/host?)");
+    }
+    let _timer = HighResTimerGuard::new();
+    let dpi_line = crate::session_state::set_dpi_aware();
+    if crate::session_state::running_as_system() {
+        let desk = crate::session_state::follow_input_desktop().unwrap_or_else(|| "?".into());
+        info!("service: chạy dưới LocalSystem (desktop={desk}) — theo dõi được desktop khóa/Winlogon (ghi hình + điều khiển khi khóa máy)");
+    }
+    if !a.json && !a.list {
+        // Under the GUI the GUI owns the log file (it receives these lines as JSON events).
+        if let Some(p) = crate::logfile::init("remoteview-host") {
+            info!("log file: {}", p.display());
+        }
+    }
+    let otp = a.otp.clone().unwrap_or_else(control::random_otp);
+    let (cmdtx, cmdrx) = mpsc::channel::<Command>();
+    let sh = Arc::new(Shared {
+        ready: AtomicBool::new(false),
+        idr: AtomicBool::new(true),
+        paused: AtomicBool::new(false),
+        cursor_reset: AtomicBool::new(true),
+        log_request: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        usb_present: AtomicBool::new(false),
+        quality: AtomicU32::new(a.quality as u32),
+        fps: AtomicU32::new(a.fps),
+        idle_fps: AtomicU32::new(a.idle_fps),
+        audio_volume: AtomicU32::new(a.audio_volume),
+        audio_muted: AtomicBool::new(a.audio_muted),
+        last_input_ms: AtomicU64::new(0),
+        width: AtomicU32::new(a.width),
+        height: AtomicU32::new(a.height),
+        bitrate_override_bps: AtomicU32::new(a.bitrate_mbps.map_or(0, |m| m * 1_000_000)),
+        cfg_gen: AtomicU32::new(0),
+        codec_flag: AtomicU32::new(0),
+        client_hevc: AtomicBool::new(true),
+        client_max_w: AtomicU32::new(0),
+        client_max_h: AtomicU32::new(0),
+        client_max_fps: AtomicU32::new(0),
+        usb_link_open: AtomicBool::new(false),
+        peer_name: Mutex::new(None),
+        dev_refresh: AtomicBool::new(false),
+        locked: AtomicBool::new(false),
+        usb_slot_free: AtomicBool::new(true),
+        usb_kick: AtomicBool::new(false),
+        usb_lost_ms: AtomicU64::new(0),
+        lan_peer_name: Mutex::new(None),
+        cap_rect: Mutex::new(crate::Rect::default()),
+        preferred_output: Mutex::new(None),
+    });
+    let link0 = match a.mode {
+        Mode::Usb => "usb",
+        Mode::Adb => "adb",
+        Mode::Lan => "lan",
+        Mode::Auto | Mode::Both => "none",
+    };
+    if a.json {
+        control::emit(&control::status_json(State::Starting, link0, None, &otp, "Đang khởi động host..."));
+    }
+
+    for line in crate::sysinfo::startup_report("rv-host") {
+        info!("{line}");
+    }
+    if !dpi_line.is_empty() {
+        info!("{dpi_line}");
+    }
+    let outputs = list_outputs().map_err(|e| e.to_string())?;
+    if a.list {
+        for o in &outputs {
+            println!("adapter {} output {}: {}", o.adapter_index, o.output_index, o.describe());
+        }
+        let c = aoa::list_candidates(a.scan_all).unwrap_or_default();
+        println!("usb android candidates: {c:?}; adb device: {}", adb::device_present());
+        return Ok(());
+    }
+
+    // Pick the display to capture.
+    // A RemoteView-owned SudoVDA monitor is used when asked for (extend / virtual) or when the
+    // laptop has no active display at all (broken panel, no TeamViewer/spacedesk monitor):
+    // mirroring "nothing" would only ever give a black picture.
+    let any_attached = outputs.iter().any(|o| o.attached);
+    let want_vdd = !a.mirror || a.virtual_primary || !any_attached;
+    let make_primary = a.virtual_primary || !any_attached;
+    let mut vdd_guard: Option<Arc<Mutex<crate::sudovda::SudoVdaMonitor>>> = None;
+    let mut vdd_output = None;
+    if want_vdd {
+        // At early Windows boot (Winlogon), UMDF/IddCx SudoVDA may take a few seconds to finish
+        // initializing; retry briefly before giving up.
+        let attempts = if crate::session_state::running_as_system() { 10 } else { 2 };
+        let mut last_err = String::new();
+        for attempt in 1..=attempts {
+            if crate::session_state::running_as_system() {
+                let _ = crate::session_state::follow_input_desktop();
+            }
+            match create_vdd(a.display_mode, make_primary) {
+                Ok((guard, out)) => {
+                    vdd_guard = Some(Arc::new(Mutex::new(guard)));
+                    vdd_output = Some(out);
+                    VDD_ACTIVE.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt < attempts {
+                        warn!("vdisplay: lần thử {attempt}/{attempts} thất bại ({last_err}); thử lại sau 1.5s");
+                        std::thread::sleep(Duration::from_millis(1500));
+                    }
+                }
+            }
+        }
+        if vdd_output.is_none() && !last_err.is_empty() {
+            warn!("vdisplay: {last_err}");
+            if a.json {
+                control::emit(&control::log_json(control::Level::Warn, &format!("Màn hình ảo: {last_err}")));
+            }
+        }
+    }
+    let outputs = if vdd_output.is_some() { list_outputs().map_err(|e| e.to_string())? } else { outputs };
+    let prefer_virtual = vdd_output.is_some() || a.virtual_primary;
+    let monitor = if let Some(m) = vdd_output {
+        m
+    } else if a.mirror {
+        // The chosen output, else the laptop's own panel (never "first enumerated": virtual
+        // drivers such as spacedesk can sort first and have a different aspect ratio).
+        if let Some(m) = a.monitor.as_deref() {
+            if !outputs.iter().any(|o| o.attached && o.name.eq_ignore_ascii_case(m)) {
+                warn!("monitor {m} không còn kết nối; chọn tự động");
+            }
+        }
+        pick_output(&outputs, a.monitor.as_deref()).cloned().ok_or("no attached output")?
+    } else {
+        ExistingOutput { index: a.output }.create(a.display_mode).map_err(|e| e.to_string())?.output
+    };
+    info!("capturing {} {:?} on '{}'", monitor.name, monitor.desktop_rect, monitor.adapter_name);
+    info!("capture target: {}", monitor.describe());
+    if let Ok(mut g) = sh.cap_rect.lock() {
+        *g = monitor.desktop_rect;
+    }
+
+    // Probe capture + input early so we fail before waiting on a cable.
+    // A failing probe is not fatal: the video thread re-enumerates, backs off and falls back to GDI.
+    let (w, h) = match DesktopDuplicator::open(Some(&monitor.name)) {
+        Ok(p) => p.size(),
+        Err(e) => {
+            warn!("capture: DXGI probe failed ({e}); the video thread will retry and fall back to GDI");
+            (monitor.desktop_rect.width().max(0) as u32, monitor.desktop_rect.height().max(0) as u32)
+        }
+    };
+    let injector = match WinInjector::new(monitor.desktop_rect) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            warn!("input: disabled ({e})");
+            None
+        }
+    };
+
+    let kp = Keypair::generate().map_err(|e| e.to_string())?;
+    info!("host key fingerprint: {}", kp.fingerprint());
+    if !a.json {
+        println!("OTP: {otp}");
+    }
+
+    let start = Instant::now();
+    let (vtx, vrx) = mpsc::sync_channel::<VideoOut>(4);
+    let (atx, arx) = mpsc::sync_channel::<AudioOut>(64);
+    let (evtx, evrx) = mpsc::channel::<VideoEvent>();
+    let (curtx, curx) = mpsc::channel::<CursorUpdate>();
+    {
+        let sh = sh.clone();
+        let (out_name, out_rect) = (monitor.name.clone(), monitor.desktop_rect);
+        let prefs = VideoPrefs { codec: a.codec, encoder: a.encoder, prefer_virtual };
+        std::thread::spawn(move || video_thread(out_name, out_rect, prefs, start, sh, vtx, evtx));
+    }
+    {
+        let sh = sh.clone();
+        let dev = a.audio_device.clone();
+        std::thread::spawn(move || audio_thread(dev, start, sh, atx));
+    }
+    {
+        let sh = sh.clone();
+        let vdd_mon = vdd_guard.clone();
+        std::thread::spawn(move || session_monitor_thread(sh, vdd_mon, make_primary));
+    }
+    {
+        let sh = sh.clone();
+        std::thread::spawn(move || cursor_thread(sh, curtx));
+    }
+    {
+        let (sh, scan) = (sh.clone(), a.scan_all);
+        std::thread::spawn(move || devices_thread(scan, sh));
+    }
+    if a.json {
+        let sh = sh.clone();
+        std::thread::spawn(move || stdin_thread(cmdtx, sh));
+    } else {
+        drop(cmdtx);
+    }
+
+    let mut ctx = Ctx {
+        args: a,
+        sh,
+        kp,
+        otp,
+        usb_token: control::persistent_token(),
+        lan: None,
+        injector,
+        vrx,
+        arx,
+        evrx,
+        cmdrx,
+        curx,
+        active: None,
+        rtt_us: None,
+        decode_us: None,
+        last_video_kbps: 0,
+        state: State::Starting,
+        link: link0,
+        peer: None,
+        message: String::new(),
+        usb_backoff_until: Instant::now(),
+        usb_lost_at: None,
+        clients_json: Vec::new(),
+    };
+    info!("capture size {w}x{h}");
+
+    // `--both`: USB and Wi-Fi/LAN at the same time (fan-out), own loop in multi.rs.
+    if ctx.args.mode == Mode::Both {
+        return multi::run_both(&mut ctx);
+    }
+
+    // Reconnect loop: never exits on a client disconnect, only on stop/fatal.
+    loop {
+        ctx.set_status(State::Waiting, link0, None, waiting_message(link0));
+        let (transport, link) = match ctx.open_transport() {
+            Ok(t) => t,
+            Err(e) => {
+                let lost = ctx.usb_lost_at.is_some() && ctx.args.mode != Mode::Lan;
+                if !lost {
+                    warn!("link: {e}; retrying");
+                }
+                // After a USB loss poll fast (200 ms) and forever; never treat it as a stop.
+                if ctx.idle(Duration::from_millis(if lost { 200 } else { 1500 })) {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        match run_session(&mut ctx, transport, link)? {
+            End::Stop => return Ok(()),
+            End::Reopen => {
+                let ms = if ctx.usb_lost_at.is_some() { 100 } else { 300 };
+                if ctx.idle(Duration::from_millis(ms)) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Runs the host with CLI-style arguments (without the program name). Returns
+/// the process exit code; with `--json-status` it speaks the JSON contract of
+/// `CONTROL_PROTOCOL.md` on stdout/stdin.
+pub fn run_cli(argv: Vec<String>) -> i32 {
+    match run(argv) {
+        Ok(()) => 0,
+        Err(m) => {
+            if !m.is_empty() {
+                error!("{m}");
+                if control::json_mode() {
+                    control::emit(&control::status_json(State::Error, "none", None, "", &m));
+                }
+            }
+            1
+        }
+    }
+}
+
+/// Creates RemoteView's own SudoVDA monitor and returns it with its DXGI output.
+#[cfg(windows)]
+fn create_vdd(mode: DisplayMode, primary: bool) -> std::result::Result<(crate::sudovda::SudoVdaMonitor, crate::capture::OutputInfo), String> {
+    let m = crate::sudovda::SudoVdaMonitor::create(mode)?;
+    if primary {
+        if let Err(e) = crate::sudovda::make_primary(&m.gdi_name) {
+            warn!("vdisplay: không đặt được làm màn hình chính: {e}");
+        }
+    }
+    // DXGI sees the new output a moment after the display config does.
+    for _ in 0..25 {
+        if let Ok(outs) = list_outputs() {
+            if let Some(o) = outs.into_iter().find(|o| o.attached && o.name.eq_ignore_ascii_case(&m.gdi_name)) {
+                info!("vdisplay: RemoteView virtual display {} {:?}", o.name, o.desktop_rect);
+                return Ok((m, o));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(format!("màn hình ảo {} không xuất hiện trong DXGI", m.gdi_name))
+}
+
+#[cfg(not(windows))]
+fn create_vdd(_mode: DisplayMode, _primary: bool) -> std::result::Result<(crate::sudovda::SudoVdaMonitor, crate::capture::OutputInfo), String> {
+    Err("virtual display needs Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_flags_are_ignored_with_their_value() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = parse_args(v(&["--usb", "--future-flag", "7", "--fps", "30", "--other"])).unwrap();
+        assert_eq!(a.fps, 30);
+        assert!(a.mode == Mode::Usb);
+        assert_eq!(a.ignored, vec!["--future-flag 7".to_string(), "--other".to_string()]);
+    }
+
+    #[test]
+    fn usb_plus_lan_selects_both_transports() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_args(v(&["--both"])).unwrap().mode == Mode::Both);
+        assert!(parse_args(v(&["--usb", "--lan"])).unwrap().mode == Mode::Both);
+        assert!(parse_args(v(&["--lan", "--usb"])).unwrap().mode == Mode::Both);
+        assert!(parse_args(v(&["--usb"])).unwrap().mode == Mode::Usb);
+        assert!(parse_args(v(&["--lan"])).unwrap().mode == Mode::Lan);
+    }
+
+    #[test]
+    fn fit_keeps_the_capture_aspect_and_never_enlarges() {
+        // no limit / limit larger than the capture: the capture size as is
+        assert_eq!(fit_size(2880, 1800, 0, 0), (2880, 1800));
+        assert_eq!(fit_size(1920, 1080, 2800, 1752), (1920, 1080));
+        // 16:10 panel into a 16:9 request: scaled by the tighter side, not stretched
+        assert_eq!(fit_size(2880, 1800, 1920, 1080), (1728, 1080));
+        // tablet 2800x1752 vs panel 2880x1800: 16:10 stays ~16:10 (snaps cleanly to 2800x1752)
+        let (w, h) = fit_size(2880, 1800, 2800, 1752);
+        assert!(w <= 2800 && h <= 1752);
+        assert!(((w as f64 / h as f64) - 1.6).abs() < 0.002);
+        // 2800x1752 (~1.598) into 2560x1600 (1.600) snaps to 2560x1600 instead of odd 2556x1600
+        assert_eq!(fit_size(2800, 1752, 2560, 1600), (2560, 1600));
+        // only one side limited
+        assert_eq!(fit_size(2000, 1000, 1000, 5000), (1000, 500));
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        assert_eq!(truncate_utf8("DESKTOP-PC", 64), "DESKTOP-PC");
+        // 'á' is 2 bytes in UTF-8 (bytes 1..3); truncating at 2 must not split it.
+        assert_eq!(truncate_utf8("Máy tính", 2), "M");
+        assert_eq!(truncate_utf8("Máy tính", 4), "Máy");
+        assert_eq!(truncate_utf8("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn lan_ignores_discovery_magic_and_guards_established_peer() {
+        let sh = Arc::new(Shared {
+            ready: AtomicBool::new(false),
+            idr: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            cursor_reset: AtomicBool::new(false),
+            log_request: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            usb_present: AtomicBool::new(false),
+            quality: AtomicU32::new(80),
+            fps: AtomicU32::new(60),
+            idle_fps: AtomicU32::new(0),
+            audio_volume: AtomicU32::new(100),
+            audio_muted: AtomicBool::new(false),
+            last_input_ms: AtomicU64::new(0),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            bitrate_override_bps: AtomicU32::new(0),
+            cfg_gen: AtomicU32::new(0),
+            codec_flag: AtomicU32::new(0),
+            client_hevc: AtomicBool::new(true),
+            client_max_w: AtomicU32::new(0),
+            client_max_h: AtomicU32::new(0),
+            client_max_fps: AtomicU32::new(0),
+            usb_link_open: AtomicBool::new(false),
+            peer_name: Mutex::new(None),
+            dev_refresh: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
+            usb_slot_free: AtomicBool::new(true),
+            usb_kick: AtomicBool::new(false),
+            usb_lost_ms: AtomicU64::new(0),
+            lan_peer_name: Mutex::new(None),
+            cap_rect: Mutex::new(crate::Rect::default()),
+            preferred_output: Mutex::new(None),
+        });
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let lan = open_lan(bind_addr, [7u8; 16], sh.clone()).unwrap();
+        let client_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_a = client_a.local_addr().unwrap();
+
+        // 1. Discovery beacon (RVD1...) must be ignored and must not set SharedPeer.
+        let beacon = rv_transport::discovery::Announce {
+            host_id: [1u8; 16],
+            name: "other".into(),
+            port: 47800,
+        }
+        .encode()
+        .unwrap();
+        client_b.send_to(&beacon, bind_addr).unwrap();
+        assert!(lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(80)).is_err());
+        assert_eq!(*lan.peer.lock().unwrap(), None);
+
+        // 2. Normal packet from client A sets SharedPeer and is delivered.
+        client_a.send_to(b"hello-a", bind_addr).unwrap();
+        let pkt = lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(200)).unwrap();
+        assert_eq!(pkt, b"hello-a");
+        assert_eq!(*lan.peer.lock().unwrap(), Some(addr_a));
+
+        // 3. Once established, stray packet from client B must NOT overwrite SharedPeer or be delivered.
+        lan.established.store(true, Ordering::SeqCst);
+        client_b.send_to(b"stray-b", bind_addr).unwrap();
+        assert!(lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(80)).is_err());
+        assert_eq!(*lan.peer.lock().unwrap(), Some(addr_a));
+
+        // 4. Packet from established client A still gets through.
+        client_a.send_to(b"data-a", bind_addr).unwrap();
+        let pkt2 = lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(200)).unwrap();
+        assert_eq!(pkt2, b"data-a");
+
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+}
