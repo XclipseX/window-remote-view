@@ -23,6 +23,11 @@ fn main() -> eframe::Result {
             let code = rv_host_win::engine::run_cli(args.collect());
             std::process::exit(code);
         }
+        // Lightweight user-token + TokenUIAccess=1 input helper spawned by LocalSystem worker
+        // on the Default desktop when LocalSystem injection is denied (0x80070005 / SendInput 0).
+        Some(rv_host_win::input::INPUT_HELPER_FLAG) => {
+            std::process::exit(rv_host_win::input::run_input_helper());
+        }
         // Elevated helper mode (started by the GUI through UAC): install SudoVDA from <dir>.
         Some(driver::INSTALL_VDD_FLAG) => std::process::exit(install_vdd_main(args.next())),
         // Elevated: SudoVDA (+ the RemoteView service, so the lock screen can be shown/controlled).

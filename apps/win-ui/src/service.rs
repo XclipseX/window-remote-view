@@ -694,8 +694,12 @@ mod imp {
             };
             let started = Instant::now();
             log("info", &format!("worker pid {} started in console session {session}", worker.pid));
-            let stdin = worker.stdin.take().expect("stdin");
-            let stdout = worker.stdout.take().expect("stdout");
+            let (Some(stdin), Some(stdout)) = (worker.stdin.take(), worker.stdout.take()) else {
+                log("error", &format!("worker pid {}: missing stdin/stdout handles", worker.pid));
+                worker.kill();
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            };
             let my_gen = {
                 let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
                 g.worker_gen = g.worker_gen.wrapping_add(1);
@@ -1109,6 +1113,10 @@ mod imp {
         pid: u32,
         stdin: Option<std::fs::File>,
         stdout: Option<std::fs::File>,
+        /// Kill-on-close Job Object owned by `RemoteViewSvc` so any service exit/crash/update
+        /// immediately terminates `--host-worker` (and any child `--input-helper`), preventing
+        /// orphaned workers from holding port 47800 (`os error 10048`) or USB handles.
+        _job: Option<crate::job::ChildJob>,
     }
 
     impl Worker {
@@ -1143,6 +1151,32 @@ mod imp {
         }
     }
 
+    /// Enables a named privilege (e.g. `"SeTcbPrivilege"`) on `token` using
+    /// `LookupPrivilegeValueW` + `AdjustTokenPrivileges` and checks `ERROR_NOT_ALL_ASSIGNED`.
+    fn enable_privilege(token: HANDLE, priv_name: &str) -> Result<(), String> {
+        let wname = wide(priv_name);
+        let mut luid = LUID::default();
+        // SAFETY: valid NUL-terminated privilege name and LUID out pointer.
+        unsafe { LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(wname.as_ptr()), &mut luid) }
+            .map_err(|e| format!("LookupPrivilegeValueW({priv_name}): {e}"))?;
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: valid token handle and initialized TOKEN_PRIVILEGES.
+        unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }
+            .map_err(|e| format!("AdjustTokenPrivileges({priv_name}): {e}"))?;
+        // SAFETY: AdjustTokenPrivileges returns Ok even when the privilege is not held;
+        // GetLastError() == ERROR_NOT_ALL_ASSIGNED detects that case.
+        if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+            return Err(format!("AdjustTokenPrivileges({priv_name}): ERROR_NOT_ALL_ASSIGNED"));
+        }
+        Ok(())
+    }
+
     /// Launches `<this exe> --host-worker <args>` as SYSTEM in the given console `session`.
     fn spawn_worker(args: &[String], session: u32) -> Result<Worker, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1160,8 +1194,29 @@ mod imp {
                 return Err("không có phiên console đang hoạt động".into());
             }
             let mut me = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID, &mut me)
-                .map_err(|e| format!("OpenProcessToken: {e}"))?;
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE
+                    | TOKEN_QUERY
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID
+                    | TOKEN_ADJUST_PRIVILEGES,
+                &mut me,
+            )
+            .map_err(|e| format!("OpenProcessToken: {e}"))?;
+            // Enable SeTcbPrivilege BEFORE calling SetTokenInformation(TokenUIAccess = 1)
+            // (Windows requires SE_TCB_NAME on the calling token to grant UIAccess).
+            match enable_privilege(me, "SeTcbPrivilege") {
+                Ok(()) => log("info", "worker token: SeTcbPrivilege enabled on service token"),
+                Err(e) => log("warn", &format!("worker token: failed to enable SeTcbPrivilege: {e}")),
+            }
+            if let Err(e) = enable_privilege(me, "SeAssignPrimaryTokenPrivilege") {
+                log("warn", &format!("worker token: failed to enable SeAssignPrimaryTokenPrivilege: {e}"));
+            }
+            if let Err(e) = enable_privilege(me, "SeIncreaseQuotaPrivilege") {
+                log("warn", &format!("worker token: failed to enable SeIncreaseQuotaPrivilege: {e}"));
+            }
             let mut primary = HANDLE::default();
             let r = DuplicateTokenEx(me, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut primary);
             let _ = CloseHandle(me);
@@ -1170,10 +1225,18 @@ mod imp {
                 let _ = CloseHandle(primary);
                 return Err(format!("SetTokenInformation(SessionId {session}): {e}"));
             }
+            // Also enable SeTcbPrivilege on the worker token so it can spawn the user-token
+            // UIAccess input helper if Windows 11 denies LocalSystem injection on Default desktop.
+            if let Err(e) = enable_privilege(primary, "SeTcbPrivilege") {
+                log("warn", &format!("worker token: failed to enable SeTcbPrivilege on primary token: {e}"));
+            }
             // Grant UIAccess so SYSTEM worker in the user session can call
             // InjectSyntheticPointerInput and SendInput without ERROR_ACCESS_DENIED (0x80070005).
             let ui_access: u32 = 1;
-            let _ = SetTokenInformation(primary, TokenUIAccess, &ui_access as *const u32 as *const c_void, 4);
+            match SetTokenInformation(primary, TokenUIAccess, &ui_access as *const u32 as *const c_void, 4) {
+                Ok(()) => log("info", &format!("worker token: TokenUIAccess=1 granted (session {session})")),
+                Err(e) => log("warn", &format!("worker token: SetTokenInformation(TokenUIAccess=1) failed (session {session}): {e}")),
+            }
 
             // Environment of the logged-on user (APPDATA / LOCALAPPDATA: same USB token + logs as
             // the user's own worker). Not available on the sign-in screen: fall back to SYSTEM's.
@@ -1218,7 +1281,15 @@ mod imp {
                 ..Default::default()
             };
             let mut pi = PROCESS_INFORMATION::default();
-            let flags = CREATE_NO_WINDOW | if env.is_null() { PROCESS_CREATION_FLAGS(0) } else { CREATE_UNICODE_ENVIRONMENT };
+            let job = crate::job::ChildJob::new();
+            if job.is_none() {
+                log("warn", "worker job: failed to create kill-on-close Job Object");
+            }
+            // Start suspended so the worker is assigned to the kill-on-close Job Object before
+            // executing a single instruction (zero race window for orphaned workers).
+            let flags = CREATE_NO_WINDOW
+                | CREATE_SUSPENDED
+                | if env.is_null() { PROCESS_CREATION_FLAGS(0) } else { CREATE_UNICODE_ENVIRONMENT };
             let r = CreateProcessAsUserW(
                 Some(primary),
                 PCWSTR::null(),
@@ -1240,12 +1311,26 @@ mod imp {
                 close_all(&[in_w, out_r]);
                 return Err(format!("CreateProcessAsUser: {e}"));
             }
+            if let Some(ref j) = job {
+                match j.assign_handle(pi.hProcess) {
+                    Ok(()) => log("info", &format!("worker pid {} assigned to kill-on-close Job Object", pi.dwProcessId)),
+                    Err(e) => log("warn", &format!("worker pid {}: {e}", pi.dwProcessId)),
+                }
+            }
+            let resumed = ResumeThread(pi.hThread);
             let _ = CloseHandle(pi.hThread);
+            if resumed == u32::MAX {
+                let _ = TerminateProcess(pi.hProcess, 1);
+                let _ = CloseHandle(pi.hProcess);
+                close_all(&[in_w, out_r]);
+                return Err("ResumeThread failed for worker".into());
+            }
             Ok(Worker {
                 process: pi.hProcess,
                 pid: pi.dwProcessId,
                 stdin: Some(std::fs::File::from_raw_handle(in_w.0)),
                 stdout: Some(std::fs::File::from_raw_handle(out_r.0)),
+                _job: job,
             })
         }
     }

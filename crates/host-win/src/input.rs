@@ -5,11 +5,118 @@
 //! Coordinates in events are normalised 0..=65535 over the captured display
 //! and mapped onto that display's desktop rect.
 
+use std::io::{self, Read, Write};
+
 use rv_proto::InputEvent;
 
 #[cfg(not(windows))]
-use crate::{HostError, Rect};
-use crate::Result;
+use crate::HostError;
+use crate::{Rect, Result};
+
+/// CLI flag used to launch the lightweight user-token + `TokenUIAccess = 1` input helper process
+/// on the `Default` desktop when LocalSystem injection is denied (`0x80070005` / `SendInput 0/N`).
+pub const INPUT_HELPER_FLAG: &str = "--input-helper";
+
+/// Startup ready byte written by `--input-helper` on stdout once its synthetic devices are ready.
+pub const HELPER_REPLY_READY: u8 = 0x52;
+/// Reply byte indicating an `Inject` command succeeded.
+pub const HELPER_REPLY_OK: u8 = 0x00;
+/// Reply byte indicating an `Inject` command failed.
+pub const HELPER_REPLY_ERR: u8 = 0x01;
+
+const OP_SET_DISPLAY: u8 = 1;
+const OP_INJECT: u8 = 2;
+const OP_RELEASE_ALL: u8 = 3;
+const OP_SHUTDOWN: u8 = 4;
+
+/// Binary IPC message sent over stdin from the LocalSystem host worker to `--input-helper`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperMsg {
+    SetDisplay(Rect),
+    Inject(InputEvent),
+    ReleaseAll,
+    Shutdown,
+}
+
+impl HelperMsg {
+    /// Encodes one framed message directly into `w` (no heap allocation for control frames).
+    pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        match self {
+            Self::SetDisplay(r) => {
+                let mut buf = [0u8; 17];
+                buf[0] = OP_SET_DISPLAY;
+                buf[1..5].copy_from_slice(&r.left.to_le_bytes());
+                buf[5..9].copy_from_slice(&r.top.to_le_bytes());
+                buf[9..13].copy_from_slice(&r.right.to_le_bytes());
+                buf[13..17].copy_from_slice(&r.bottom.to_le_bytes());
+                w.write_all(&buf)
+            }
+            Self::Inject(ev) => {
+                let mut payload = Vec::with_capacity(32);
+                ev.encode_payload(&mut payload)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                let len = u16::try_from(payload.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "input payload too large"))?;
+                let mut hdr = [0u8; 4];
+                hdr[0] = OP_INJECT;
+                hdr[1] = ev.sub_type();
+                hdr[2..4].copy_from_slice(&len.to_le_bytes());
+                w.write_all(&hdr)?;
+                w.write_all(&payload)
+            }
+            Self::ReleaseAll => w.write_all(&[OP_RELEASE_ALL]),
+            Self::Shutdown => w.write_all(&[OP_SHUTDOWN]),
+        }
+    }
+
+    /// Reads one framed message from `r`. Returns `UnexpectedEof` when the pipe closes cleanly.
+    pub fn read_from<R: Read>(r: &mut R) -> io::Result<Self> {
+        let mut op = [0u8; 1];
+        r.read_exact(&mut op)?;
+        match op[0] {
+            OP_SET_DISPLAY => {
+                let mut b = [0u8; 16];
+                r.read_exact(&mut b)?;
+                Ok(Self::SetDisplay(Rect {
+                    left: i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    top: i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    right: i32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    bottom: i32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                }))
+            }
+            OP_INJECT => {
+                let mut hdr = [0u8; 3];
+                r.read_exact(&mut hdr)?;
+                let sub_type = hdr[0];
+                let len = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+                let mut payload = vec![0u8; len];
+                r.read_exact(&mut payload)?;
+                let ev = InputEvent::decode_payload(sub_type, &payload)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                Ok(Self::Inject(ev))
+            }
+            OP_RELEASE_ALL => Ok(Self::ReleaseAll),
+            OP_SHUTDOWN => Ok(Self::Shutdown),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown helper op {other}"),
+            )),
+        }
+    }
+}
+
+/// Entry point for `<exe> --input-helper`: reads framed [`HelperMsg`] commands from stdin and
+/// injects them using the current user's UIAccess token on the `Default` desktop.
+pub fn run_input_helper() -> i32 {
+    #[cfg(windows)]
+    {
+        crate::input_win::run_input_helper()
+    }
+    #[cfg(not(windows))]
+    {
+        1
+    }
+}
 
 /// Maps a normalised 0..=65535 coordinate onto `origin + [0, size)`.
 pub fn norm_to_px(v: u16, origin: i32, size: i32) -> i32 {
@@ -71,6 +178,8 @@ impl InputInjector for WinInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rv_proto::{phase, TouchPoint};
+
     #[test]
     fn mapping() {
         assert_eq!(norm_to_px(0, 100, 2800), 100);
@@ -96,5 +205,29 @@ mod tests {
         }
         // negative virtual origin (monitor left of the primary)
         assert_eq!(px_to_virtual_norm(-1920, -1920, 3840), 0);
+    }
+
+    #[test]
+    fn helper_msg_roundtrip() {
+        let msgs = vec![
+            HelperMsg::SetDisplay(Rect { left: -1920, top: 0, right: 420, bottom: 1080 }),
+            HelperMsg::Inject(InputEvent::Touch {
+                points: vec![TouchPoint { id: 1, phase: phase::DOWN, x: 12345, y: 54321, pressure: 40000 }],
+            }),
+            HelperMsg::Inject(InputEvent::Key { scancode: 0x1E, extended: false, down: true }),
+            HelperMsg::Inject(InputEvent::Text("Xin chào".into())),
+            HelperMsg::ReleaseAll,
+            HelperMsg::Shutdown,
+        ];
+        let mut wire = Vec::new();
+        for m in &msgs {
+            m.write_to(&mut wire).unwrap();
+        }
+        let mut cursor = io::Cursor::new(wire);
+        for expected in &msgs {
+            let got = HelperMsg::read_from(&mut cursor).unwrap();
+            assert_eq!(&got, expected);
+        }
+        assert!(HelperMsg::read_from(&mut cursor).is_err());
     }
 }

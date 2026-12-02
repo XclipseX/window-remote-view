@@ -22,6 +22,10 @@ mod imp {
         raw: isize,
     }
 
+    // SAFETY: A Windows Job Object handle is safe to transfer and share across threads.
+    unsafe impl Send for ChildJob {}
+    unsafe impl Sync for ChildJob {}
+
     impl ChildJob {
         /// Creates a new anonymous Job Object that kills all assigned processes on close.
         pub fn new() -> Option<Self> {
@@ -53,9 +57,16 @@ mod imp {
 
         /// Assigns a running child process to this Job Object.
         pub fn assign_child(&self, child: &Child) -> bool {
-            let job = HANDLE(self.raw as *mut c_void);
             let proc_handle = HANDLE(child.as_raw_handle());
-            unsafe { AssignProcessToJobObject(job, proc_handle) }.is_ok()
+            self.assign_handle(proc_handle).is_ok()
+        }
+
+        /// Assigns a raw Win32 process `HANDLE` (e.g. from `CreateProcessAsUserW`) to this Job Object.
+        pub fn assign_handle(&self, proc_handle: HANDLE) -> Result<(), String> {
+            let job = HANDLE(self.raw as *mut c_void);
+            // SAFETY: both `job` and `proc_handle` are valid kernel handles.
+            unsafe { AssignProcessToJobObject(job, proc_handle) }
+                .map_err(|e| format!("AssignProcessToJobObject: {e}"))
         }
     }
 

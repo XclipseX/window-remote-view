@@ -221,6 +221,8 @@ pub fn set_windows_keyboard(show: bool) {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::sync::mpsc::{sync_channel, SyncSender};
+    use std::thread::JoinHandle;
     use windows::core::w;
     use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -298,65 +300,150 @@ mod imp {
         out
     }
 
+    const DESKTOP_CHECK_EVERY: Duration = Duration::from_millis(500);
+
+    struct StaWorker {
+        tx: SyncSender<(Rect, SyncSender<Option<TextFocus>>)>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl StaWorker {
+        /// Spawns a clean COM STA thread that attaches to the current input desktop ONCE
+        /// *before* calling `CoInitializeEx(COINIT_APARTMENTTHREADED)`, and NEVER calls
+        /// `SetThreadDesktop` afterward (avoiding `ERROR_BUSY` / `0x800700AA`).
+        fn spawn(is_system: bool) -> Option<Self> {
+            let (tx, rx) = sync_channel::<(Rect, SyncSender<Option<TextFocus>>)>(2);
+            let join = std::thread::Builder::new()
+                .name("rv-textfocus-sta".into())
+                .spawn(move || {
+                    if is_system {
+                        let _ = crate::session_state::follow_input_desktop();
+                    }
+                    // SAFETY: STA COM lifecycle owned strictly by this dedicated thread.
+                    let (uia, com_init) = unsafe {
+                        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                        let com_init = hr.is_ok();
+                        let uia = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                        (uia, com_init)
+                    };
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok((cap, reply)) => {
+                                unsafe {
+                                    let mut msg = MSG::default();
+                                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                        let _ = TranslateMessage(&msg);
+                                        DispatchMessageW(&msg);
+                                    }
+                                }
+                                let res = uia
+                                    .as_ref()
+                                    .and_then(|u| uia_focus(u, cap))
+                                    .unwrap_or_else(|| caret_focus(cap));
+                                let _ = reply.send(res);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                unsafe {
+                                    let mut msg = MSG::default();
+                                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                        let _ = TranslateMessage(&msg);
+                                        DispatchMessageW(&msg);
+                                    }
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    drop(uia);
+                    if com_init {
+                        // SAFETY: matched with successful CoInitializeEx on this thread.
+                        unsafe { CoUninitialize() };
+                    }
+                })
+                .ok()?;
+            Some(Self { tx, join: Some(join) })
+        }
+
+        fn detect(&self, cap: Rect) -> Option<Option<TextFocus>> {
+            let (rtx, rrx) = sync_channel(1);
+            self.tx.send((cap, rtx)).ok()?;
+            rrx.recv_timeout(Duration::from_millis(400)).ok()
+        }
+    }
+
+    impl StaWorker {
+        fn shutdown(mut self) {
+            let join = self.join.take();
+            drop(self.tx);
+            if let Some(j) = join {
+                let _ = j.join();
+            }
+        }
+    }
+
     pub struct Detector {
-        uia: Option<IUIAutomation>,
-        com_init: bool,
-        desktop: crate::session_state::DesktopFollower,
+        is_system: bool,
+        current_desktop: Option<String>,
+        last_desktop_check: Option<Instant>,
+        worker: Option<StaWorker>,
     }
 
     impl Detector {
         pub fn new() -> Self {
-            let desktop = crate::session_state::DesktopFollower::new(
-                "textfocus",
-                std::time::Duration::from_millis(500),
-                false,
-            );
-            let (uia, com_init) = Self::init_com();
-            Self { uia, com_init, desktop }
-        }
-
-        fn init_com() -> (Option<IUIAutomation>, bool) {
-            unsafe {
-                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                let com_init = hr.is_ok();
-                let uia = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
-                (uia, com_init)
+            let is_system = crate::session_state::running_as_system();
+            let current_desktop = if is_system {
+                crate::session_state::get_input_desktop_name()
+            } else {
+                None
+            };
+            let worker = StaWorker::spawn(is_system);
+            Self {
+                is_system,
+                current_desktop,
+                last_desktop_check: Some(Instant::now()),
+                worker,
             }
         }
 
-        fn uninit_com(&mut self) {
-            self.uia = None;
-            if self.com_init {
-                unsafe { CoUninitialize() };
-                self.com_init = false;
+        fn respawn_worker(&mut self) {
+            if let Some(w) = self.worker.take() {
+                w.shutdown();
             }
+            self.worker = StaWorker::spawn(self.is_system);
         }
 
         pub fn detect(&mut self, cap: Rect) -> Option<TextFocus> {
-            if self.desktop.poll() {
-                self.uninit_com();
-                let _ = crate::session_state::follow_input_desktop();
-                let (uia, com_init) = Self::init_com();
-                self.uia = uia;
-                self.com_init = com_init;
-            }
-            unsafe {
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            // Read-only desktop name check (OpenInputDesktop(READ) + CloseDesktop, NO SetThreadDesktop).
+            // Only respawn the COM STA child thread when the desktop name genuinely changes.
+            if self.is_system
+                && self
+                    .last_desktop_check
+                    .is_none_or(|t| t.elapsed() >= DESKTOP_CHECK_EVERY)
+            {
+                self.last_desktop_check = Some(Instant::now());
+                if let Some(name) = crate::session_state::get_input_desktop_name() {
+                    if self.current_desktop.as_deref() != Some(name.as_str()) {
+                        self.current_desktop = Some(name);
+                        self.respawn_worker();
+                    }
                 }
             }
-            if let Some(f) = self.uia.as_ref().and_then(|u| uia_focus(u, cap)) {
-                return f;
+            if let Some(w) = self.worker.as_ref() {
+                if let Some(res) = w.detect(cap) {
+                    return res;
+                }
+                // Worker exited or timed out: respawn once for the next poll.
+                self.respawn_worker();
             }
-            caret_focus(cap)
+            None
         }
     }
 
     impl Drop for Detector {
         fn drop(&mut self) {
-            self.uninit_com();
+            if let Some(w) = self.worker.take() {
+                w.shutdown();
+            }
         }
     }
 

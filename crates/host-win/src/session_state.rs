@@ -13,6 +13,27 @@ pub fn is_locked_desktop_name(name: &str) -> bool {
     !name.eq_ignore_ascii_case("default")
 }
 
+/// Returns the current input desktop name (`"Default"`, `"Winlogon"`, `"Screen-saver"`, ...)
+/// using `OpenInputDesktop(DESKTOP_READOBJECTS)` + `GetUserObjectInformationW` and immediately
+/// closes the handle WITHOUT calling `SetThreadDesktop`.
+/// Safe to call from any thread (including COM STA threads or threads owning pointer devices).
+#[cfg(windows)]
+pub fn get_input_desktop_name() -> Option<String> {
+    use windows::Win32::System::StationsAndDesktops::*;
+    // SAFETY: plain read-only Win32 calls; desktop handle is closed immediately.
+    unsafe {
+        let desk = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?;
+        let name = desktop_name(desk);
+        let _ = CloseDesktop(desk);
+        name
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_input_desktop_name() -> Option<String> {
+    None
+}
+
 /// Whether the input desktop is the secure / lock desktop right now.
 /// Failure to open the input desktop at all (access denied on Winlogon) counts as locked.
 #[cfg(windows)]
@@ -243,6 +264,32 @@ impl DesktopFollower {
     /// Name of the currently attached input desktop, if known.
     pub fn current_name(&self) -> Option<&str> {
         self.current.as_deref()
+    }
+
+    /// Checks whether the active input desktop name has changed (rate-limited) WITHOUT calling
+    /// `SetThreadDesktop`. Returns `Some(new_name)` only when the input desktop name differs
+    /// from `self.current`. Safe to call on threads holding synthetic pointer devices or COM STA.
+    pub fn peek_desktop_changed(&mut self) -> Option<String> {
+        if !self.system {
+            return None;
+        }
+        if self.last_check.is_some_and(|t| t.elapsed() < self.every) {
+            return None;
+        }
+        self.peek_desktop_changed_now()
+    }
+
+    /// Like [`peek_desktop_changed`](Self::peek_desktop_changed) without rate limiting.
+    pub fn peek_desktop_changed_now(&mut self) -> Option<String> {
+        if !self.system {
+            return None;
+        }
+        self.last_check = Some(std::time::Instant::now());
+        let name = get_input_desktop_name()?;
+        if self.current.as_deref() == Some(name.as_str()) {
+            return None;
+        }
+        Some(name)
     }
 
     /// Like [`poll`](Self::poll) but ignores the rate limit (call right before re-opening capture).
