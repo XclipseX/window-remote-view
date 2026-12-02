@@ -3,8 +3,8 @@
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::*;
-use windows::Win32::UI::Shell::PropertiesSystem::PropVariantToStringAlloc;
 
 use crate::audio::{AudioDevice, CHANNELS, SAMPLE_RATE};
 use crate::{HostError, Result};
