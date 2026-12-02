@@ -112,7 +112,7 @@ impl RawInjector {
     /// Lifts every contact that is still "down" (touch, pen, mouse-fallback finger) so Windows never
     /// believes a finger is held after the client left / the desktop changed / the app closed.
     /// Errors are ignored: the device may already belong to a gone desktop.
-    pub fn release_all(&mut self) {
+    fn release_all_raw(&mut self) {
         if let Some(dev) = self.touch_dev {
             if !self.contacts.is_empty() {
                 let infos: Vec<POINTER_TYPE_INFO> = self
@@ -208,7 +208,7 @@ impl RawInjector {
     }
 
     fn destroy_devices(&mut self) {
-        self.release_all();
+        self.release_all_raw();
         self.touch_fail = 0;
         self.touch_retry_at = None;
         unsafe {
@@ -563,7 +563,7 @@ fn touch_info(id: u8, flags: POINTER_FLAGS, x: i32, y: i32, pressure: u32) -> PO
 
 impl Drop for RawInjector {
     fn drop(&mut self) {
-        self.release_all();
+        self.release_all_raw();
         unsafe {
             if let Some(d) = self.touch_dev.take() {
                 DestroySyntheticPointerDevice(d);
@@ -654,14 +654,6 @@ impl RawInjector {
             }
             InputEvent::SecureAttention => send_sas(),
         }
-    }
-
-    fn on_desktop_changed(&mut self) {
-        WinInjector::on_desktop_changed(self);
-    }
-
-    fn release_all(&mut self) {
-        WinInjector::release_all(self);
     }
 }
 
@@ -801,7 +793,7 @@ impl InputWorker {
                     let _ = reply.send(raw.inject_raw(&ev));
                 }
                 Ok(InputCmd::SetDisplay(r)) => raw.set_display(r),
-                Ok(InputCmd::ReleaseAll) => raw.release_all(),
+                Ok(InputCmd::ReleaseAll) => raw.release_all_raw(),
                 Ok(InputCmd::Reattach(done)) => {
                     raw.destroy_devices();
                     let ok = follower.force_poll();
@@ -924,5 +916,13 @@ impl InputInjector for WinInjector {
             }
         }
         Err(HostError::Os("rv-input did not respond".into()))
+    }
+
+    fn on_desktop_changed(&mut self) {
+        WinInjector::on_desktop_changed(self);
+    }
+
+    fn release_all(&mut self) {
+        WinInjector::release_all(self);
     }
 }
