@@ -62,7 +62,7 @@ struct Client {
     locked_shown: bool,
     logs: LogAssembler,
     input_gate: WarnGate,
-    input_follow: crate::session_state::DesktopFollower,
+    input_system: bool,
     last_input_reattach: Option<Instant>,
     last_log_flush: Instant,
 }
@@ -127,7 +127,7 @@ impl Client {
             locked_shown: false,
             logs: LogAssembler::new(),
             input_gate: WarnGate::new(),
-            input_follow: crate::session_state::DesktopFollower::new("input", Duration::from_millis(50), false),
+            input_system: crate::session_state::running_as_system(),
             last_input_reattach: None,
             last_log_flush: Instant::now(),
         })
@@ -310,9 +310,6 @@ impl Client {
                             warn!("input: bỏ qua thao tác vì màn hình đang khóa");
                         }
                     } else if let Some(inj) = ctx.injector.as_mut() {
-                        if self.input_follow.poll() {
-                            inj.on_desktop_changed();
-                        }
                         if let Ok(r) = ctx.sh.cap_rect.lock() {
                             if r.width() > 0 && r.height() > 0 {
                                 inj.set_display(*r);
@@ -327,13 +324,11 @@ impl Client {
                         };
                         let mut res = inj.inject(&event);
                         if res.is_err()
-                            && self.input_follow.active()
+                            && self.input_system
                             && self.last_input_reattach.is_none_or(|t| t.elapsed() >= reattach_gap)
                         {
                             self.last_input_reattach = Some(Instant::now());
-                            if self.input_follow.force_poll() {
-                                inj.on_desktop_changed();
-                            }
+                            inj.on_desktop_changed();
                             res = inj.inject(&event);
                         }
                         match res {

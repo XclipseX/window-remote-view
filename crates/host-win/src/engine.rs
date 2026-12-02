@@ -1694,9 +1694,8 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     let mut locked_shown = false;
     let mut logs = LogAssembler::new();
     let mut input_gate = WarnGate::new();
-    // SYSTEM: SendInput only reaches the desktop of the calling thread. This thread owns no
-    // windows or hooks, so SetThreadDesktop works here (no dedicated injection thread needed).
-    let mut input_follow = crate::session_state::DesktopFollower::new("input", Duration::from_millis(50), false);
+    // Input injection runs on WinInjector's own clean thread (`rv-input`) which follows the input desktop.
+    let input_system = crate::session_state::running_as_system();
     let mut last_input_reattach: Option<Instant> = None;
     let mut last_log_flush = Instant::now();
     let mut last_activity = Instant::now();
@@ -1889,9 +1888,6 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                             warn!("input: bỏ qua thao tác vì màn hình đang khóa");
                         }
                     } else if let Some(inj) = ctx.injector.as_mut() {
-                        if input_follow.poll() {
-                            inj.on_desktop_changed();
-                        }
                         // The captured output's rect follows mode changes: map onto the live one.
                         if let Ok(r) = ctx.sh.cap_rect.lock() {
                             if r.width() > 0 && r.height() > 0 {
@@ -1909,13 +1905,11 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         // Forced re-attach + device re-creation at most once per 2 s: a persistent
                         // error must not destroy/create synthetic devices on every event.
                         if res.is_err()
-                            && input_follow.active()
+                            && input_system
                             && last_input_reattach.is_none_or(|t| t.elapsed() >= reattach_gap)
                         {
                             last_input_reattach = Some(Instant::now());
-                            if input_follow.force_poll() {
-                                inj.on_desktop_changed();
-                            }
+                            inj.on_desktop_changed();
                             res = inj.inject(&event);
                         }
                         match res {

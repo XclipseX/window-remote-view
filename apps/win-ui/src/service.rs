@@ -1170,6 +1170,10 @@ mod imp {
                 let _ = CloseHandle(primary);
                 return Err(format!("SetTokenInformation(SessionId {session}): {e}"));
             }
+            // Grant UIAccess so SYSTEM worker in the user session can call
+            // InjectSyntheticPointerInput and SendInput without ERROR_ACCESS_DENIED (0x80070005).
+            let ui_access: u32 = 1;
+            let _ = SetTokenInformation(primary, TokenUIAccess, &ui_access as *const u32 as *const c_void, 4);
 
             // Environment of the logged-on user (APPDATA / LOCALAPPDATA: same USB token + logs as
             // the user's own worker). Not available on the sign-in screen: fall back to SYSTEM's.

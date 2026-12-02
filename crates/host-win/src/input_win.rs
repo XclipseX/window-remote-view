@@ -21,7 +21,7 @@ const MIN_MOVE_INTERVAL: Duration = Duration::from_millis(3);
 /// a new synthetic device (no create/destroy storm).
 const DEVICE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
-pub struct WinInjector {
+struct RawInjector {
     display: Rect,
     touch_dev: Option<HSYNTHETICPOINTERDEVICE>,
     pen_dev: Option<HSYNTHETICPOINTERDEVICE>,
@@ -51,7 +51,7 @@ pub struct WinInjector {
 }
 
 // The synthetic device handles are plain handles, used from one thread.
-unsafe impl Send for WinInjector {}
+unsafe impl Send for RawInjector {}
 
 fn create_pointer_devices() -> (Option<HSYNTHETICPOINTERDEVICE>, Option<HSYNTHETICPOINTERDEVICE>) {
     unsafe {
@@ -84,11 +84,11 @@ fn create_touch_device_only() -> Option<HSYNTHETICPOINTERDEVICE> {
     unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS, POINTER_FEEDBACK_DEFAULT) }.ok()
 }
 
-impl WinInjector {
+impl RawInjector {
     /// `display` is the desktop rect of the captured (virtual) display.
     /// Synthetic touch/pen device failures are logged and degraded gracefully so
     /// mouse, keyboard, and `SendSAS` always remain available (including on Winlogon).
-    pub fn new(display: Rect) -> Result<Self> {
+    fn new(display: Rect) -> Result<Self> {
         let (touch_dev, pen_dev) = create_pointer_devices();
         Ok(Self {
             display,
@@ -207,9 +207,7 @@ impl WinInjector {
         self.display = display;
     }
 
-    /// Destroys old synthetic pointer devices, clears active touch/pen state, and
-    /// recreates the devices on the newly attached desktop (ignoring failure -> `None`).
-    pub fn on_desktop_changed(&mut self) {
+    fn destroy_devices(&mut self) {
         self.release_all();
         self.touch_fail = 0;
         self.touch_retry_at = None;
@@ -224,6 +222,9 @@ impl WinInjector {
         self.contacts.clear();
         self.pen_down = false;
         self.fallback_touch_id = None;
+    }
+
+    fn recreate_devices(&mut self) {
         let (touch_dev, pen_dev) = create_pointer_devices();
         self.touch_dev = touch_dev;
         self.pen_dev = pen_dev;
@@ -560,7 +561,7 @@ fn touch_info(id: u8, flags: POINTER_FLAGS, x: i32, y: i32, pressure: u32) -> PO
     }
 }
 
-impl Drop for WinInjector {
+impl Drop for RawInjector {
     fn drop(&mut self) {
         self.release_all();
         unsafe {
@@ -574,8 +575,8 @@ impl Drop for WinInjector {
     }
 }
 
-impl InputInjector for WinInjector {
-    fn inject(&mut self, ev: &InputEvent) -> Result<()> {
+impl RawInjector {
+    fn inject_raw(&mut self, ev: &InputEvent) -> Result<()> {
         match ev {
             InputEvent::MouseRel { dx, dy } => {
                 self.send_inputs(&[self.mouse(MOUSEEVENTF_MOVE, i32::from(*dx), i32::from(*dy), 0)])
@@ -726,4 +727,202 @@ fn send_sas() -> Result<()> {
     unsafe { f(windows::core::BOOL(0)) };
     crate::control::log(crate::control::Level::Info, "input: SendSAS(FALSE) invoked");
     Ok(())
+}
+
+enum InputCmd {
+    Inject(InputEvent, std::sync::mpsc::SyncSender<Result<()>>),
+    SetDisplay(Rect),
+    ReleaseAll,
+    Reattach(std::sync::mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+struct InputWorker {
+    tx: std::sync::mpsc::SyncSender<InputCmd>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputWorker {
+    fn spawn(display: Rect) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<InputCmd>(128);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let join = std::thread::Builder::new()
+            .name("rv-input".into())
+            .spawn(move || Self::run(display, rx, ready_tx))
+            .map_err(|e| HostError::Os(format!("spawn rv-input: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self { tx, join: Some(join) }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(HostError::Os("rv-input exited during startup".into()))
+            }
+        }
+    }
+
+    fn run(
+        display: Rect,
+        rx: std::sync::mpsc::Receiver<InputCmd>,
+        ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
+    ) {
+        let mut follower = crate::session_state::DesktopFollower::new(
+            "input",
+            Duration::from_millis(50),
+            false,
+        );
+        // Attach to the current input desktop BEFORE calling CreateSyntheticPointerDevice
+        // so this thread starts on the exact active desktop (Winlogon or Default).
+        let _ = follower.poll();
+        let mut raw = match RawInjector::new(display) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+        let _ = ready_tx.send(Ok(()));
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(InputCmd::Inject(ev, reply)) => {
+                    if follower.poll() {
+                        raw.destroy_devices();
+                        if !follower.force_poll() {
+                            // Thread is pinned to old desktop by Win32 pointer device lock;
+                            // exit so WinInjector respawns a fresh thread on the new desktop.
+                            let _ = reply.send(Err(HostError::Os("desktop switched; respawning input thread".into())));
+                            break;
+                        }
+                        raw.recreate_devices();
+                    }
+                    let _ = reply.send(raw.inject_raw(&ev));
+                }
+                Ok(InputCmd::SetDisplay(r)) => raw.set_display(r),
+                Ok(InputCmd::ReleaseAll) => raw.release_all(),
+                Ok(InputCmd::Reattach(done)) => {
+                    raw.destroy_devices();
+                    let ok = follower.force_poll();
+                    let _ = done.send(());
+                    if !ok {
+                        break;
+                    }
+                    raw.recreate_devices();
+                }
+                Ok(InputCmd::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if follower.poll() {
+                        raw.destroy_devices();
+                        if !follower.force_poll() {
+                            break;
+                        }
+                        raw.recreate_devices();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs Windows input injection on a clean dedicated thread (`rv-input`) so
+/// `CreateSyntheticPointerDevice` never pins the session/capture thread against
+/// `SetThreadDesktop` (`ERROR_BUSY` / `0x800700AA`), and can cleanly respawn on
+/// desktop switches (`Winlogon <-> Default` / UAC).
+pub struct WinInjector {
+    display: Rect,
+    worker: Option<InputWorker>,
+}
+
+impl WinInjector {
+    pub fn new(display: Rect) -> Result<Self> {
+        let worker = InputWorker::spawn(display)?;
+        Ok(Self { display, worker: Some(worker) })
+    }
+
+    fn ensure_worker(&mut self) -> Result<&InputWorker> {
+        if self.worker.is_none() {
+            self.worker = Some(InputWorker::spawn(self.display)?);
+        }
+        Ok(self.worker.as_ref().unwrap())
+    }
+
+    fn respawn(&mut self) -> Result<()> {
+        if let Some(mut w) = self.worker.take() {
+            let _ = w.tx.try_send(InputCmd::Shutdown);
+            if let Some(j) = w.join.take() {
+                let _ = j.join();
+            }
+        }
+        self.worker = Some(InputWorker::spawn(self.display)?);
+        Ok(())
+    }
+
+    pub fn set_display(&mut self, display: Rect) {
+        self.display = display;
+        if let Some(w) = &self.worker {
+            if w.tx.send(InputCmd::SetDisplay(display)).is_err() {
+                let _ = self.respawn();
+            }
+        }
+    }
+
+    pub fn on_desktop_changed(&mut self) {
+        if let Some(w) = &self.worker {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if w.tx.send(InputCmd::Reattach(tx)).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_millis(250));
+                return;
+            }
+        }
+        let _ = self.respawn();
+    }
+
+    pub fn release_all(&mut self) {
+        if let Some(w) = &self.worker {
+            let _ = w.tx.try_send(InputCmd::ReleaseAll);
+        }
+    }
+}
+
+impl Drop for WinInjector {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.worker.take() {
+            let _ = w.tx.try_send(InputCmd::Shutdown);
+            if let Some(j) = w.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+}
+
+impl InputInjector for WinInjector {
+    fn inject(&mut self, ev: &InputEvent) -> Result<()> {
+        for attempt in 0..2 {
+            self.ensure_worker()?;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let sent = self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.tx.send(InputCmd::Inject(ev.clone(), tx)).is_ok());
+            if !sent {
+                self.respawn()?;
+                continue;
+            }
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(res) => {
+                    if res.is_err() && attempt == 0 && self.worker.as_ref().is_some_and(|w| w.tx.try_send(InputCmd::SetDisplay(self.display)).is_err()) {
+                        self.respawn()?;
+                        continue;
+                    }
+                    return res;
+                }
+                Err(_) => {
+                    self.respawn()?;
+                }
+            }
+        }
+        Err(HostError::Os("rv-input did not respond".into()))
+    }
 }
