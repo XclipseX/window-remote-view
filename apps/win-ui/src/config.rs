@@ -212,8 +212,8 @@ pub const RESOLUTIONS: &[(Option<(u32, u32)>, &str)] = &[
     (Some((1280, 720)), "1280 × 720"),
 ];
 pub const FPS_OPTIONS: &[u32] = &[30, 60, 90, 120, 144];
-/// Idle FPS choices (0 = off).
-pub const IDLE_FPS_OPTIONS: &[u32] = &[0, 5, 10, 15, 30];
+/// Minimum floor FPS choices when the screen is static (0 = off / 1 FPS keepalive).
+pub const IDLE_FPS_OPTIONS: &[u32] = &[0, 5, 10, 15, 30, 60];
 pub const DEFAULT_IDLE_FPS: u32 = 10;
 
 impl Config {

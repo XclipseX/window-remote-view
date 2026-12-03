@@ -300,7 +300,6 @@ impl Client {
                     self.dirty = true;
                 }
                 HostSessionEvent::Input { event, .. } => {
-                    ctx.sh.last_input_ms.store(mono_ms(), Ordering::Relaxed);
                     if matches!(event, rv_proto::InputEvent::SecureAttention)
                         && control::json_mode()
                         && crate::session_state::running_as_system()

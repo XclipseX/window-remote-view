@@ -1525,11 +1525,16 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label("FPS khi màn hình đứng yên (Idle FPS)");
-                    let idle_txt = if self.cfg.idle_fps == 0 { "Tắt".to_string() } else { format!("{} FPS", self.cfg.idle_fps) };
+                    ui.label("FPS tối thiểu (hạ thấp nhất)")
+                        .on_hover_text("Mức FPS sàn thấp nhất được phép hạ xuống khi màn hình đứng yên (không bóp trần khi có chuyển động). Chọn Tắt = chỉ 1 FPS giữ kết nối.");
+                    let idle_txt = if self.cfg.idle_fps == 0 {
+                        "Tắt (1 FPS)".to_string()
+                    } else {
+                        format!("{} FPS", self.cfg.idle_fps)
+                    };
                     egui::ComboBox::from_id_salt("idle_fps").selected_text(idle_txt).width(220.0).show_ui(ui, |ui| {
                         for f in IDLE_FPS_OPTIONS {
-                            let n = if *f == 0 { "Tắt".to_string() } else { format!("{f} FPS") };
+                            let n = if *f == 0 { "Tắt (1 FPS)".to_string() } else { format!("{f} FPS") };
                             ui.selectable_value(&mut self.cfg.idle_fps, *f, n);
                         }
                     });

@@ -31,7 +31,7 @@ use rv_session::{slider_to_bitrate, DatagramIo, HostSession, HostSessionEvent};
 use rv_usb_link::{adb, aoa, UsbDatagramLink};
 
 const USAGE: &str = "rv-host [--both | --usb | --adb | --lan] [--otp N] [--width W --height H] [--fps F]
-        [--idle-fps N (0 = off, default 10)]
+        [--idle-fps N (min FPS floor, 0 = off, default 10)]
         [--quality 1-100] [--codec auto|hevc|h264] [--encoder auto|hw|sw]
         [--display mirror|extend] [--json-status]
         [--mode WxH@Hz] [--output N] [--monitor NAME] [--bitrate-mbps N] [--bind ADDR:PORT]
@@ -59,13 +59,8 @@ macro_rules! error {
     ($($a:tt)*) => { control::log(Level::Error, &format!($($a)*)) };
 }
 
-/// Default idle frame rate (`--idle-fps`).
+/// Default minimum floor frame rate (`--idle-fps`).
 const DEFAULT_IDLE_FPS: u32 = 10;
-/// No screen change and no input for this long -> idle pacing.
-const IDLE_AFTER_MS: u64 = 500;
-/// Two captured frames closer than this are "continuous change" (leave idle); a lone frame
-/// (e.g. a blinking caret) is sent at once but does not end idle mode.
-const IDLE_BURST: Duration = Duration::from_millis(250);
 
 /// Milliseconds since the first call (monotonic, shared by the input and video threads).
 fn mono_ms() -> u64 {
@@ -636,12 +631,10 @@ struct Shared {
     usb_present: AtomicBool,
     quality: AtomicU32,
     fps: AtomicU32,
-    /// Idle frame-rate cap (0 = off); applied live, does not rebuild the encoder.
+    /// Minimum floor frame rate when the screen is static (0 = 1 FPS keepalive); applied live.
     idle_fps: AtomicU32,
     audio_volume: AtomicU32,
     audio_muted: AtomicBool,
-    /// `mono_ms()` of the last client input event (keystroke / pointer).
-    last_input_ms: AtomicU64,
     /// 0 = native capture size.
     width: AtomicU32,
     height: AtomicU32,
@@ -822,6 +815,60 @@ fn is_gpu_frame(frame: &CapturedFrame) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoPacingDecision {
+    encode_now: bool,
+    min_interval: Duration,
+}
+
+/// Computes the DXGI `acquire()` timeout (ms) before knowing if the next frame arrived.
+/// Never slows down active capture, and tightens wait slightly when approaching the floor tick.
+fn acquire_wait_ms(fps: u32, floor_fps: u32, dirty: bool, elapsed_since_encode: Duration) -> u32 {
+    if dirty {
+        return 0;
+    }
+    let eff_fps = fps.max(1);
+    let base_wait = (1000 / eff_fps).clamp(2, 8);
+    let eff_floor = floor_fps.min(eff_fps);
+    if eff_floor > 0 {
+        let floor_iv = Duration::from_micros(1_000_000 / u64::from(eff_floor));
+        let rem_ms = floor_iv.saturating_sub(elapsed_since_encode).as_millis() as u32;
+        base_wait.min(rem_ms.max(1)).max(1)
+    } else {
+        base_wait
+    }
+}
+
+/// Evaluates whether `video_thread` should encode right now:
+/// - `dirty` frames always pace at the full target `fps` (never capped down to `floor_fps`).
+/// - Static screens never drop below `floor_fps` when `floor_fps > 0` (repeating `last_frame`),
+///   or fall back to 1 FPS keepalive when `floor_fps == 0`.
+fn evaluate_video_pacing(
+    fps: u32,
+    floor_fps: u32,
+    dirty: bool,
+    elapsed_since_encode: Duration,
+    elapsed_since_sent: Duration,
+    want_idr: bool,
+) -> VideoPacingDecision {
+    let eff_fps = fps.max(1);
+    let min_interval = Duration::from_micros(1_000_000 / u64::from(eff_fps));
+    let tol = (min_interval / 4).min(Duration::from_millis(2));
+    let due = dirty && elapsed_since_encode + tol >= min_interval;
+    let eff_floor = floor_fps.min(eff_fps);
+    let floor_due = if eff_floor > 0 {
+        let floor_iv = Duration::from_micros(1_000_000 / u64::from(eff_floor));
+        let floor_tol = (floor_iv / 4).min(Duration::from_millis(2));
+        elapsed_since_encode + floor_tol >= floor_iv
+    } else {
+        elapsed_since_sent > Duration::from_secs(1)
+    };
+    VideoPacingDecision {
+        encode_now: due || want_idr || floor_due,
+        min_interval,
+    }
+}
+
 fn video_thread(
     out_name: String,
     out_rect: crate::Rect,
@@ -850,10 +897,7 @@ fn video_thread(
     let mut last_encode = Instant::now() - Duration::from_secs(1);
     let mut last_frame: Option<CapturedFrame> = None;
     let mut dirty = false;
-    // idle pacing state
-    let mut idle = false;
-    let mut last_change = Instant::now();
-    let mut last_acq: Option<Instant> = None;
+    let mut seen_floor_fps: Option<u32> = None;
     // stats window
     let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
 
@@ -869,7 +913,7 @@ fn video_thread(
             continue;
         }
         let rs = *ready_since.get_or_insert_with(Instant::now);
-        // Compute target cadence before acquire so wait timeout matches the target FPS.
+        // Compute target cadence and minimum floor FPS before acquire so wait timeout stays aligned.
         let sw_mode = force_sw
             || prefs.encoder == EncoderPref::Sw
             || hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
@@ -879,6 +923,15 @@ fn video_thread(
             fps = fps.min(client_max_fps);
         }
         let fps = if sw_mode { fps.min(crate::encode::SW_MAX_FPS) } else { fps };
+        let floor_fps = sh.idle_fps.load(Ordering::Relaxed).min(fps);
+        if seen_floor_fps != Some(floor_fps) {
+            seen_floor_fps = Some(floor_fps);
+            if floor_fps > 0 {
+                debug!("video: minimum floor fps = {floor_fps} (target {fps} fps)");
+            } else {
+                debug!("video: minimum floor fps off (1 fps keepalive when static, target {fps} fps)");
+            }
+        }
 
         let locked = sh.locked.load(Ordering::Relaxed);
         let acquired = if locked {
@@ -886,9 +939,7 @@ fn video_thread(
             std::thread::sleep(Duration::from_millis(8));
             None
         } else {
-            // If we already have an unencoded dirty frame, poll non-blockingly for an even fresher one;
-            // otherwise wait up to one frame interval (clamped to 2..=8 ms) for DWM to present.
-            let wait_ms = if dirty { 0 } else { (1000 / fps).clamp(2, 8) };
+            let wait_ms = acquire_wait_ms(fps, floor_fps, dirty, last_encode.elapsed());
             cap.acquire(wait_ms).unwrap_or(None)
         };
         if cap.take_reset_flag() {
@@ -899,33 +950,9 @@ fn video_thread(
             sh.idr.store(true, Ordering::Relaxed);
         }
         if let Some(f) = acquired {
-            // A lone frame while idle (caret blink) does not end idle; a second one within
-            // IDLE_BURST does. Outside idle every frame counts as activity.
-            let burst = last_acq.is_some_and(|t| t.elapsed() < IDLE_BURST);
-            if !idle || burst {
-                last_change = Instant::now();
-            }
-            last_acq = Some(Instant::now());
             last_frame = Some(f);
             dirty = true;
         }
-        // Idle fps: static screen and no input for IDLE_AFTER_MS -> cap capture/encode pacing.
-        // Any input event / continuous change drops back to full fps on this very iteration.
-        let idle_fps = sh.idle_fps.load(Ordering::Relaxed);
-        let input_recent = mono_ms().saturating_sub(sh.last_input_ms.load(Ordering::Relaxed)) < IDLE_AFTER_MS;
-        let want_idle = idle_fps > 0
-            && idle_fps < fps
-            && !input_recent
-            && last_change.elapsed() >= Duration::from_millis(IDLE_AFTER_MS);
-        if want_idle != idle {
-            idle = want_idle;
-            if idle {
-                debug!("video: idle pacing on ({idle_fps} fps, screen static + no input)");
-            } else {
-                debug!("video: idle pacing off (back to {fps} fps)");
-            }
-        }
-        let min_interval = Duration::from_micros(1_000_000 / (if idle { idle_fps } else { fps }) as u64);
         let r = cap.desktop_rect();
         if let Ok(mut g) = sh.cap_rect.lock() {
             if *g != r && r.width() > 0 && r.height() > 0 {
@@ -941,13 +968,18 @@ fn video_thread(
         let Some(frame) = last_frame.as_ref() else { continue };
 
         let want_idr = sh.idr.load(Ordering::Relaxed);
-        let tol = (min_interval / 4).min(Duration::from_millis(2));
         let elapsed = last_encode.elapsed();
-        let due = dirty && elapsed + tol >= min_interval;
-        let keepalive = last_sent.elapsed() > Duration::from_secs(1);
-        if !(due || want_idr || keepalive) {
+        let pacing = evaluate_video_pacing(
+            fps,
+            floor_fps,
+            dirty,
+            elapsed,
+            last_sent.elapsed(),
+            want_idr,
+        );
+        if !pacing.encode_now {
             if dirty {
-                let rem = min_interval.saturating_sub(elapsed).min(Duration::from_millis(2));
+                let rem = pacing.min_interval.saturating_sub(elapsed).min(Duration::from_millis(2));
                 if !rem.is_zero() {
                     std::thread::sleep(rem);
                 }
@@ -1972,7 +2004,6 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     }
                 }
                 HostSessionEvent::Input { event, .. } => {
-                    ctx.sh.last_input_ms.store(mono_ms(), Ordering::Relaxed);
                     if matches!(event, rv_proto::InputEvent::SecureAttention)
                         && control::json_mode()
                         && crate::session_state::running_as_system()
@@ -2287,7 +2318,6 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         idle_fps: AtomicU32::new(a.idle_fps),
         audio_volume: AtomicU32::new(a.audio_volume),
         audio_muted: AtomicBool::new(a.audio_muted),
-        last_input_ms: AtomicU64::new(0),
         width: AtomicU32::new(a.width),
         height: AtomicU32::new(a.height),
         bitrate_override_bps: AtomicU32::new(a.bitrate_mbps.map_or(0, |m| m * 1_000_000)),
@@ -2627,7 +2657,6 @@ mod tests {
             idle_fps: AtomicU32::new(0),
             audio_volume: AtomicU32::new(100),
             audio_muted: AtomicBool::new(false),
-            last_input_ms: AtomicU64::new(0),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             bitrate_override_bps: AtomicU32::new(0),
@@ -2721,5 +2750,82 @@ mod tests {
         assert_eq!(decide_lan_peer(&mut active, true, p1, &msg1), LanPeerDecision::DropWrongPeer);
         assert_eq!(active, Some(p2));
         assert_eq!(decide_lan_peer(&mut active, true, p2, &stray), LanPeerDecision::Accept);
+    }
+
+    #[test]
+    fn minimum_floor_fps_pacing_and_wait_timeout() {
+        // 1. Active content (dirty = true) at 120 FPS with floor_fps = 10 MUST pace at 120 FPS (8.33 ms),
+        // never capped down to 10 FPS.
+        let p = evaluate_video_pacing(
+            120,
+            10,
+            true,
+            Duration::from_millis(8),
+            Duration::from_millis(8),
+            false,
+        );
+        assert!(p.encode_now);
+        assert_eq!(p.min_interval, Duration::from_micros(1_000_000 / 120));
+
+        // 2. Static screen (dirty = false) with floor_fps = 30 repeats frame at ~33.3 ms instead of dropping to 1 FPS.
+        let before_floor = evaluate_video_pacing(
+            120,
+            30,
+            false,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            false,
+        );
+        assert!(!before_floor.encode_now);
+        let at_floor = evaluate_video_pacing(
+            120,
+            30,
+            false,
+            Duration::from_millis(33),
+            Duration::from_millis(33),
+            false,
+        );
+        assert!(at_floor.encode_now);
+
+        // 3. floor_fps = 0 (off) waits for the 1s keepalive when static.
+        assert!(!evaluate_video_pacing(
+            120,
+            0,
+            false,
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            false,
+        ).encode_now);
+        assert!(evaluate_video_pacing(
+            120,
+            0,
+            false,
+            Duration::from_millis(1001),
+            Duration::from_millis(1001),
+            false,
+        ).encode_now);
+
+        // 4. floor_fps > target fps clamps safely to target fps (e.g. target=30, floor=60 -> 30 FPS floor).
+        assert!(!evaluate_video_pacing(
+            30,
+            60,
+            false,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            false,
+        ).encode_now);
+        assert!(evaluate_video_pacing(
+            30,
+            60,
+            false,
+            Duration::from_millis(33),
+            Duration::from_millis(33),
+            false,
+        ).encode_now);
+
+        // 5. acquire_wait_ms tightens cleanly near the floor deadline and is 0 when dirty.
+        assert_eq!(acquire_wait_ms(120, 30, true, Duration::from_millis(5)), 0);
+        assert_eq!(acquire_wait_ms(120, 30, false, Duration::from_millis(31)), 2);
+        assert_eq!(acquire_wait_ms(120, 0, false, Duration::from_millis(31)), 8);
     }
 }

@@ -90,10 +90,11 @@ Protocol differences (all additive):
 {"cmd":"stop"}
 ```
 
-`set_idle_fps` (0 = off, else 1..=240; host arg `--idle-fps N`, default 10) caps capture/encode pacing
-while the screen is static and no input arrived for 500 ms; any input event or continuous screen
-change (two captured frames within 250 ms) returns to the full `fps` at once, and it never rebuilds
-the encoder. Transitions are logged at debug level (log file only).
+`set_idle_fps` (0 = off, else 1..=240; host arg `--idle-fps N`, default 10) sets the minimum
+floor FPS allowed when the screen is static (never drops below `N` FPS by repeating the last
+frame when `N > 0`, clamped to `fps`; `0` keeps 1 FPS keepalive). Active content always runs up
+to the target `fps`, and changing it never rebuilds the encoder. Transitions are logged at debug
+level (log file only).
 `connect` clears the USB retry backoff so the link is attempted immediately (device card button).
 Invalid lines produce a `log` warn event and are otherwise ignored. `set_quality` changes the
 bitrate live (no re-init when the encoder supports it); `set_fps` / `set_resolution` rebuild
