@@ -75,6 +75,9 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
+    /// `true` for USB-only reliable links (Peak-Constrained VBR); `false` when Wi-Fi/LAN is active
+    /// (Latency-Constrained VBR).
+    pub reliable_link: bool,
 }
 
 pub trait VideoEncoder {
@@ -494,7 +497,7 @@ pub fn sw_overloaded(frames: u32, total: std::time::Duration, fps: f32) -> bool 
 
 impl OpenH264Encoder {
     pub fn new(fps: u32, bitrate_bps: u32) -> Self {
-        Self::with_config(EncoderConfig { width: 0, height: 0, fps, bitrate_bps })
+        Self::with_config(EncoderConfig { width: 0, height: 0, fps, bitrate_bps, reliable_link: true })
     }
 
     pub(crate) fn cfg_from(c: EncoderConfig) -> EncoderConfig {
@@ -753,7 +756,7 @@ mod tests {
         assert_eq!(on_hw_failure(EncoderKind::MfHevcHw, true, true), HwFailAction::RetryWithoutD3d);
         assert_eq!(on_hw_failure(EncoderKind::MfHevcHw, false, true), HwFailAction::UseSoftware);
         assert!(is_blocked(EncoderKind::MfH264Hw) && is_blocked(EncoderKind::MfHevcHw));
-        let cfg = EncoderConfig { width: 64, height: 64, fps: 30, bitrate_bps: 1_000_000 };
+        let cfg = EncoderConfig { width: 64, height: 64, fps: 30, bitrate_bps: 1_000_000, reliable_link: true };
         let mut sw = create_encoder(CodecPref::Auto, EncoderPref::Auto, cfg, &f, &|_| 1_000_000, &mut |_| {}).unwrap();
         assert_eq!(sw.kind(), EncoderKind::OpenH264);
         assert_eq!(sw.codec(), rv_proto::codec_flags::CODEC_H264);
@@ -864,7 +867,7 @@ mod tests {
     fn factory_falls_back_to_software() {
         let f = CapturedFrame::from_bgra(64, 64, vec![90u8; 64 * 64 * 4]);
         let mut logs = Vec::new();
-        let cfg = EncoderConfig { width: 64, height: 64, fps: 30, bitrate_bps: 1_000_000 };
+        let cfg = EncoderConfig { width: 64, height: 64, fps: 30, bitrate_bps: 1_000_000, reliable_link: true };
         let r = create_encoder(CodecPref::Auto, EncoderPref::Sw, cfg, &f, &|_| 1_000_000, &mut |m| logs.push(m.to_string()));
         let mut e = r.unwrap();
         assert_eq!(e.kind(), EncoderKind::OpenH264);

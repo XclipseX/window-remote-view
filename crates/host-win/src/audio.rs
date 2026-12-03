@@ -97,6 +97,10 @@ impl LoopbackCapture {
     pub fn poll(&mut self, _out: &mut Vec<f32>) -> Result<()> {
         Err(HostError::Unsupported("WASAPI loopback needs Windows"))
     }
+    /// Waits for the next WASAPI event (or default device change) and polls available samples.
+    pub fn wait_and_poll(&mut self, _out: &mut Vec<f32>, _stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+        Err(HostError::Unsupported("WASAPI loopback needs Windows"))
+    }
 }
 
 #[cfg(test)]

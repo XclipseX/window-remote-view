@@ -42,12 +42,13 @@ class FramePresenter(
 
     private val idleRunnable: Runnable = object : Runnable {
         override fun run() {
+            val cb = onIdleChanged ?: return
             val elapsed = SystemClock.elapsedRealtime() - lastFrameMs
             if (elapsed >= IDLE_MS) {
                 idleWatchArmed = false
                 if (!idle) {
                     idle = true
-                    onIdleChanged?.invoke(true)
+                    cb.invoke(true)
                 }
             } else {
                 main.postDelayed(this, (IDLE_MS - elapsed).coerceAtLeast(100L))
@@ -94,10 +95,11 @@ class FramePresenter(
     }
 
     private fun noteFrame() {
+        val cb = onIdleChanged ?: return
         lastFrameMs = SystemClock.elapsedRealtime()
         if (idle) {
             idle = false
-            main.post { onIdleChanged?.invoke(false) }
+            main.post { cb.invoke(false) }
         }
         if (!idleWatchArmed) {
             idleWatchArmed = true

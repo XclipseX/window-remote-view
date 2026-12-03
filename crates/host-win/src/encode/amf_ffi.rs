@@ -459,6 +459,14 @@ pub const HEVC_ENGINE_TYPE: &str = "HevcEngineType";
 pub const HEVC_NOMINAL_RANGE: &str = "HevcNominalRange";
 pub const HEVC_NOMINAL_RANGE_STUDIO: i64 = 0;
 pub const HEVC_NOMINAL_RANGE_FULL: i64 = 1;
+pub const HEVC_INPUT_COLOR_PROFILE: &str = "HevcInColorProfile";
+pub const HEVC_OUTPUT_COLOR_PROFILE: &str = "HevcOutColorProfile";
+pub const AMF_COLOR_PROFILE_709: i64 = 1;
+pub const AMF_COLOR_PROFILE_FULL_709: i64 = 4;
+pub const HEVC_MIN_QP_I: &str = "HevcMinQP_I";
+pub const HEVC_MAX_QP_I: &str = "HevcMaxQP_I";
+pub const HEVC_MIN_QP_P: &str = "HevcMinQP_P";
+pub const HEVC_MAX_QP_P: &str = "HevcMaxQP_P";
 
 // Per-surface HEVC properties
 pub const HEVC_FORCE_PICTURE_TYPE: &str = "HevcForcePictureType";

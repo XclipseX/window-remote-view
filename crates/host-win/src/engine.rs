@@ -592,6 +592,8 @@ struct Shared {
     client_max_fps: AtomicU32,
     /// A USB/adb link is open right now (do not probe accessory devices).
     usb_link_open: AtomicBool,
+    /// `true` when streaming over USB-only (Peak-Constrained VBR); `false` when Wi-Fi/LAN is active.
+    reliable_link: AtomicBool,
     /// Friendly name from the client's `DeviceInfo`.
     peer_name: Mutex<Option<String>>,
     /// Ask the device poller to publish a fresh list now.
@@ -950,7 +952,7 @@ fn video_thread(
             }
             if !applied_live {
                 drop(enc.take());
-                let cfg = EncoderConfig { width: tw, height: th, fps, bitrate_bps: 0 };
+                let cfg = EncoderConfig { width: tw, height: th, fps, bitrate_bps: 0, reliable_link: sh.reliable_link.load(Ordering::Relaxed) };
                 let mut log = |m: &str| info!("{m}");
                 match create_encoder(eff_codec, if sw_mode { EncoderPref::Sw } else { prefs.encoder }, cfg, frame, &bitrate_for, &mut log) {
                     Ok(e) => {
@@ -1099,9 +1101,8 @@ fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, t
             }
         };
         while !sh.stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(5));
             pcm.clear();
-            if let Err(e) = cap.poll(&mut pcm) {
+            if let Err(e) = cap.wait_and_poll(&mut pcm, &sh.stop) {
                 let msg = format!("audio: capture interrupted ({e}); re-initializing");
                 if warn_gate.should_log(&msg) {
                     warn!("{msg}");
@@ -1701,6 +1702,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     session.set_codec(rv_proto::codec_flags::CODEC_H264);
     session.set_reliable(reliable);
     ctx.sh.usb_link_open.store(link != "lan", Ordering::Relaxed);
+    ctx.sh.reliable_link.store(reliable, Ordering::Relaxed);
     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
     let _guard = LinkGuard { sh: ctx.sh.clone(), lan_established: lan_established.clone() };
     let mut last_dbg = Instant::now();
@@ -2224,6 +2226,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         client_max_h: AtomicU32::new(0),
         client_max_fps: AtomicU32::new(0),
         usb_link_open: AtomicBool::new(false),
+            reliable_link: AtomicBool::new(true),
         peer_name: Mutex::new(None),
         dev_refresh: AtomicBool::new(false),
         locked: AtomicBool::new(false),
@@ -2563,6 +2566,7 @@ mod tests {
             client_max_h: AtomicU32::new(0),
             client_max_fps: AtomicU32::new(0),
             usb_link_open: AtomicBool::new(false),
+            reliable_link: AtomicBool::new(true),
             peer_name: Mutex::new(None),
             dev_refresh: AtomicBool::new(false),
             locked: AtomicBool::new(false),

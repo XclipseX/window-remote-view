@@ -1,6 +1,6 @@
 ---
 type: index
-updated: 2026-11-30
+updated: 2026-12-03
 ---
 # Project Index (Map of Content)
 
@@ -28,6 +28,7 @@ updated: 2026-11-30
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
 ## Recent sessions
+- [[sessions/2026-12-03]] (AMF Direct BGRA bỏ VideoProcessorBlt + VBR/QP + ID3D10Multithread, WASAPI Event-Driven + IMMNotificationClient, sửa bẫy LTPO setFrameRate Android)
 - [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)
 - [[sessions/2026-11-30]] (service treo, Dừng tắt boot daemon, Android tự phục hồi hình, touch flood)
 - Bàn giao Gemini: [[../handoff/01-BAO-CAO-BAN-GIAO]]

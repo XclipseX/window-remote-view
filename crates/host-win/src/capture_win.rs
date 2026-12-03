@@ -7,6 +7,7 @@ use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
 
@@ -309,6 +310,16 @@ impl DesktopDuplicator {
             }
             let device = device.ok_or_else(|| HostError::Os("no D3D11 device".into()))?;
             let ctx = ctx.ok_or_else(|| HostError::Os("no D3D11 context".into()))?;
+            // Protect the shared D3D11 device across capture + hardware encoder (AMF/MF) threads.
+            match device.cast::<ID3D10Multithread>() {
+                Ok(mt) => {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                Err(e) => crate::control::log(
+                    crate::control::Level::Warn,
+                    &format!("capture: ID3D10Multithread unavailable ({e}); continuing without multithread lock"),
+                ),
+            }
             let dup = output1.DuplicateOutput(&device)?;
             let rect = info.desktop_rect;
             Ok(Self {

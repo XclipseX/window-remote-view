@@ -2,13 +2,12 @@
 //!
 //! Uses pure FFI bindings in [`super::amf_ffi`] (zero AMF SDK or C/C++ build dependencies).
 //! Input path (all on the capture `ID3D11Device` with multithread protection enabled):
-//! - Primary: `ID3D11VideoProcessor` converts capture BGRA8 -> NV12 (BT.709 limited range)
-//!   and scales to the target encode resolution into a 4-texture ring (`DXGI_FORMAT_NV12`,
-//!   `RENDER_TARGET | SHADER_RESOURCE`, no keyed mutex), then wraps via
-//!   `AMFContext::CreateSurfaceFromDX11Native`.
-//! - Fallback (same-size only): if the video processor or NV12 surface wrapping fails and
-//!   `sample.width == cfg.width && sample.height == cfg.height`, copies into a 4-texture
-//!   BGRA ring (`SHADER_RESOURCE | RENDER_TARGET`) and feeds `AMF_SURFACE_BGRA`.
+//! - Primary (HEVC, same-size 8-bit SDR): feeds `capture_win`'s 2-slot BGRA `copy_ring` texture
+//!   directly into `AMFContext::CreateSurfaceFromDX11Native` (`AMF_SURFACE_BGRA`, BT.709 Full Range),
+//!   letting VCN 4 convert BGRA -> NV12 internally inside the ASIC with zero `VideoProcessorBlt`
+//!   and zero extra VRAM `CopyResource`. Falls back to `D3dBgraRing` if direct wrapping fails.
+//! - Scaling / H.264 / fallback: `ID3D11VideoProcessor` converts BGRA8 -> NV12 (BT.709 studio
+//!   range) and scales into a 4-texture ring (`DXGI_FORMAT_NV12`).
 
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -623,24 +622,39 @@ impl D3dBgraRing {
 }
 
 #[cfg(windows)]
+fn is_8bit_sdr_bgra(tex: &ID3D11Texture2D) -> bool {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { tex.GetDesc(&mut desc) };
+    matches!(
+        desc.Format,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    )
+}
+
+#[cfg(windows)]
 enum InputPath {
+    /// Zero-copy direct BGRA from `capture_win`'s 2-slot `copy_ring` (already detached from DXGI).
+    BgraDirect { size: (u32, u32) },
+    /// Fallback BGRA 4-slot ring if `CreateSurfaceFromDX11Native` rejects `copy_ring` directly.
+    BgraRing(D3dBgraRing),
+    /// `ID3D11VideoProcessor` BGRA -> NV12 conversion / scaling path.
     Nv12(D3dNv12Ring),
-    Bgra(D3dBgraRing),
 }
 
 #[cfg(windows)]
 impl InputPath {
     fn format_label(&self) -> &'static str {
         match self {
+            InputPath::BgraDirect { .. } => "bgra-direct",
+            InputPath::BgraRing(_) => "bgra-ring",
             InputPath::Nv12(_) => "nv12",
-            InputPath::Bgra(_) => "bgra",
         }
     }
 
     fn needs_crop(&self) -> bool {
         match self {
             InputPath::Nv12(vp) => vp.tex_size != vp.out_size,
-            InputPath::Bgra(_) => false,
+            InputPath::BgraDirect { .. } | InputPath::BgraRing(_) => false,
         }
     }
 
@@ -652,13 +666,16 @@ impl InputPath {
         fps: u32,
     ) -> Result<ID3D11Texture2D> {
         match self {
-            InputPath::Nv12(vp) => {
-                if vp.in_size != (in_w, in_h) {
-                    *vp = D3dNv12Ring::new(&vp.device, (in_w, in_h), vp.out_size, fps)?;
+            InputPath::BgraDirect { size } => {
+                if *size != (in_w, in_h) {
+                    return Err(HostError::Encoder(format!(
+                        "amf: BGRA-direct input size changed from {}x{} to {}x{}",
+                        size.0, size.1, in_w, in_h
+                    )));
                 }
-                vp.convert(src)
+                Ok(src.clone())
             }
-            InputPath::Bgra(bgra) => {
+            InputPath::BgraRing(bgra) => {
                 if bgra.size != (in_w, in_h) {
                     return Err(HostError::Encoder(format!(
                         "amf: BGRA input size changed from {}x{} to {}x{}",
@@ -666,6 +683,12 @@ impl InputPath {
                     )));
                 }
                 Ok(bgra.copy_from(src))
+            }
+            InputPath::Nv12(vp) => {
+                if vp.in_size != (in_w, in_h) {
+                    *vp = D3dNv12Ring::new(&vp.device, (in_w, in_h), vp.out_size, fps)?;
+                }
+                vp.convert(src)
             }
         }
     }
@@ -745,17 +768,47 @@ impl AmfEncoder {
         }
 
         // Build and validate the GPU input surface path before initializing the encoder component.
-        let (input, surface_fmt) =
-            Self::setup_input_path(&context, &device, sample_tex, (sample.width, sample.height), &cfg)?;
+        let (mut input, mut surface_fmt) = Self::setup_input_path(
+            &context,
+            &device,
+            sample_tex,
+            (sample.width, sample.height),
+            codec,
+            &cfg,
+        )?;
 
         let comp_id = match codec {
             AmfCodec::Hevc => AMF_COMPONENT_HEVC,
             AmfCodec::H264 => AMF_COMPONENT_AVC,
         };
-        let encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
+        let mut encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
 
         Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
-        encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32)?;
+        if let Err(init_err) = encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32) {
+            if surface_fmt == AMF_SURFACE_BGRA {
+                log(
+                    crate::control::Level::Warn,
+                    &format!(
+                        "amf: encoder.init(AMF_SURFACE_BGRA) rejected ({init_err}); falling back to NV12 VideoProcessor"
+                    ),
+                );
+                drop(encoder);
+                let nv12 = Self::setup_nv12_path(
+                    &context,
+                    &device,
+                    sample_tex,
+                    (sample.width, sample.height),
+                    &cfg,
+                )?;
+                input = InputPath::Nv12(nv12);
+                surface_fmt = AMF_SURFACE_NV12;
+                encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
+                Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
+                encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32)?;
+            } else {
+                return Err(init_err);
+            }
+        }
 
         let enc = Self {
             encoder,
@@ -775,24 +828,62 @@ impl AmfEncoder {
         Ok(enc)
     }
 
-    fn setup_input_path(
+    fn setup_nv12_path(
         context: &AmfContextHandle,
         device: &ID3D11Device,
         sample_tex: &ID3D11Texture2D,
         in_size: (u32, u32),
         cfg: &EncoderConfig,
+    ) -> Result<D3dNv12Ring> {
+        let out_size = (cfg.width, cfg.height);
+        let mut ring = D3dNv12Ring::new(device, in_size, out_size, cfg.fps)?;
+        let first = ring.convert(sample_tex)?;
+        let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
+        drop(test_surf);
+        Ok(ring)
+    }
+
+    fn setup_input_path(
+        context: &AmfContextHandle,
+        device: &ID3D11Device,
+        sample_tex: &ID3D11Texture2D,
+        in_size: (u32, u32),
+        codec: AmfCodec,
+        cfg: &EncoderConfig,
     ) -> Result<(InputPath, AMF_SURFACE_FORMAT)> {
         let out_size = (cfg.width, cfg.height);
-        let nv12_attempt = (|| -> Result<D3dNv12Ring> {
-            let mut ring = D3dNv12Ring::new(device, in_size, out_size, cfg.fps)?;
-            let first = ring.convert(sample_tex)?;
-            let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
-            drop(test_surf);
-            Ok(ring)
-        })();
+        // Same-size 8-bit SDR HEVC: feed BGRA directly into VCN 4 ASIC (skips VideoProcessorBlt
+        // on GFX queue and skips the redundant CopyResource).
+        if codec == AmfCodec::Hevc && in_size == out_size && is_8bit_sdr_bgra(sample_tex) {
+            match context.create_surface_from_dx11_native(sample_tex.as_raw()) {
+                Ok(test_surf) => {
+                    drop(test_surf);
+                    return Ok((InputPath::BgraDirect { size: out_size }, AMF_SURFACE_BGRA));
+                }
+                Err(direct_err) => {
+                    log(
+                        crate::control::Level::Warn,
+                        &format!(
+                            "amf: direct BGRA wrap from copy_ring failed ({direct_err}); trying BGRA ring"
+                        ),
+                    );
+                    if let Ok(mut bgra) = D3dBgraRing::new(device, out_size) {
+                        let first = bgra.copy_from(sample_tex);
+                        if let Ok(test_surf) = context.create_surface_from_dx11_native(first.as_raw()) {
+                            drop(test_surf);
+                            return Ok((InputPath::BgraRing(bgra), AMF_SURFACE_BGRA));
+                        }
+                    }
+                    log(
+                        crate::control::Level::Warn,
+                        "amf: BGRA ring path failed; falling back to NV12 VideoProcessor",
+                    );
+                }
+            }
+        }
 
-        match nv12_attempt {
-            Ok(ring) => return Ok((InputPath::Nv12(ring), AMF_SURFACE_NV12)),
+        match Self::setup_nv12_path(context, device, sample_tex, in_size, cfg) {
+            Ok(ring) => Ok((InputPath::Nv12(ring), AMF_SURFACE_NV12)),
             Err(nv12_err) => {
                 if in_size != out_size {
                     return Err(nv12_err);
@@ -805,7 +896,7 @@ impl AmfEncoder {
                 let first = bgra.copy_from(sample_tex);
                 let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
                 drop(test_surf);
-                Ok((InputPath::Bgra(bgra), AMF_SURFACE_BGRA))
+                Ok((InputPath::BgraRing(bgra), AMF_SURFACE_BGRA))
             }
         }
     }
@@ -855,9 +946,27 @@ impl AmfEncoder {
                 }
                 set_opt(HEVC_LOW_LATENCY_MODE, AMFVariantStruct::from_bool(true));
                 set_opt(HEVC_QUALITY_PRESET, AMFVariantStruct::from_i64(HEVC_QUALITY_PRESET_SPEED));
-                set_req(HEVC_RATE_CONTROL_METHOD, AMFVariantStruct::from_i64(HEVC_RC_CBR))?;
+                let rc_method = if cfg.reliable_link {
+                    HEVC_RC_PEAK_CONSTRAINED_VBR
+                } else {
+                    HEVC_RC_LATENCY_CONSTRAINED_VBR
+                };
+                let hevc_peak_bps = if cfg.reliable_link {
+                    (target_bps * 5 / 4).min(200_000_000)
+                } else {
+                    peak_bps
+                };
+                if encoder.set_property(HEVC_RATE_CONTROL_METHOD, AMFVariantStruct::from_i64(rc_method))
+                    != AMF_OK
+                {
+                    log(
+                        crate::control::Level::Warn,
+                        "amf: HEVC VBR rate control rejected; falling back to CBR",
+                    );
+                    set_req(HEVC_RATE_CONTROL_METHOD, AMFVariantStruct::from_i64(HEVC_RC_CBR))?;
+                }
                 set_req(HEVC_TARGET_BITRATE, AMFVariantStruct::from_i64(target_bps))?;
-                set_opt(HEVC_PEAK_BITRATE, AMFVariantStruct::from_i64(peak_bps));
+                set_opt(HEVC_PEAK_BITRATE, AMFVariantStruct::from_i64(hevc_peak_bps));
                 set_opt(HEVC_VBV_BUFFER_SIZE, AMFVariantStruct::from_i64(vbv_bits));
                 set_opt(HEVC_MAX_AU_SIZE, AMFVariantStruct::from_i64(max_au_bits));
                 set_req(HEVC_FRAME_RATE, AMFVariantStruct::from_rate(fps, 1))?;
@@ -878,8 +987,16 @@ impl AmfEncoder {
                 set_opt(HEVC_PRE_ANALYSIS_ENABLE, AMFVariantStruct::from_bool(false));
                 set_opt(HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, AMFVariantStruct::from_bool(false));
                 set_opt(HEVC_ENABLE_VBAQ, AMFVariantStruct::from_bool(false));
+                set_opt(HEVC_MIN_QP_I, AMFVariantStruct::from_i64(14));
+                set_opt(HEVC_MAX_QP_I, AMFVariantStruct::from_i64(36));
+                set_opt(HEVC_MIN_QP_P, AMFVariantStruct::from_i64(14));
+                set_opt(HEVC_MAX_QP_P, AMFVariantStruct::from_i64(38));
                 set_opt(HEVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(QUERY_TIMEOUT_MS));
-                if surface_fmt == AMF_SURFACE_NV12 {
+                if surface_fmt == AMF_SURFACE_BGRA {
+                    set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_FULL));
+                    set_opt(HEVC_INPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709));
+                    set_opt(HEVC_OUTPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709));
+                } else if surface_fmt == AMF_SURFACE_NV12 {
                     set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_STUDIO));
                 }
             }
@@ -1045,9 +1162,14 @@ impl AmfEncoder {
         let r_target = self
             .encoder
             .set_property(k_target, AMFVariantStruct::from_i64(target_bps));
+        let peak_bps = if self.codec == AmfCodec::Hevc && self.cfg.reliable_link {
+            (target_bps * 5 / 4).min(200_000_000)
+        } else {
+            target_bps
+        };
         let _ = self
             .encoder
-            .set_property(k_peak, AMFVariantStruct::from_i64(target_bps));
+            .set_property(k_peak, AMFVariantStruct::from_i64(peak_bps));
         let _ = self
             .encoder
             .set_property(k_vbv, AMFVariantStruct::from_i64(vbv_bits));
@@ -1068,8 +1190,13 @@ impl AmfEncoder {
 
     /// Human-readable encoder summary for logs and diagnostics.
     pub fn describe(&self) -> String {
+        let rc = match (self.codec, self.cfg.reliable_link) {
+            (AmfCodec::Hevc, true) => "pc-vbr",
+            (AmfCodec::Hevc, false) => "lc-vbr",
+            (AmfCodec::H264, _) => "cbr",
+        };
         format!(
-            "amfrt64.dll {}, dx11 {}, {}x{}@{} {} kbps",
+            "amfrt64.dll {}, dx11 {}, {rc}, {}x{}@{} {} kbps",
             self.runtime_version,
             self.input.format_label(),
             self.cfg.width,

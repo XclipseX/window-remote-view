@@ -5,6 +5,7 @@ import android.os.Build
 import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
+import java.lang.ref.WeakReference
 
 // UNBUILT: chưa biên dịch.
 
@@ -12,29 +13,35 @@ import android.view.WindowManager
 object DisplayLock {
     private const val TAG = "RvDisplayLock"
 
-    /** Surface.setFrameRate(fps, FIXED_SOURCE, CHANGE_FRAME_RATE_ALWAYS). */
+    private var lastSurfaceRef: WeakReference<Surface>? = null
+    private var lastAppliedFps: Float = -1f
+
+    /**
+     * Gọi `Surface.setFrameRate(fps, FIXED_SOURCE, CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)` (API 31+)
+     * một lần duy nhất cho mỗi Surface hoặc khi FPS nguồn thực sự đổi — tránh lặp `setFrameRate`
+     * hay dùng `CHANGE_FRAME_RATE_ALWAYS` gây chuyển mode LTPO làm giật/rớt khung hình.
+     */
+    @Synchronized
     fun applyFrameRate(surface: Surface, fps: Float) {
-        if (!surface.isValid) return
+        if (!surface.isValid || fps <= 0f) return
+        if (lastSurfaceRef?.get() === surface && lastAppliedFps == fps) return
         try {
             when {
                 Build.VERSION.SDK_INT >= 31 -> surface.setFrameRate(
                     fps,
                     Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
                 )
                 Build.VERSION.SDK_INT >= 30 -> surface.setFrameRate(
                     fps,
                     Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                 )
             }
+            lastSurfaceRef = WeakReference(surface)
+            lastAppliedFps = fps
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "setFrameRate($fps) bị từ chối: $e")
         }
-    }
-
-    /** Màn hình Windows đứng yên: hạ nhịp xuống 60 Hz (tránh giật khi LTPO tăng tốc từ 10 Hz lên 120 Hz). */
-    fun setIdle(surface: Surface, idle: Boolean, fps: Float) {
-        applyFrameRate(surface, if (idle) minOf(fps, 60f) else fps)
     }
 
     /**

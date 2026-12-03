@@ -501,8 +501,12 @@ class SessionController(
         currentQuality = q
         if (f > 0) {
             val maxHz = DisplayCaps.nativeDisplay(activity).refreshHz
-            effectiveFps = if (maxHz > 0) minOf(f, maxHz) else f
-            surface?.let { DisplayLock.applyFrameRate(it, effectiveFps.toFloat()) }
+            val nextFps = if (maxHz > 0) minOf(f, maxHz) else f
+            val fpsChanged = nextFps != effectiveFps
+            effectiveFps = nextFps
+            if (fpsChanged) {
+                surface?.let { DisplayLock.applyFrameRate(it, effectiveFps.toFloat()) }
+            }
             adpf?.updateTarget(effectiveFps)
         }
         if (NativeBridge.available && h != 0L) {

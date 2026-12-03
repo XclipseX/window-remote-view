@@ -256,6 +256,7 @@ impl Client {
                         .unwrap_or_else(|| client_static[..6].iter().map(|b| format!("{b:02x}")).collect::<String>());
                     if self.link == "lan" {
                         *ctx.sh.lan_peer_name.lock().unwrap() = Some(("Thiết bị Wi-Fi".to_string(), peer.clone()));
+                        ctx.sh.reliable_link.store(false, Ordering::Relaxed);
                         ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     }
                     info!("both: client {} đã kết nối ({peer})", self.link);
@@ -727,6 +728,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             }
             lan = None;
             *ctx.sh.lan_peer_name.lock().unwrap() = None;
+            ctx.sh.reliable_link.store(true, Ordering::Relaxed);
             ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
             sync_needed = true;
         }
