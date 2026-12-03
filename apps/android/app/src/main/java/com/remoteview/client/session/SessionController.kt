@@ -291,22 +291,45 @@ class SessionController(
         val l = link
         val aoa = l as? AccessoryLink
         val lan = lanTarget
+        val h = nativeHandle
+        var bi = l?.bytesIn ?: 0L
+        var bo = l?.bytesOut ?: 0L
+        var di = l?.datagramsIn ?: 0L
+        var do_ = l?.datagramsOut ?: 0L
+        var err = dbgLastError
+        if (l == null && lan != null && NativeBridge.available && h != 0L) {
+            val raw = runCatching { NativeBridge.nativeGetLanStats(h) }.getOrNull().orEmpty()
+            val bar = raw.indexOf('|')
+            if (bar > 0) {
+                val nums = raw.substring(0, bar).split(' ')
+                if (nums.size >= 4) {
+                    bi = nums[0].toLongOrNull() ?: bi
+                    bo = nums[1].toLongOrNull() ?: bo
+                    di = nums[2].toLongOrNull() ?: di
+                    do_ = nums[3].toLongOrNull() ?: do_
+                }
+                val sockErr = raw.substring(bar + 1)
+                if (sockErr.isNotEmpty() && err.isEmpty()) {
+                    err = sockErr
+                }
+            }
+        }
         return DebugSnapshot(
             linkType = l?.name ?: lan?.let { "LAN ($it)" } ?: "-",
-            linkOpen = l?.isOpen == true || (lan != null && nativeHandle != 0L),
+            linkOpen = l?.isOpen == true || (lan != null && h != 0L),
             aoaOpened = if (aoa == null) "-" else if (aoa.fdOpened) "có" else if (aoa.permissionGranted) "đang mở" else "chờ quyền",
-            bytesIn = l?.bytesIn ?: 0,
-            bytesOut = l?.bytesOut ?: 0,
-            datagramsIn = l?.datagramsIn ?: 0,
-            datagramsOut = l?.datagramsOut ?: 0,
+            bytesIn = bi,
+            bytesOut = bo,
+            datagramsIn = di,
+            datagramsOut = do_,
             handshake = dbgHandshake,
             nativeState = dbgState,
             nativeMessage = dbgMessage,
-            nativeHandle = nativeHandle,
+            nativeHandle = h,
             decoderName = decoder?.info?.codecName ?: "-",
             framesSubmitted = dbgFramesSubmitted.get(),
             framesDecoded = decoder?.framesOut?.get() ?: 0,
-            lastError = dbgLastError,
+            lastError = err,
             establishedAtMs = dbgEstablishedAt,
             rttMs = rttMs,
             decodeMs = decoder?.avgDecodeMs ?: 0f,

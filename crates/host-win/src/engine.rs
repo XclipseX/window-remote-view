@@ -431,6 +431,52 @@ impl Transport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanPeerDecision {
+    Accept,
+    AcceptNewPeer,
+    DropWrongPeer,
+    DropUnestablishedNonMsg1,
+}
+
+/// True when `buf` is a Noise handshake `msg1` packet (`[0xA5, 1, session_id(4B), ...]`).
+fn is_handshake_msg1(buf: &[u8]) -> bool {
+    buf.len() >= 6 && buf[0] == 0xA5 && buf[1] == 1
+}
+
+/// Decides whether an incoming LAN UDP datagram from `from` should be accepted and whether
+/// `active_peer` should be updated:
+/// - When `established == true`: strictly accept only the active peer.
+/// - When `established == false`: a valid `msg1` may replace a stale/dead peer (new ephemeral
+///   client port on retry), while non-`msg1` packets never lock an empty peer slot.
+fn decide_lan_peer(
+    active_peer: &mut Option<SocketAddr>,
+    established: bool,
+    from: SocketAddr,
+    buf: &[u8],
+) -> LanPeerDecision {
+    if established {
+        return match *active_peer {
+            Some(cur) if cur == from => LanPeerDecision::Accept,
+            _ => LanPeerDecision::DropWrongPeer,
+        };
+    }
+    if is_handshake_msg1(buf) {
+        let changed = *active_peer != Some(from);
+        *active_peer = Some(from);
+        return if changed {
+            LanPeerDecision::AcceptNewPeer
+        } else {
+            LanPeerDecision::Accept
+        };
+    }
+    match *active_peer {
+        Some(cur) if cur == from => LanPeerDecision::Accept,
+        Some(_) => LanPeerDecision::DropWrongPeer,
+        None => LanPeerDecision::DropUnestablishedNonMsg1,
+    }
+}
+
 fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanHandle, String> {
     let (tx, rx) = mpsc::sync_channel(512);
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -481,6 +527,9 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                     });
 
                     let mut buf = vec![0u8; 65536]; // control packets (cursor, Android logs) can exceed one MTU
+                    let mut logged_first_rx = false;
+                    let mut last_rx_log: Option<Instant> = None;
+                    let mut last_drop_log: Option<Instant> = None;
                     loop {
                         let (n, from) = tokio::select! {
                             r = sock.recv_from(&mut buf) => match r {
@@ -500,17 +549,35 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                         {
                             continue;
                         }
-                        // Guard SharedPeer: once a peer starts a handshake or establishes a session,
-                        // do not let stray UDP packets from another endpoint overwrite the active peer.
-                        {
-                            let mut guard = peer.lock().unwrap();
-                            let _ = est_reader.load(Ordering::Relaxed);
-                            if let Some(active_peer) = *guard {
-                                if active_peer != from {
-                                    continue;
+                        let is_est = est_reader.load(Ordering::Relaxed);
+                        let (decision, cur_peer) = {
+                            let mut guard = peer.lock().unwrap_or_else(|e| e.into_inner());
+                            let d = decide_lan_peer(&mut guard, is_est, from, &buf[..n]);
+                            (d, *guard)
+                        };
+                        match decision {
+                            LanPeerDecision::AcceptNewPeer => {
+                                if !logged_first_rx || last_rx_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                                    logged_first_rx = true;
+                                    last_rx_log = Some(Instant::now());
+                                    info!("LAN: rx handshake msg1 from {from} ({n}B, active_peer updated)");
                                 }
-                            } else {
-                                *guard = Some(from);
+                            }
+                            LanPeerDecision::Accept => {
+                                if !logged_first_rx {
+                                    logged_first_rx = true;
+                                    last_rx_log = Some(Instant::now());
+                                    info!("LAN: rx first packet from {from} ({n}B)");
+                                }
+                            }
+                            LanPeerDecision::DropWrongPeer | LanPeerDecision::DropUnestablishedNonMsg1 => {
+                                if last_drop_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                                    last_drop_log = Some(Instant::now());
+                                    warn!(
+                                        "LAN: dropped packet from {from} ({n}B, established={is_est}, active_peer={cur_peer:?}, reason={decision:?})"
+                                    );
+                                }
+                                continue;
                             }
                         }
                         if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(buf[..n].to_vec()) {
@@ -1140,6 +1207,7 @@ fn session_monitor_thread(
 ) {
     let mut awake = false;
     let mut last_nudge = Instant::now();
+    let mut last_heartbeat = Instant::now();
     // SYSTEM: this is the one thread that logs "desktop: Default -> Winlogon"; it also follows
     // the input desktop so the idle nudge below reaches it.
     let mut follower = crate::session_state::DesktopFollower::new("monitor", Duration::from_millis(250), true);
@@ -1147,6 +1215,10 @@ fn session_monitor_thread(
     let mut prev_desktop: Option<String> = None;
     let mut pending_vdd_reapply: Option<Instant> = None;
     while !sh.stop.load(Ordering::Relaxed) {
+        if control::json_mode() && last_heartbeat.elapsed() >= Duration::from_secs(4) {
+            last_heartbeat = Instant::now();
+            control::emit(&serde_json::json!({"event": "heartbeat"}));
+        }
         if follower.poll() {
             let now_name = follower.current_name().map(str::to_string);
             let left_locked = prev_desktop
@@ -2598,10 +2670,16 @@ mod tests {
         assert!(lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(80)).is_err());
         assert_eq!(*lan.peer.lock().unwrap(), None);
 
-        // 2. Normal packet from client A sets SharedPeer and is delivered.
-        client_a.send_to(b"hello-a", bind_addr).unwrap();
+        // 1b. Non-handshake packet before established must be dropped and not lock SharedPeer.
+        client_b.send_to(b"stray-pre-hs", bind_addr).unwrap();
+        assert!(lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(80)).is_err());
+        assert_eq!(*lan.peer.lock().unwrap(), None);
+
+        // 2. Valid msg1 packet from client A sets SharedPeer and is delivered.
+        let msg1_a = [0xA5, 1, 0, 0, 0, 1, b'h', b'i'];
+        client_a.send_to(&msg1_a, bind_addr).unwrap();
         let pkt = lan.rx.lock().unwrap().recv_timeout(Duration::from_millis(200)).unwrap();
-        assert_eq!(pkt, b"hello-a");
+        assert_eq!(pkt, msg1_a);
         assert_eq!(*lan.peer.lock().unwrap(), Some(addr_a));
 
         // 3. Once established, stray packet from client B must NOT overwrite SharedPeer or be delivered.
@@ -2616,5 +2694,32 @@ mod tests {
         assert_eq!(pkt2, b"data-a");
 
         sh.stop.store(true, Ordering::SeqCst);
+    }
+    #[test]
+    fn lan_peer_decision_handles_retry_and_stray_packets() {
+        let p1: SocketAddr = "10.0.0.2:50001".parse().unwrap();
+        let p2: SocketAddr = "10.0.0.2:50002".parse().unwrap();
+        let msg1 = [0xA5, 1, 0, 0, 0, 1, 9, 9];
+        let msg3 = [0xA5, 3, 0, 0, 0, 1, 9, 9];
+        let stray = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+
+        let mut active = None;
+        // Stray non-msg1 must NOT lock active_peer.
+        assert_eq!(decide_lan_peer(&mut active, false, p1, &stray), LanPeerDecision::DropUnestablishedNonMsg1);
+        assert_eq!(active, None);
+
+        // Valid msg1 from p1 sets active_peer.
+        assert_eq!(decide_lan_peer(&mut active, false, p1, &msg1), LanPeerDecision::AcceptNewPeer);
+        assert_eq!(active, Some(p1));
+        assert_eq!(decide_lan_peer(&mut active, false, p1, &msg3), LanPeerDecision::Accept);
+
+        // Client retries with new ephemeral port p2 while !established: msg1 replaces stale peer.
+        assert_eq!(decide_lan_peer(&mut active, false, p2, &msg1), LanPeerDecision::AcceptNewPeer);
+        assert_eq!(active, Some(p2));
+
+        // Once established, packets from p1 (even msg1) are dropped.
+        assert_eq!(decide_lan_peer(&mut active, true, p1, &msg1), LanPeerDecision::DropWrongPeer);
+        assert_eq!(active, Some(p2));
+        assert_eq!(decide_lan_peer(&mut active, true, p2, &stray), LanPeerDecision::Accept);
     }
 }

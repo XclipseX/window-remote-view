@@ -317,13 +317,27 @@ impl App {
             // Cài driver màn hình ảo + dịch vụ RemoteView (xem/điều khiển cả màn hình khóa) ngay lần
             // đầu mở app: một hộp thoại UAC, không cần bấm nút. Thiếu dịch vụ (driver đã có) vẫn chạy một lần.
             if cfg!(windows) {
+                crate::service::record_gui_started();
                 app.vdd_launch_reset();
+                let pf = crate::service::preflight_check();
+                app.log(
+                    LogLevel::Info,
+                    format!("preflight: {} uac_setup={}", pf.summary(), pf.needs_uac_setup()),
+                );
+                if app.svc_present && !app.svc_needs_refresh && !pf.service_running {
+                    app.log(
+                        LogLevel::Warn,
+                        "preflight: dịch vụ RemoteViewSvc đã cài nhưng chưa chạy (có thể bấm 'Cài lại dịch vụ' để khởi động lại).".into(),
+                    );
+                }
             }
             if cfg!(windows) && app.svc_present && !app.svc_needs_refresh {
-                // Service ready: IT reinstalls the driver as SYSTEM (op sent on the first status
-                // event, see `handle_event`) and self-updates. No UAC.
-                app.svc_reinstall_pending = true;
-                app.log(LogLevel::Info, "vdd: dịch vụ sẽ cài lại driver màn hình ảo (quyền SYSTEM, không UAC)".into());
+                // Only ask the SYSTEM service to reinstall SudoVDA when health check actually
+                // reported an unhealthy/missing driver — never interrupt a healthy live worker.
+                if app.vdd_needs_install {
+                    app.svc_reinstall_pending = true;
+                    app.log(LogLevel::Info, "vdd: dịch vụ sẽ cài lại driver màn hình ảo (quyền SYSTEM, không UAC)".into());
+                }
             } else if cfg!(windows) && !app.cfg.vdd_auto_declined {
                 // First run (no service yet) or legacy service location: one UAC, installs driver
                 // (when bundled) + service into Program Files. After that everything is UAC-free.
@@ -1863,6 +1877,7 @@ impl eframe::App for App {
             }
         }
         if self.really_quit {
+            crate::service::mark_gui_user_quit();
             self.host = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

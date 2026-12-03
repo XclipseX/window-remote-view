@@ -665,6 +665,7 @@ pub fn spawn_install(
             }
         };
         stage("Đang khởi động lại…");
+        crate::service::mark_gui_updating();
         let minimized = std::env::args().any(|a| a == "--minimized");
         if let Err(e) = relaunch(&exe, minimized) {
             let _ = tx.send(UpdateMsg::Failed(format!("không mở lại được: {e}")));

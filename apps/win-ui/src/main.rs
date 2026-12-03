@@ -64,6 +64,9 @@ fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--demo");
     // Written by the "Tự chạy cùng Windows" registry entry: start minimized and share right away.
     let minimized = std::env::args().any(|a| a == "--minimized");
+    if !demo {
+        spawn_ui_hang_watchdog();
+    }
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_title("RemoteView")
         .with_inner_size([980.0, 680.0])
@@ -80,6 +83,90 @@ fn main() -> eframe::Result {
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo, minimized, just_updated)))),
     )
 }
+
+/// Runs inside the user desktop session (bypassing Session 0 Isolation) to verify that
+/// RemoteView's main Win32 message loop responds to `WM_NULL` even when minimized to tray.
+/// If the UI thread hangs for two consecutive checks (~8s), the process exits so `RemoteViewSvc`
+/// relaunches a clean `--minimized` GUI.
+#[cfg(windows)]
+fn spawn_ui_hang_watchdog() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+    };
+
+    std::thread::Builder::new()
+        .name("rv-ui-watchdog".into())
+        .spawn(|| {
+            struct FindCtx {
+                pid: u32,
+                hwnd: Option<HWND>,
+            }
+            unsafe extern "system" fn find_main_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+                let ctx = &mut *(lparam.0 as *mut FindCtx);
+                let mut wpid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+                if wpid == ctx.pid {
+                    let mut buf = [0u16; 64];
+                    let len = GetWindowTextW(hwnd, &mut buf);
+                    if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "RemoteView" {
+                        ctx.hwnd = Some(hwnd);
+                        return windows::core::BOOL(0);
+                    }
+                }
+                windows::core::BOOL(1)
+            }
+
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let pid = unsafe { GetCurrentProcessId() };
+            let mut hung_streak = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                let mut ctx = FindCtx { pid, hwnd: None };
+                let _ = unsafe {
+                    EnumWindows(Some(find_main_cb), LPARAM(&mut ctx as *mut FindCtx as isize))
+                };
+                let Some(hwnd) = ctx.hwnd else {
+                    hung_streak = 0;
+                    continue;
+                };
+                let mut _res = 0usize;
+                let probe = unsafe {
+                    SendMessageTimeoutW(
+                        hwnd,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        3_000,
+                        Some(&mut _res),
+                    )
+                };
+                let hung = probe.0 == 0 || unsafe { IsHungAppWindow(hwnd).as_bool() };
+                if hung {
+                    hung_streak += 1;
+                    if hung_streak >= 2 {
+                        rv_host_win::logfile::write_line(
+                            "error",
+                            "ui-watchdog: main RemoteView window unresponsive for ~8s; terminating for service relaunch",
+                        );
+                        unsafe {
+                            let _ = TerminateProcess(GetCurrentProcess(), 1);
+                        }
+                        break;
+                    }
+                } else {
+                    hung_streak = 0;
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+fn spawn_ui_hang_watchdog() {}
 
 #[cfg(windows)]
 struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);

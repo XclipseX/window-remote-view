@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -58,21 +58,72 @@ pub fn parse_target(raw: &str) -> Result<SocketAddr, String> {
     Err(format!("invalid LAN target `{s}` (expected ip or ip:port)"))
 }
 
+/// Live UDP socket traffic & error counters shared between `UdpLinkIo`, `rv-udp-recv`, and JNI.
+#[derive(Default)]
+pub struct UdpStats {
+    pub bytes_in: AtomicU64,
+    pub bytes_out: AtomicU64,
+    pub dgrams_in: AtomicU64,
+    pub dgrams_out: AtomicU64,
+    pub last_error: Mutex<Option<String>>,
+}
+
+impl UdpStats {
+    pub fn record_error(&self, msg: String) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = Some(msg);
+        }
+    }
+
+    pub fn clear_error(&self) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = None;
+        }
+    }
+
+    /// Formats `"<bytesIn> <bytesOut> <dgramsIn> <dgramsOut>|<lastError>"` for the Android overlay.
+    pub fn format_wire(&self) -> String {
+        let bi = self.bytes_in.load(Ordering::Relaxed);
+        let bo = self.bytes_out.load(Ordering::Relaxed);
+        let di = self.dgrams_in.load(Ordering::Relaxed);
+        let do_ = self.dgrams_out.load(Ordering::Relaxed);
+        let err = self
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        format!("{bi} {bo} {di} {do_}|{err}")
+    }
+}
+
 /// `DatagramIo` sending over a connected `std::net::UdpSocket`.
 pub struct UdpLinkIo {
     sock: UdpSocket,
+    stats: Arc<UdpStats>,
 }
 
 impl UdpLinkIo {
     pub fn new(sock: UdpSocket) -> Self {
-        Self { sock }
+        Self::with_stats(sock, Arc::new(UdpStats::default()))
+    }
+
+    pub fn with_stats(sock: UdpSocket, stats: Arc<UdpStats>) -> Self {
+        Self { sock, stats }
     }
 }
 
 impl DatagramIo for UdpLinkIo {
     fn send(&mut self, buf: &[u8]) {
-        if let Err(e) = self.sock.send(buf) {
-            log::debug!("udp send failed: {e}");
+        match self.sock.send(buf) {
+            Ok(n) => {
+                self.stats.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+                self.stats.dgrams_out.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                self.stats.record_error(format!("udp send: {e}"));
+                log::debug!("udp send failed: {e}");
+            }
         }
     }
 }
@@ -80,6 +131,7 @@ impl DatagramIo for UdpLinkIo {
 /// Owns the background `"rv-udp-recv"` thread for a LAN session.
 pub struct UdpRecvGuard {
     stop: Arc<AtomicBool>,
+    stats: Arc<UdpStats>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -87,6 +139,11 @@ impl UdpRecvGuard {
     /// Signal the receiver thread to stop without blocking.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Live UDP packet/byte counters and last socket error for this LAN session.
+    pub fn stats(&self) -> &Arc<UdpStats> {
+        &self.stats
     }
 }
 
@@ -128,10 +185,12 @@ where
     let sock = bind_connected_udp(peer).map_err(|e| format!("udp connect {peer}: {e}"))?;
     let recv_sock = sock.try_clone().map_err(|e| format!("udp clone: {e}"))?;
 
-    let worker = worker::spawn(UdpLinkIo::new(sock), sink, cfg)?;
+    let stats = Arc::new(UdpStats::default());
+    let worker = worker::spawn(UdpLinkIo::with_stats(sock, Arc::clone(&stats)), sink, cfg)?;
     let tx = worker.sender();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
+    let recv_stats = Arc::clone(&stats);
 
     let join = std::thread::Builder::new()
         .name("rv-udp-recv".into())
@@ -141,6 +200,9 @@ where
                 match recv_sock.recv(&mut buf) {
                     Ok(0) => continue,
                     Ok(n) => {
+                        recv_stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                        recv_stats.dgrams_in.fetch_add(1, Ordering::Relaxed);
+                        recv_stats.clear_error();
                         if tx.send(Command::Datagram(buf[..n].to_vec())).is_err() {
                             break;
                         }
@@ -148,17 +210,23 @@ where
                     Err(e)
                         if matches!(
                             e.kind(),
-                            ErrorKind::WouldBlock
-                                | ErrorKind::TimedOut
-                                | ErrorKind::Interrupted
-                                | ErrorKind::ConnectionRefused
-                                | ErrorKind::ConnectionReset
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                         ) =>
                     {
                         continue;
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        recv_stats.record_error(format!("udp recv: {e}"));
+                        continue;
+                    }
                     Err(e) => {
                         if !stop_flag.load(Ordering::Relaxed) {
+                            recv_stats.record_error(format!("udp recv: {e}"));
                             log::warn!("rv-udp-recv exited on socket error: {e}");
                         }
                         break;
@@ -168,7 +236,7 @@ where
         })
         .map_err(|e| format!("spawn rv-udp-recv: {e}"))?;
 
-    Ok((worker, UdpRecvGuard { stop, join: Some(join) }))
+    Ok((worker, UdpRecvGuard { stop, stats, join: Some(join) }))
 }
 
 fn bind_discovery_socket(port: u16) -> io::Result<UdpSocket> {

@@ -76,6 +76,136 @@ pub fn bin_path_matches(configured: &str, exe: &std::path::Path) -> bool {
     trimmed.eq_ignore_ascii_case(&alt_quoted) || trimmed.eq_ignore_ascii_case(&alt_unquoted)
 }
 
+/// Snapshot of Windows system prerequisites checked at startup (GUI & service).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct PreflightStatus {
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub service_in_program_files: bool,
+    pub firewall_ok: bool,
+    pub vdd_ok: bool,
+    pub sas_policy_ok: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PreflightStatus {
+    /// True when initial elevated setup (1-time UAC) is needed to install/move the service.
+    pub fn needs_uac_setup(&self) -> bool {
+        !self.service_installed || !self.service_in_program_files
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "svc_installed={} svc_running={} svc_progfiles={} firewall_47800={} vdd={} sas_policy={}",
+            self.service_installed,
+            self.service_running,
+            self.service_in_program_files,
+            self.firewall_ok,
+            self.vdd_ok,
+            self.sas_policy_ok
+        )
+    }
+}
+
+/// Worker watchdog timeout: if `--host-worker` emits no stdout/heartbeat for this long while
+/// still running, the supervisor treats it as hung, kills its Job Object, and respawns it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WORKER_HANG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn worker_hung(elapsed_since_activity: std::time::Duration, timeout: std::time::Duration) -> bool {
+    elapsed_since_activity >= timeout
+}
+
+/// Pure decision helper for `gui_watchdog_loop`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_relaunch_gui(
+    has_console_user: bool,
+    update_in_progress: bool,
+    install_hold: bool,
+    user_quit: bool,
+    gui_running: bool,
+) -> bool {
+    has_console_user && !update_in_progress && !install_hold && !user_quit && !gui_running
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_state_dir() -> Option<std::path::PathBuf> {
+    rv_host_win::control::shared_data_dir().map(|d| d.join("gui"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_exe_record_path() -> Option<std::path::PathBuf> {
+    gui_state_dir().map(|d| d.join("gui_exe_path.txt"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_user_quit_path() -> Option<std::path::PathBuf> {
+    gui_state_dir().map(|d| d.join("gui_user_quit"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_updating_path() -> Option<std::path::PathBuf> {
+    gui_state_dir().map(|d| d.join("gui_updating"))
+}
+
+/// Called by the GUI on normal startup: clears quit/updating markers and records its real
+/// executable path (ignoring transient `.old` rename binaries) for `gui_watchdog_loop`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn record_gui_started() {
+    if let Some(q) = gui_user_quit_path() {
+        let _ = std::fs::remove_file(q);
+    }
+    if let Some(u) = gui_updating_path() {
+        let _ = std::fs::remove_file(u);
+    }
+    if let (Ok(exe), Some(p)) = (std::env::current_exe(), gui_exe_record_path()) {
+        let is_old = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains(".old"));
+        if !is_old {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(p, exe.to_string_lossy().as_bytes());
+        }
+    }
+}
+
+/// Marks a brief self-update grace window so `gui_watchdog_loop` does not race with
+/// the GUI's own `replace_self` + `relaunch`. Cleared on startup by `record_gui_started`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn mark_gui_updating() {
+    if let Some(u) = gui_updating_path() {
+        if let Some(parent) = u.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(u, b"1");
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_update_in_progress() -> bool {
+    let Some(u) = gui_updating_path() else { return false };
+    let Ok(meta) = std::fs::metadata(&u) else { return false };
+    let Ok(mtime) = meta.modified() else { return false };
+    mtime.elapsed().is_ok_and(|age| age < std::time::Duration::from_secs(25))
+}
+
+/// Called when the user explicitly selects "Thoát hoàn toàn" in the GUI/tray so the
+/// service's GUI watchdog respects the user's intent and does not relaunch it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn mark_gui_user_quit() {
+    if let Some(q) = gui_user_quit_path() {
+        if let Some(parent) = q.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(q, b"1");
+    }
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
@@ -118,6 +248,17 @@ mod stub {
     pub fn service_needs_repoint() -> bool {
         false
     }
+    #[allow(dead_code)]
+    pub fn preflight_check() -> super::PreflightStatus {
+        super::PreflightStatus {
+            service_installed: false,
+            service_running: false,
+            service_in_program_files: false,
+            firewall_ok: false,
+            vdd_ok: false,
+            sas_policy_ok: false,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -129,7 +270,7 @@ mod imp {
     use std::ffi::c_void;
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::windows::io::FromRawHandle;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::Arc;
     use std::thread;
@@ -141,7 +282,9 @@ mod imp {
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::Pipes::*;
-    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    use windows::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
     use windows::Win32::System::Services::*;
     use windows::Win32::System::Threading::*;
 
@@ -439,7 +582,10 @@ mod imp {
             }
         }
         report(SERVICE_START_PENDING, 0, 5_000);
+        ensure_gui_dir_acl();
         enable_software_sas();
+        ensure_firewall_rules();
+        log("info", &format!("preflight: {}", preflight_check().summary()));
         let accepted = SERVICE_ACCEPT_STOP
             | SERVICE_ACCEPT_SHUTDOWN
             | SERVICE_ACCEPT_SESSIONCHANGE
@@ -479,6 +625,8 @@ mod imp {
         // Detached on purpose: a long download must never delay service stop.
         let maint_daemon = daemon.clone();
         thread::spawn(move || maintenance_loop(maint_daemon));
+        let gui_daemon = daemon.clone();
+        thread::spawn(move || gui_watchdog_loop(gui_daemon));
         serve(daemon);
         STOP.store(true, Ordering::SeqCst);
         // Bounded so a wedged supervisor can never keep the service in STOP_PENDING (which would
@@ -688,7 +836,7 @@ mod imp {
                         }
                         thread::sleep(Duration::from_millis(150));
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
                     continue;
                 }
             };
@@ -714,6 +862,8 @@ mod imp {
                 g.cache.clear();
             }
 
+            let last_activity_ms = Arc::new(AtomicU64::new(mono_ms()));
+            let reader_activity = last_activity_ms.clone();
             let reader_daemon = daemon.clone();
             let reader = thread::spawn(move || {
                 let mut br = BufReader::new(stdout);
@@ -723,8 +873,17 @@ mod imp {
                     match br.read_until(b'\n', &mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
+                            reader_activity.store(mono_ms(), Ordering::Relaxed);
                             if let Ok(s) = std::str::from_utf8(&line) {
                                 let trimmed = s.trim();
+                                if trimmed.contains("\"heartbeat\"")
+                                    && serde_json::from_str::<serde_json::Value>(trimmed)
+                                        .ok()
+                                        .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|e| e == "heartbeat"))
+                                        == Some(true)
+                                {
+                                    continue;
+                                }
                                 if trimmed.contains("\"sas_req\"")
                                     && serde_json::from_str::<serde_json::Value>(trimmed)
                                         .ok()
@@ -796,6 +955,20 @@ mod imp {
                     log("info", &format!("stopping worker pid {} ({reason})", worker.pid));
                     break;
                 }
+                let idle_for = Duration::from_millis(
+                    mono_ms().saturating_sub(last_activity_ms.load(Ordering::Relaxed)),
+                );
+                if super::worker_hung(idle_for, super::WORKER_HANG_TIMEOUT) {
+                    log(
+                        "error",
+                        &format!(
+                            "watchdog: worker pid {} unresponsive for {}s (no heartbeat/stdout); killing and respawning",
+                            worker.pid,
+                            idle_for.as_secs()
+                        ),
+                    );
+                    break;
+                }
                 thread::sleep(Duration::from_millis(200));
             }
 
@@ -865,7 +1038,7 @@ mod imp {
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(8));
+                backoff = (backoff * 2).min(Duration::from_secs(5));
             }
         }
     }
@@ -1404,6 +1577,336 @@ mod imp {
         service_bin_matches_current_exe() == Some(false)
     }
 
+    fn mono_ms() -> u64 {
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn run_hidden(exe: &str, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new(exe)
+            .args(args)
+            .creation_flags(NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    }
+
+    fn ensure_gui_dir_acl() {
+        let Some(dir) = super::gui_state_dir() else { return };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log("warn", &format!("gui-state: cannot create {}: {e}", dir.display()));
+            return;
+        }
+        // Grant Authenticated Users (*S-1-5-11) Modify permission on %ProgramData%\RemoteView\gui
+        // so non-admin GUI sessions can always clear/set gui_user_quit and gui_exe_path.txt.
+        let dir_s = dir.to_string_lossy();
+        match run_hidden("icacls", &[&dir_s, "/grant", "*S-1-5-11:(OI)(CI)M", "/Q"]) {
+            Ok(st) if st.success() => {}
+            Ok(st) => log("warn", &format!("gui-state: icacls returned {st} on {dir_s}")),
+            Err(e) => log("warn", &format!("gui-state: icacls failed on {dir_s}: {e}")),
+        }
+    }
+
+    /// Checks Windows Defender Firewall rule registry storage directly (<0.5 ms, locale-independent)
+    /// verifying the rule is both `Active=TRUE` and `Action=Allow`; falls back to `netsh` if needed.
+    fn firewall_rule_active(name: &str) -> bool {
+        use winreg::{enums::*, RegKey};
+        const FW_RULES: &str =
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+        if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(FW_RULES, KEY_READ) {
+            let needle_name = format!("Name={name}");
+            let mut saw_any_entry = false;
+            for item in key.enum_values().flatten() {
+                saw_any_entry = true;
+                let s = String::from_utf8_lossy(&item.1.bytes);
+                if s.contains(&needle_name) && s.contains("Active=TRUE") && s.contains("Action=Allow") {
+                    return true;
+                }
+            }
+            if saw_any_entry {
+                return false;
+            }
+        }
+        let arg = format!("name={name}");
+        run_hidden("netsh", &["advfirewall", "firewall", "show", "rule", &arg])
+            .is_ok_and(|st| st.success())
+    }
+
+    /// True when both inbound and outbound UDP 47800 firewall rules are present and active.
+    pub fn firewall_rules_present() -> bool {
+        firewall_rule_active("RemoteView UDP 47800 In")
+            && firewall_rule_active("RemoteView UDP 47800 Out")
+    }
+
+    /// Idempotently creates Windows Defender Firewall rules allowing UDP port 47800 (inbound &
+    /// outbound) and `RemoteViewSvc.exe` across Domain, Private, and Public profiles so LAN/hotspot
+    /// connections succeed without manual firewall configuration.
+    fn ensure_firewall_rules() {
+        let port_rules: [(&str, &str); 2] = [
+            ("RemoteView UDP 47800 In", "in"),
+            ("RemoteView UDP 47800 Out", "out"),
+        ];
+        for (name, dir) in port_rules {
+            if firewall_rule_active(name) {
+                log("info", &format!("firewall: rule '{name}' active"));
+                continue;
+            }
+            let name_arg = format!("name={name}");
+            let dir_arg = format!("dir={dir}");
+            // Remove any stale/disabled rule with the same name before re-adding cleanly.
+            let _ = run_hidden("netsh", &["advfirewall", "firewall", "delete", "rule", &name_arg]);
+            match run_hidden(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &name_arg,
+                    &dir_arg,
+                    "action=allow",
+                    "protocol=UDP",
+                    "localport=47800",
+                    "profile=any",
+                    "enable=yes",
+                ],
+            ) {
+                Ok(st) if st.success() => log("info", &format!("firewall: added rule '{name}' (UDP 47800, profile=any)")),
+                Ok(st) => log("warn", &format!("firewall: failed to add rule '{name}' (exit={st})")),
+                Err(e) => log("warn", &format!("firewall: netsh error for '{name}': {e}")),
+            }
+        }
+        let svc_exe = super::service_exe_path();
+        let prog_rule = "RemoteView Service UDP";
+        if svc_exe.exists() && !firewall_rule_active(prog_rule) {
+            let name_arg = format!("name={prog_rule}");
+            let prog_arg = format!("program={}", svc_exe.to_string_lossy());
+            let _ = run_hidden("netsh", &["advfirewall", "firewall", "delete", "rule", &name_arg]);
+            match run_hidden(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &name_arg,
+                    "dir=in",
+                    "action=allow",
+                    "protocol=UDP",
+                    &prog_arg,
+                    "profile=any",
+                    "enable=yes",
+                ],
+            ) {
+                Ok(st) if st.success() => log("info", &format!("firewall: added program rule '{prog_rule}'")),
+                Ok(st) => log("warn", &format!("firewall: failed to add program rule '{prog_rule}' (exit={st})")),
+                Err(e) => log("warn", &format!("firewall: netsh error for '{prog_rule}': {e}")),
+            }
+        }
+    }
+
+    fn sas_policy_enabled() -> bool {
+        use winreg::{enums::*, RegKey};
+        const SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(SUBKEY, KEY_READ)
+            .ok()
+            .and_then(|k| k.get_value::<u32, _>("SoftwareSASGeneration").ok())
+            .is_some_and(|v| v & 1 != 0)
+    }
+
+    /// Read-only system preflight check (safe to run from both non-elevated GUI and SYSTEM service).
+    pub fn preflight_check() -> super::PreflightStatus {
+        let (service_installed, service_running) = match open_scm(SC_MANAGER_CONNECT)
+            .ok()
+            .and_then(|scm| open_service(&scm, SERVICE_QUERY_STATUS).ok())
+        {
+            Some(svc) => (true, state_of(&svc) == Some(SERVICE_RUNNING)),
+            None => (false, false),
+        };
+        let service_in_program_files = service_bin_matches_current_exe() == Some(true);
+        let firewall_ok = firewall_rules_present();
+        let vdd_ok = crate::driver::vdd_health_check().is_ok();
+        let sas_policy_ok = sas_policy_enabled();
+        super::PreflightStatus {
+            service_installed,
+            service_running,
+            service_in_program_files,
+            firewall_ok,
+            vdd_ok,
+            sas_policy_ok,
+        }
+    }
+
+    /// Finds PIDs of `RemoteView.exe` running inside `target_session`.
+    fn find_gui_pids_in_session(target_session: u32) -> Vec<u32> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut pids = Vec::new();
+        // SAFETY: ToolHelp32 snapshot & iteration; handle closed before returning.
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return pids;
+            };
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                    if exe_name.eq_ignore_ascii_case("RemoteView.exe") {
+                        let mut sess = 0u32;
+                        if ProcessIdToSessionId(pe.th32ProcessID, &mut sess).is_ok()
+                            && sess == target_session
+                        {
+                            pids.push(pe.th32ProcessID);
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        pids
+    }
+
+    fn spawn_gui_minimized(session: u32, gui_exe: &std::path::Path) -> Result<u32, String> {
+        let mut cmdw = wide(&format!("{} --minimized", quote_arg(&gui_exe.to_string_lossy())));
+        let mut desktop = wide(r"winsta0\default");
+        // SAFETY: Win32 token/env/process handles are closed on every exit path.
+        unsafe {
+            let mut user_tok = HANDLE::default();
+            WTSQueryUserToken(session, &mut user_tok)
+                .map_err(|e| format!("WTSQueryUserToken(session {session}): {e}"))?;
+            let mut primary = HANDLE::default();
+            let dup = DuplicateTokenEx(
+                user_tok,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            );
+            let _ = CloseHandle(user_tok);
+            dup.map_err(|e| format!("DuplicateTokenEx(gui): {e}"))?;
+
+            let mut env: *mut c_void = std::ptr::null_mut();
+            if CreateEnvironmentBlock(&mut env, Some(primary), false).is_err() {
+                env = std::ptr::null_mut();
+            }
+            let si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: PWSTR(desktop.as_mut_ptr()),
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+            let flags = if env.is_null() {
+                PROCESS_CREATION_FLAGS(0)
+            } else {
+                CREATE_UNICODE_ENVIRONMENT
+            };
+            let created = CreateProcessAsUserW(
+                Some(primary),
+                PCWSTR::null(),
+                Some(PWSTR(cmdw.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                if env.is_null() { None } else { Some(env as *const c_void) },
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            );
+            let _ = CloseHandle(primary);
+            if !env.is_null() {
+                let _ = DestroyEnvironmentBlock(env);
+            }
+            created.map_err(|e| format!("CreateProcessAsUserW(gui): {e}"))?;
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            Ok(pi.dwProcessId)
+        }
+    }
+
+    /// Watchdog for the main GUI (`RemoteView.exe`) inside the active logged-on console session:
+    /// relaunches minimized to tray if crashed, killed, or terminated by its in-session UI hang
+    /// watchdog (unless the user explicitly clicked Quit or a GUI self-update is in progress).
+    /// Also periodically re-verifies UDP 47800 firewall rules (Registry check <0.5 ms).
+    fn gui_watchdog_loop(daemon: Arc<std::sync::Mutex<DaemonState>>) {
+        let mut last_relaunch: Option<Instant> = None;
+        let mut last_fw_check = Instant::now();
+        while !STOP.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(4));
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            if last_fw_check.elapsed() >= Duration::from_secs(60) {
+                last_fw_check = Instant::now();
+                if !firewall_rules_present() {
+                    ensure_firewall_rules();
+                }
+            }
+            let session = unsafe { WTSGetActiveConsoleSessionId() };
+            if session == 0 || session == 0xFFFF_FFFF {
+                continue;
+            }
+            // Verify an interactive user is actually logged in (fails on Winlogon lock screen).
+            let has_console_user = unsafe {
+                let mut tok = HANDLE::default();
+                if WTSQueryUserToken(session, &mut tok).is_ok() {
+                    let _ = CloseHandle(tok);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !has_console_user {
+                continue;
+            }
+            let install_hold = daemon.lock().unwrap_or_else(|e| e.into_inner()).install_hold;
+            let update_busy = UPDATE_JOB.load(Ordering::SeqCst) || super::gui_update_in_progress();
+            let user_quit = super::gui_user_quit_path().is_some_and(|p| p.exists());
+            let gui_running = !find_gui_pids_in_session(session).is_empty();
+
+            if !super::should_relaunch_gui(has_console_user, update_busy, install_hold, user_quit, gui_running) {
+                continue;
+            }
+            if last_relaunch.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                continue;
+            }
+            let Some(gui_exe) = super::gui_exe_record_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| std::path::PathBuf::from(s.trim()))
+                .filter(|p| {
+                    p.exists()
+                        && !p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(".old"))
+                })
+            else {
+                continue;
+            };
+            last_relaunch = Some(Instant::now());
+            match spawn_gui_minimized(session, &gui_exe) {
+                Ok(pid) => log(
+                    "info",
+                    &format!("gui-watchdog: relaunched {} --minimized (pid {pid}, session {session})", gui_exe.display()),
+                ),
+                Err(e) => log("warn", &format!("gui-watchdog: relaunch failed: {e}")),
+            }
+        }
+    }
+
     /// Enables Windows Software SAS policy (`SoftwareSASGeneration = 1`) so `SendSAS(FALSE)`
     /// works for Ctrl+Alt+Del from the LocalSystem service. Non-fatal if policy is locked.
     fn enable_software_sas() {
@@ -1563,7 +2066,9 @@ mod imp {
                 let _ = ServiceBootConfig::default().save_to(&p);
             }
         }
+        ensure_gui_dir_acl();
         enable_software_sas();
+        ensure_firewall_rules();
         // SAFETY: valid handle, no start arguments.
         match unsafe { StartServiceW(svc.0, None) } {
             Ok(()) => {}
@@ -1655,5 +2160,39 @@ mod tests {
         let spaced = Path::new(r"C:\Program Files\RemoteView\RemoteView.exe");
         assert!(bin_path_matches(r#""C:\Program Files\RemoteView\RemoteView.exe" --service"#, spaced));
         assert!(!bin_path_matches(r#""C:\Old\RemoteView.exe" --service"#, spaced));
+    }
+
+    #[test]
+    fn preflight_and_watchdog_state_transitions() {
+        use super::{should_relaunch_gui, worker_hung, PreflightStatus, WORKER_HANG_TIMEOUT};
+        use std::time::Duration;
+
+        let ok = PreflightStatus {
+            service_installed: true,
+            service_running: true,
+            service_in_program_files: true,
+            firewall_ok: true,
+            vdd_ok: true,
+            sas_policy_ok: true,
+        };
+        assert!(!ok.needs_uac_setup());
+        assert!(ok.summary().contains("firewall_47800=true"));
+
+        let missing_svc = PreflightStatus { service_installed: false, ..ok.clone() };
+        assert!(missing_svc.needs_uac_setup());
+
+        let legacy_loc = PreflightStatus { service_in_program_files: false, ..ok };
+        assert!(legacy_loc.needs_uac_setup());
+
+        assert!(!worker_hung(Duration::from_secs(14), WORKER_HANG_TIMEOUT));
+        assert!(worker_hung(Duration::from_secs(15), WORKER_HANG_TIMEOUT));
+
+        // GUI watchdog: relaunch only when user logged in, not updating/holding, not user-quit, not running.
+        assert!(should_relaunch_gui(true, false, false, false, false));
+        assert!(!should_relaunch_gui(false, false, false, false, false)); // Winlogon
+        assert!(!should_relaunch_gui(true, true, false, false, false));  // updating
+        assert!(!should_relaunch_gui(true, false, true, false, false));  // install_hold
+        assert!(!should_relaunch_gui(true, false, false, true, false));  // explicit Quit
+        assert!(!should_relaunch_gui(true, false, false, false, true));  // already running
     }
 }

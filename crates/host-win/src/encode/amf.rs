@@ -994,8 +994,17 @@ impl AmfEncoder {
                 set_opt(HEVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(QUERY_TIMEOUT_MS));
                 if surface_fmt == AMF_SURFACE_BGRA {
                     set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_FULL));
-                    set_opt(HEVC_INPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709));
-                    set_opt(HEVC_OUTPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709));
+                    // Under ULTRA_LOW_LATENCY on AMF 1.5+, VCN derives BT.709 Full Range from
+                    // AMF_SURFACE_BGRA + HEVC_NOMINAL_RANGE_FULL and may return AMF_INVALID_ARG
+                    // for explicit In/OutColorProfile; apply best-effort without noisy warnings.
+                    let _ = encoder.set_property(
+                        HEVC_INPUT_COLOR_PROFILE,
+                        AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709),
+                    );
+                    let _ = encoder.set_property(
+                        HEVC_OUTPUT_COLOR_PROFILE,
+                        AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709),
+                    );
                 } else if surface_fmt == AMF_SURFACE_NV12 {
                     set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_STUDIO));
                 }

@@ -355,6 +355,22 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeConnectLink
     }
 }
 
+/// Returns `"<bytesIn> <bytesOut> <dgramsIn> <dgramsOut>|<lastError>"` for a LAN UDP session,
+/// or an empty string if `handle` is not an active LAN session.
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetLanStats<'l>(
+    env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+) -> jni::sys::jstring {
+    let text = lookup(handle)
+        .and_then(|e| e.udp_recv.as_ref().map(|g| g.stats().format_wire()))
+        .unwrap_or_default();
+    env.new_string(&text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeDisconnect<'l>(
     _env: JNIEnv<'l>,

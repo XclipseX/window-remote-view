@@ -72,6 +72,8 @@ object NativeBridge {
     // --- Phiên (handle là con trỏ/ID do Rust cấp) ---
     external fun nativeConnect(target: String, configJson: String): Long
     external fun nativeDisconnect(handle: Long)
+    /** Trả `"<bytesIn> <bytesOut> <dgramsIn> <dgramsOut>|<lastError>"` cho phiên LAN UDP (rỗng nếu không phải LAN). */
+    external fun nativeGetLanStats(handle: Long): String
     external fun nativePauseVideo(handle: Long, paused: Boolean)
     external fun nativeRequestKeyFrame(handle: Long)
     external fun nativeSetBitrate(handle: Long, kbps: Int)
