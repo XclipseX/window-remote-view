@@ -378,6 +378,9 @@ impl RawInjector {
         if points.is_empty() {
             return Ok(());
         }
+        if self.fallback_touch_id.is_some() {
+            return self.inject_touch_as_mouse(points);
+        }
         self.maybe_recreate_touch_dev();
         let Some(touch_dev) = self.touch_dev else {
             self.touch_warn("no synthetic touch device -> mouse fallback");
@@ -1160,6 +1163,9 @@ impl InputWorker {
                 return;
             }
         };
+        if is_system && !current_desktop.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("default")) {
+            raw.destroy_devices();
+        }
         let _ = ready_tx.send(Ok(()));
 
         let mut helper: Option<InputHelperClient> = None;
@@ -1178,7 +1184,7 @@ impl InputWorker {
             *helper = None;
             let ok = follower.force_poll();
             *current_desktop = follower.current_name().map(str::to_string);
-            if ok {
+            if ok && current_desktop.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("default")) {
                 raw.recreate_devices();
             }
             ok
