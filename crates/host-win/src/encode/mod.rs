@@ -98,6 +98,16 @@ pub trait VideoEncoder {
     fn uses_d3d(&self) -> bool {
         false
     }
+    /// Tells the rate controller the frame rate content is really delivered at (so bits-per-frame
+    /// are allocated for it). `Ok(false)` = unsupported / not applied. Never re-initialises.
+    fn set_rate_control_fps(&mut self, _fps: u32) -> Result<bool> {
+        Ok(false)
+    }
+    /// `Some((w, h))` when this encoder wants frames already converted to NV12 (BT.709 limited) at
+    /// that encode size by the capture, straight from the duplication surface (no BGRA copy).
+    fn nv12_capture_size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// Software path limits (keeps CPU sane): at most 1920x1080 and 60 fps.
@@ -268,13 +278,21 @@ pub fn create_encoder(
                         log(&format!("encoder {} unavailable: {e}", k.name()));
                         // Block on non-AMD GPUs (amfrt64.dll absent) or genuine DX11 init failure
                         // so we do not retry AMF on every rebuild and `hw_exhausted` stays accurate.
-                        if sample.texture().is_some() || amf_ffi::AmfLibrary::global().is_err() {
+                        // (A failure with a pre-converted NV12 sample is not proof the kind is broken:
+                        // the caller retries with a BGRA frame.)
+                        if (sample.texture().is_some() && sample.nv12_size().is_none())
+                            || amf_ffi::AmfLibrary::global().is_err()
+                        {
                             block_encoder(k);
                         }
                     }
                 }
             }
 
+            if sample.nv12_size().is_some() {
+                // MF takes BGRA frames: let the caller re-capture one.
+                return Err(HostError::Encoder("AMF unavailable for the pre-converted NV12 sample; a BGRA frame is needed".into()));
+            }
             let mut kinds = Vec::new();
             if codec != CodecPref::H264 {
                 kinds.push(EncoderKind::MfHevcHw);
@@ -312,6 +330,10 @@ pub fn create_encoder(
         if enc == EncoderPref::Hw {
             return Err(HostError::Encoder("no hardware encoder available (--encoder hw)".into()));
         }
+    }
+    if sample.nv12_size().is_some() {
+        // The capture pre-converted this frame to NV12 for AMF; MF / OpenH264 need BGRA.
+        return Err(HostError::Encoder("sample frame is pre-converted NV12; a BGRA frame is needed".into()));
     }
     let _ = sample;
     log("encoder: openh264 (software)");
@@ -662,6 +684,12 @@ impl VideoEncoder for amf::AmfEncoder {
         // AMF has no system-memory fallback mode; returning false means a runtime
         // failure immediately blocks this AMF kind and falls through to the next HW kind.
         false
+    }
+    fn set_rate_control_fps(&mut self, fps: u32) -> Result<bool> {
+        amf::AmfEncoder::set_rate_control_fps(self, fps)
+    }
+    fn nv12_capture_size(&self) -> Option<(u32, u32)> {
+        amf::AmfEncoder::nv12_capture_size(self)
     }
 }
 

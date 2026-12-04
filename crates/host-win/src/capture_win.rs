@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 use crate::capture::{pick_output_index_opts, CapturedFrame, FrameData, OutputInfo};
+use crate::encode::amf::D3dNv12Ring;
 use crate::{HostError, Rect, Result};
 
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
@@ -175,12 +176,15 @@ pub fn list_outputs() -> Result<Vec<OutputInfo>> {
     Ok(enumerate_all()?.into_iter().map(|f| f.info).collect())
 }
 
-/// GPU-side frame: a texture we own (copy of the duplication surface), so the
-/// duplication frame can be released immediately. The same texture object is
-/// reused for every frame: the consumer must finish with a frame (encode or
-/// read back) before the next `acquire`.
+/// GPU-side frame: a texture we own, so the duplication frame can be released immediately. Either
+/// a BGRA copy of the duplication surface (`nv12 == None`) or, when the encoder asked for it, the
+/// NV12 (BT.709 limited) conversion of the duplication surface (`nv12 == Some(encode size)`; no
+/// full-frame BGRA copy is made). The same texture objects are reused round-robin: the consumer
+/// must finish with a frame (encode or read back) before it is recycled (2-4 acquires later).
 pub struct GpuFrame {
     pub texture: ID3D11Texture2D,
+    /// `Some(w, h)`: `texture` is NV12 at the encode size (aligned allocation, crop to w x h).
+    pub nv12: Option<(u32, u32)>,
     pub device_id: u64,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -193,6 +197,9 @@ type StagingCache = std::sync::Arc<std::sync::Mutex<Option<(u32, u32, windows::W
 
 impl GpuFrame {
     pub fn read_bgra(&self, w: u32, h: u32, out: &mut Vec<u8>) -> Result<()> {
+        if self.nv12.is_some() {
+            return Err(HostError::Os("read_bgra: frame was pre-converted to NV12".into()));
+        }
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             self.texture.GetDesc(&mut desc);
@@ -236,8 +243,27 @@ pub struct DesktopDuplicator {
     copies: [Option<ID3D11Texture2D>; 2],
     copy_idx: usize,
     staging: StagingCache,
-    rects_buf: Vec<RECT>,
     delivered_first: bool,
+    /// Encode size of the NV12 frames the encoder wants (`None` = BGRA copy frames).
+    nv12_target: Option<(u32, u32)>,
+    nv12: Option<Nv12Conv>,
+    /// The driver rejected the duplication surface as VideoProcessor input: stay on the copy path
+    /// for the life of this duplicator (a re-open retries).
+    nv12_disabled: bool,
+    /// 0 = nothing logged yet, 1 = NV12 direct path logged, 2 = BGRA copy path logged.
+    path_logged: u8,
+    /// This output has delivered non-empty dirty/move metadata at least once: only then is an
+    /// empty-metadata present trusted to mean "nothing changed" (some indirect-display drivers never
+    /// report metadata).
+    meta_seen: bool,
+    noop_run: u32,
+}
+
+/// VideoProcessor converter from the duplication surface to NV12 (see [`DesktopDuplicator::acquire`]).
+struct Nv12Conv {
+    ring: D3dNv12Ring,
+    in_size: (u32, u32),
+    out_size: (u32, u32),
 }
 
 impl DesktopDuplicator {
@@ -320,6 +346,8 @@ impl DesktopDuplicator {
                     &format!("capture: ID3D10Multithread unavailable ({e}); continuing without multithread lock"),
                 ),
             }
+            // Games first: the capture/convert queue yields to the 3D workload on the same GPU.
+            crate::winperf::apply_gpu_priority(&device, "capture");
             let dup = output1.DuplicateOutput(&device)?;
             let rect = info.desktop_rect;
             Ok(Self {
@@ -333,8 +361,13 @@ impl DesktopDuplicator {
                 copies: [None, None],
                 copy_idx: 0,
                 staging: Default::default(),
-                rects_buf: vec![RECT::default(); 64],
                 delivered_first: false,
+                nv12_target: None,
+                nv12: None,
+                nv12_disabled: false,
+                path_logged: 0,
+                meta_seen: false,
+                noop_run: 0,
             })
         }
     }
@@ -353,19 +386,28 @@ impl DesktopDuplicator {
         self.size
     }
 
-    fn dirty_count(&mut self) -> u32 {
-        let mut need = 0u32;
-        let cap = (self.rects_buf.len() * std::mem::size_of::<RECT>()) as u32;
-        let r = unsafe { self.dup.GetFrameDirtyRects(cap, self.rects_buf.as_mut_ptr(), &mut need) };
-        match r {
-            Ok(()) => need / std::mem::size_of::<RECT>() as u32,
-            // Buffer too small: `need` is the required size, which is the count we want.
-            Err(e) if e.code() == DXGI_ERROR_MORE_DATA => {
-                let n = need as usize / std::mem::size_of::<RECT>();
-                self.rects_buf.resize(n.max(self.rects_buf.len() * 2), RECT::default());
-                n as u32
+    /// Asks for frames already converted to NV12 (BT.709 limited) at `target` (the encode size),
+    /// straight from the duplication surface; `None` = BGRA copy frames. Takes effect on the next
+    /// `acquire`.
+    pub fn set_nv12_target(&mut self, target: Option<(u32, u32)>) {
+        if self.nv12_target != target {
+            if target.is_some() && self.nv12_target.is_some() {
+                self.nv12_disabled = false; // new size: worth another try
             }
-            Err(_) => 0,
+            self.nv12_target = target;
+        }
+    }
+
+    fn convert_nv12(&mut self, tex: &ID3D11Texture2D, in_size: (u32, u32), out_size: (u32, u32)) -> Result<ID3D11Texture2D> {
+        let stale = self.nv12.as_ref().is_none_or(|c| c.in_size != in_size || c.out_size != out_size);
+        if stale {
+            self.nv12 = None;
+            let ring = D3dNv12Ring::new(&self.device, in_size, out_size, 60)?;
+            self.nv12 = Some(Nv12Conv { ring, in_size, out_size });
+        }
+        match self.nv12.as_mut() {
+            Some(c) => c.ring.convert(tex),
+            None => Err(HostError::Os("nv12 converter missing".into())),
         }
     }
 
@@ -391,7 +433,24 @@ impl DesktopDuplicator {
                 let _ = self.dup.ReleaseFrame();
                 return Ok(None);
             }
-            let dirty = if info.TotalMetadataBufferSize > 0 { self.dirty_count() } else { 0 };
+            // Dirty/move rects are only used as a "did anything change" signal: the full list is
+            // never fetched (no per-frame GetFrameDirtyRects call). The count is a byte-size
+            // estimate, kept for diagnostics.
+            let meta = info.TotalMetadataBufferSize;
+            if meta > 0 {
+                self.meta_seen = true;
+                self.noop_run = 0;
+            } else if self.delivered_first && self.meta_seen && info.AccumulatedFrames > 0 {
+                // A present that changed no pixel region (redundant present / pointer-only
+                // recomposition): skip convert + encode. Safety valve: every 30th such frame is
+                // delivered anyway so a driver with incomplete metadata can never freeze the stream.
+                self.noop_run += 1;
+                if self.noop_run % 30 != 0 {
+                    let _ = self.dup.ReleaseFrame();
+                    return Ok(None);
+                }
+            }
+            let dirty = meta / std::mem::size_of::<RECT>() as u32;
             let tex: ID3D11Texture2D = res
                 .ok_or_else(|| HostError::Os("null desktop resource".into()))?
                 .cast()?;
@@ -399,8 +458,57 @@ impl DesktopDuplicator {
             tex.GetDesc(&mut desc);
             if self.size != (desc.Width, desc.Height) {
                 self.copies = [None, None];
+                self.nv12 = None;
                 self.size = (desc.Width, desc.Height);
             }
+
+            // Fast path: convert the duplication surface straight to NV12 (VideoProcessor input
+            // view on the DXGI texture) and release it: no 19.6 MB BGRA copy, only the 7.4 MB NV12.
+            // Any failure falls back to the copy path below for this duplicator.
+            if let Some(out) = self.nv12_target {
+                let is_bgra = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                if !self.nv12_disabled && is_bgra {
+                    match self.convert_nv12(&tex, (desc.Width, desc.Height), out) {
+                        Ok(nv) => {
+                            self.dup.ReleaseFrame()?;
+                            self.delivered_first = true;
+                            if self.path_logged != 1 {
+                                self.path_logged = 1;
+                                crate::control::log(
+                                    crate::control::Level::Info,
+                                    &format!(
+                                        "capture: path = VideoProcessor BGRA->NV12 straight from the duplication surface {}x{} -> {}x{} (no full-frame BGRA copy)",
+                                        desc.Width, desc.Height, out.0, out.1
+                                    ),
+                                );
+                            }
+                            return Ok(Some(CapturedFrame {
+                                width: desc.Width,
+                                height: desc.Height,
+                                dirty_rects: dirty,
+                                accumulated_frames: info.AccumulatedFrames,
+                                data: FrameData::Gpu(GpuFrame {
+                                    texture: nv,
+                                    nv12: Some(out),
+                                    device_id: self.device_id,
+                                    device: self.device.clone(),
+                                    ctx: self.ctx.clone(),
+                                    staging: self.staging.clone(),
+                                }),
+                            }));
+                        }
+                        Err(e) => {
+                            self.nv12_disabled = true;
+                            self.nv12 = None;
+                            crate::control::log(
+                                crate::control::Level::Warn,
+                                &format!("capture: VideoProcessor cannot read the duplication surface ({e}); using the BGRA copy path"),
+                            );
+                        }
+                    }
+                }
+            }
+
             let slot = self.copy_idx;
             self.copy_idx = (self.copy_idx + 1) % self.copies.len();
             if self.copies[slot].is_none() {
@@ -420,6 +528,13 @@ impl DesktopDuplicator {
             self.ctx.CopyResource(&copy, &tex);
             self.dup.ReleaseFrame()?;
             self.delivered_first = true;
+            if self.path_logged == 0 {
+                self.path_logged = 2;
+                crate::control::log(
+                    crate::control::Level::Info,
+                    "capture: path = BGRA copy of the duplication surface (encoder converts)",
+                );
+            }
             Ok(Some(CapturedFrame {
                 width: desc.Width,
                 height: desc.Height,
@@ -427,6 +542,7 @@ impl DesktopDuplicator {
                 accumulated_frames: info.AccumulatedFrames,
                 data: FrameData::Gpu(GpuFrame {
                     texture: copy,
+                    nv12: None,
                     device_id: self.device_id,
                     device: self.device.clone(),
                     ctx: self.ctx.clone(),

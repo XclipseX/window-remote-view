@@ -64,63 +64,245 @@ fn gop_frames_for_fps(fps: u32) -> i64 {
     (fps.max(1) as i64 * 10).clamp(60, 1200)
 }
 
-/// Caps a single HEVC Access Unit size (in bits) to 1.5x the average per-frame
-/// budget so scene cuts cannot burst past the USB AOA receive ring and cause
-/// decode/1% low spikes.
+/// Caps a single Access Unit size (in bits). This is a rate-control *buffer* limit, not a quality
+/// knob: it must leave room for an IDR / scroll / scene-cut frame, which at the same QP is several
+/// times the average frame (a 2800x1752 IDR at QP<=36 is typically 150-400 KB). The old 1.5x
+/// average (~73 KB) forced AMF to quantise IDRs far coarser than MaxQP allows ("blurry then refine").
+/// USB (`reliable`, PC-VBR, ring-buffered receiver) gets 6x, Wi-Fi/LAN 4x; never below 400 kbit.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn max_au_size_bits(bps: u32, fps: u32) -> i64 {
+fn max_au_size_bits(bps: u32, fps: u32, reliable: bool) -> i64 {
     let per_frame = (bps as i64).max(200_000) / (fps.max(1) as i64);
-    (per_frame * 3 / 2).clamp(256_000, 100_000_000)
+    let mult = if reliable { 6 } else { 4 };
+    (per_frame * mult).clamp(400_000, 100_000_000)
+}
+
+/// Content frame rate (fps) the rate controller should assume given the measured delivered rate:
+/// follows `measured` within `[MIN_RC_FPS, target]`, rounded up to a multiple of 5 so tiny jitter
+/// does not cause a property write every window.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn rate_control_fps_for(measured: f64, target: u32) -> u32 {
+    let target = target.max(1);
+    let lo = MIN_RC_FPS.min(target);
+    let m = measured.max(0.0);
+    let r = ((m / 5.0).ceil() as u32).saturating_mul(5);
+    r.clamp(lo, target)
+}
+
+/// Lowest frame rate the rate controller is told about (idle floor repeats are nearly free).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const MIN_RC_FPS: u32 = 30;
+
+/// VUI colour fields of an HEVC SPS (the parts that decide how a decoder interprets the pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HevcVui {
+    pub vui_present: bool,
+    pub signal_type_present: bool,
+    pub full_range: bool,
+    /// (colour_primaries, transfer_characteristics, matrix_coeffs) when `colour_description_present_flag`.
+    pub colour: Option<(u8, u8, u8)>,
+}
+
+struct Bits<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.d.get(self.pos / 8)?;
+        let b = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        Some(u32::from(b))
+    }
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.bit()?;
+        }
+        Some(v)
+    }
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.pos += n;
+        (self.pos <= self.d.len() * 8).then_some(())
+    }
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some(((1u64 << zeros) - 1 + u64::from(self.bits(zeros)?)) as u32)
+    }
+}
+
+/// Parses the VUI colour description out of one HEVC SPS NAL unit (2-byte NAL header included).
+/// Returns `None` for SPS features this small parser does not follow (sub-layers, scaling lists,
+/// PCM, predicted RPS) or on truncated data; callers treat that as "could not verify".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_hevc_sps_vui(nal: &[u8]) -> Option<HevcVui> {
+    if nal.len() < 3 {
+        return None;
+    }
+    // Remove emulation prevention bytes (00 00 03 -> 00 00).
+    let mut rbsp = Vec::with_capacity(nal.len());
+    let mut zeros = 0u32;
+    for &b in &nal[2..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    let mut r = Bits { d: &rbsp, pos: 0 };
+    r.skip(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.bits(3)?;
+    r.skip(1)?; // temporal_id_nesting
+    if max_sub_layers_minus1 != 0 {
+        return None;
+    }
+    r.skip(96)?; // profile_tier_level (general part only)
+    r.ue()?; // sps_seq_parameter_set_id
+    if r.ue()? == 3 {
+        r.skip(1)?; // separate_colour_plane_flag
+    }
+    r.ue()?; // width
+    r.ue()?; // height
+    if r.bit()? == 1 {
+        for _ in 0..4 {
+            r.ue()?; // conformance window offsets
+        }
+    }
+    r.ue()?; // bit_depth_luma_minus8
+    r.ue()?; // bit_depth_chroma_minus8
+    let log2_poc = r.ue()? + 4;
+    r.skip(1)?; // sps_sub_layer_ordering_info_present_flag
+    for _ in 0..3 {
+        r.ue()?; // max_dec_pic_buffering / num_reorder / max_latency_increase (single sub-layer)
+    }
+    for _ in 0..6 {
+        r.ue()?; // log2 coding / transform block sizes, hierarchy depths
+    }
+    if r.bit()? == 1 {
+        return None; // scaling_list_enabled_flag
+    }
+    r.skip(2)?; // amp_enabled_flag, sample_adaptive_offset_enabled_flag
+    if r.bit()? == 1 {
+        return None; // pcm_enabled_flag
+    }
+    let num_st_rps = r.ue()?;
+    for i in 0..num_st_rps {
+        if i != 0 && r.bit()? == 1 {
+            return None; // inter_ref_pic_set_prediction_flag
+        }
+        let neg = r.ue()?;
+        let pos = r.ue()?;
+        if neg > 16 || pos > 16 {
+            return None;
+        }
+        for _ in 0..(neg + pos) {
+            r.ue()?; // delta_poc_minus1
+            r.skip(1)?; // used_by_curr_pic_flag
+        }
+    }
+    if r.bit()? == 1 {
+        // long_term_ref_pics_present_flag
+        let n = r.ue()?;
+        if n > 32 {
+            return None;
+        }
+        for _ in 0..n {
+            r.skip(log2_poc as usize)?;
+            r.skip(1)?;
+        }
+    }
+    r.skip(2)?; // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+    if r.bit()? == 0 {
+        return Some(HevcVui { vui_present: false, signal_type_present: false, full_range: false, colour: None });
+    }
+    if r.bit()? == 1 {
+        // aspect_ratio_info_present_flag
+        if r.bits(8)? == 255 {
+            r.skip(32)?;
+        }
+    }
+    if r.bit()? == 1 {
+        r.skip(1)?; // overscan_appropriate_flag
+    }
+    if r.bit()? == 0 {
+        return Some(HevcVui { vui_present: true, signal_type_present: false, full_range: false, colour: None });
+    }
+    r.skip(3)?; // video_format
+    let full_range = r.bit()? == 1;
+    let colour = if r.bit()? == 1 {
+        Some((r.bits(8)? as u8, r.bits(8)? as u8, r.bits(8)? as u8))
+    } else {
+        None
+    };
+    Some(HevcVui { vui_present: true, signal_type_present: true, full_range, colour })
+}
+
+/// First HEVC SPS NAL unit (type 33, with its 2-byte header) of an Annex-B stream.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_hevc_sps_nal(annex_b: &[u8]) -> Option<&[u8]> {
+    let n = annex_b.len();
+    let mut i = 0usize;
+    while i + 4 < n {
+        let sc = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            3
+        } else if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = i + sc;
+        if start >= n {
+            break;
+        }
+        if (annex_b[start] >> 1) & 0x3F == 33 {
+            let mut end = start + 1;
+            while end + 3 <= n {
+                if annex_b[end] == 0
+                    && annex_b[end + 1] == 0
+                    && (annex_b[end + 2] == 1 || (end + 3 < n && annex_b[end + 2] == 0 && annex_b[end + 3] == 1))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            return Some(&annex_b[start..end.min(n)]);
+        }
+        i = start + 1;
+    }
+    None
+}
+
+/// `(width, height)` rounded up to the 64x16 alignment VCN uses for NV12 surfaces.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn nv12_aligned(w: u32, h: u32) -> (u32, u32) {
+    ((w + 63) & !63, (h + 15) & !15)
 }
 
 /// Extracts the first HEVC SPS NAL unit (type 33, up to 64 bytes) from an
 /// Annex-B bitstream for one-time startup diagnostic logging.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn extract_hevc_sps_hex(annex_b: &[u8]) -> Option<String> {
-    let mut i = 0usize;
-    let n = annex_b.len();
-    while i + 4 < n {
-        let sc = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
-            3
-        } else if i + 4 < n
-            && annex_b[i] == 0
-            && annex_b[i + 1] == 0
-            && annex_b[i + 2] == 0
-            && annex_b[i + 3] == 1
-        {
-            4
-        } else {
-            i += 1;
-            continue;
-        };
-        let nal_start = i + sc;
-        if nal_start >= n {
-            break;
-        }
-        let nal_type = (annex_b[nal_start] >> 1) & 0x3F;
-        if nal_type == 33 {
-            let mut end = nal_start + 1;
-            while end + 3 <= n {
-                if annex_b[end] == 0
-                    && annex_b[end + 1] == 0
-                    && (annex_b[end + 2] == 1
-                        || (end + 3 < n && annex_b[end + 2] == 0 && annex_b[end + 3] == 1))
-                {
-                    break;
-                }
-                end += 1;
-            }
-            let slice = &annex_b[nal_start..end.min(nal_start + 64)];
-            let mut hex = String::with_capacity(slice.len() * 2);
-            for b in slice {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            return Some(hex);
-        }
-        i = nal_start + 1;
+    let nal = find_hevc_sps_nal(annex_b)?;
+    let slice = &nal[..nal.len().min(64)];
+    let mut hex = String::with_capacity(slice.len() * 2);
+    for b in slice {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
     }
-    None
+    Some(hex)
+}
+
+#[cfg(windows)]
+fn in_size_matches(sample: &CapturedFrame, cfg: &EncoderConfig) -> bool {
+    (sample.width, sample.height) == (cfg.width, cfg.height) && sample.texture().is_some_and(is_8bit_sdr_bgra)
 }
 
 #[cfg(windows)]
@@ -223,6 +405,23 @@ impl AmfComponentHandle {
         unsafe {
             let w = wide_nul(name);
             ((*(*self.0).pVtbl).SetProperty)(self.0, w.as_ptr(), value)
+        }
+    }
+
+    /// Reads an integer / bool property back (`None` when unsupported or another type).
+    fn get_i64(&self, name: &str) -> Option<i64> {
+        unsafe {
+            let w = wide_nul(name);
+            let mut v = AMFVariantStruct::empty();
+            let r = ((*(*self.0).pVtbl).GetProperty)(self.0, w.as_ptr(), &mut v);
+            if r != AMF_OK {
+                return None;
+            }
+            match v.variant_type {
+                AMF_VARIANT_INT64 => Some(v.value.int64_value),
+                AMF_VARIANT_BOOL => Some(i64::from(v.value.bool_value != 0)),
+                _ => None,
+            }
         }
     }
 
@@ -378,7 +577,7 @@ impl Drop for AmfBufferHandle {
 // --------------------------------------------------------------------------
 
 #[cfg(windows)]
-struct D3dNv12Ring {
+pub(crate) struct D3dNv12Ring {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
@@ -395,7 +594,7 @@ struct D3dNv12Ring {
 
 #[cfg(windows)]
 impl D3dNv12Ring {
-    fn new(
+    pub(crate) fn new(
         device: &ID3D11Device,
         in_size: (u32, u32),
         out_size: (u32, u32),
@@ -403,7 +602,7 @@ impl D3dNv12Ring {
     ) -> Result<Self> {
         // VCN 4 hardware aligns NV12 surfaces to 64x16 (e.g. 2800x1752 -> 2816x1760).
         // Pre-allocating aligned textures + SetCrop avoids an internal AMF staging copy.
-        let tex_size = ((out_size.0 + 63) & !63, (out_size.1 + 15) & !15);
+        let tex_size = nv12_aligned(out_size.0, out_size.1);
         unsafe {
             let ctx = device
                 .GetImmediateContext()
@@ -422,7 +621,13 @@ impl D3dNv12Ring {
                 OutputFrameRate: DXGI_RATIONAL { Numerator: fps.max(1), Denominator: 1 },
                 OutputWidth: tex_size.0,
                 OutputHeight: tex_size.1,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                // Unscaled (the normal case): plain conversion. Scaled: use the better filter,
+                // OPTIMAL_SPEED is bilinear-class and makes text soft/aliased.
+                Usage: if in_size == out_size {
+                    D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+                } else {
+                    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
+                },
             };
             let venum = vdev
                 .CreateVideoProcessorEnumerator(&desc)
@@ -436,6 +641,9 @@ impl D3dNv12Ring {
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
             vctx.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
+            // No driver "auto" processing (denoise / edge enhancement / contrast): it would alter
+            // the pixels (text halos) and cost GPU time.
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
             let dst_rect = RECT {
                 left: 0,
                 top: 0,
@@ -516,7 +724,7 @@ impl D3dNv12Ring {
         }
     }
 
-    fn convert(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    pub(crate) fn convert(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         unsafe {
             let raw = src.as_raw();
             let view_idx = match self.in_views.iter().position(|(p, _)| *p == raw) {
@@ -631,14 +839,69 @@ fn is_8bit_sdr_bgra(tex: &ID3D11Texture2D) -> bool {
     )
 }
 
+/// NV12 input path: BGRA -> NV12 by `ID3D11VideoProcessor` (BT.709 limited). The conversion normally
+/// runs in the capture (`capture_win`) straight from the duplication surface, so frames arrive
+/// already NV12 and the local ring is only kept for fallback frames (CPU/BGRA copy path).
+#[cfg(windows)]
+struct Nv12Input {
+    device: ID3D11Device,
+    ring: Option<D3dNv12Ring>,
+    out_size: (u32, u32),
+    fps: u32,
+    /// Consecutive frames that arrived already converted by the capture.
+    pre_streak: u32,
+}
+
+#[cfg(windows)]
+impl Nv12Input {
+    fn with_ring(device: &ID3D11Device, ring: D3dNv12Ring, fps: u32) -> Self {
+        Self {
+            device: device.clone(),
+            out_size: ring.out_size,
+            ring: Some(ring),
+            fps,
+            pre_streak: 0,
+        }
+    }
+
+    fn passthrough_only(device: &ID3D11Device, out_size: (u32, u32), fps: u32) -> Self {
+        Self { device: device.clone(), ring: None, out_size, fps, pre_streak: 0 }
+    }
+
+    fn convert(&mut self, src: &ID3D11Texture2D, in_w: u32, in_h: u32) -> Result<ID3D11Texture2D> {
+        self.pre_streak = 0;
+        let stale = self.ring.as_ref().is_none_or(|r| r.in_size != (in_w, in_h));
+        if stale {
+            self.ring = Some(D3dNv12Ring::new(&self.device, (in_w, in_h), self.out_size, self.fps)?);
+        }
+        match self.ring.as_mut() {
+            Some(r) => r.convert(src),
+            None => Err(HostError::Encoder("amf: NV12 ring missing".into())),
+        }
+    }
+
+    /// A frame the capture already converted: used as is. After a few such frames the local ring
+    /// (4 x 7.4 MB of VRAM) is released; it is rebuilt on demand if a BGRA frame shows up again.
+    fn note_preconverted(&mut self) {
+        self.pre_streak = self.pre_streak.saturating_add(1);
+        if self.pre_streak == 3 && self.ring.take().is_some() {
+            log(
+                crate::control::Level::Info,
+                "amf: frames are converted to NV12 in capture; local VideoProcessor ring released",
+            );
+        }
+    }
+}
+
 #[cfg(windows)]
 enum InputPath {
-    /// Zero-copy direct BGRA from `capture_win`'s 2-slot `copy_ring` (already detached from DXGI).
+    /// Direct BGRA from a texture detached from DXGI (fallback; AMF converts internally).
     BgraDirect { size: (u32, u32) },
-    /// Fallback BGRA 4-slot ring if `CreateSurfaceFromDX11Native` rejects `copy_ring` directly.
+    /// Fallback BGRA 4-slot ring if `CreateSurfaceFromDX11Native` rejects the capture texture directly.
     BgraRing(D3dBgraRing),
-    /// `ID3D11VideoProcessor` BGRA -> NV12 conversion / scaling path.
-    Nv12(D3dNv12Ring),
+    /// NV12 (default): converted by the capture straight from the duplication surface, or here by
+    /// `ID3D11VideoProcessor` for BGRA frames / scaling.
+    Nv12(Nv12Input),
 }
 
 #[cfg(windows)]
@@ -653,7 +916,7 @@ impl InputPath {
 
     fn needs_crop(&self) -> bool {
         match self {
-            InputPath::Nv12(vp) => vp.tex_size != vp.out_size,
+            InputPath::Nv12(n) => nv12_aligned(n.out_size.0, n.out_size.1) != n.out_size,
             InputPath::BgraDirect { .. } | InputPath::BgraRing(_) => false,
         }
     }
@@ -663,10 +926,13 @@ impl InputPath {
         src: &ID3D11Texture2D,
         in_w: u32,
         in_h: u32,
-        fps: u32,
+        preconverted: bool,
     ) -> Result<ID3D11Texture2D> {
         match self {
             InputPath::BgraDirect { size } => {
+                if preconverted {
+                    return Err(HostError::Encoder("amf: NV12 frame given to the BGRA-direct path".into()));
+                }
                 if *size != (in_w, in_h) {
                     return Err(HostError::Encoder(format!(
                         "amf: BGRA-direct input size changed from {}x{} to {}x{}",
@@ -676,6 +942,9 @@ impl InputPath {
                 Ok(src.clone())
             }
             InputPath::BgraRing(bgra) => {
+                if preconverted {
+                    return Err(HostError::Encoder("amf: NV12 frame given to the BGRA-ring path".into()));
+                }
                 if bgra.size != (in_w, in_h) {
                     return Err(HostError::Encoder(format!(
                         "amf: BGRA input size changed from {}x{} to {}x{}",
@@ -684,11 +953,13 @@ impl InputPath {
                 }
                 Ok(bgra.copy_from(src))
             }
-            InputPath::Nv12(vp) => {
-                if vp.in_size != (in_w, in_h) {
-                    *vp = D3dNv12Ring::new(&vp.device, (in_w, in_h), vp.out_size, fps)?;
+            InputPath::Nv12(n) => {
+                if preconverted {
+                    n.note_preconverted();
+                    Ok(src.clone())
+                } else {
+                    n.convert(src, in_w, in_h)
                 }
-                vp.convert(src)
             }
         }
     }
@@ -716,6 +987,12 @@ pub struct AmfEncoder {
     runtime_version: String,
     frame_no: u64,
     logged_sps: bool,
+    /// Frame rate the rate controller currently assumes (follows the delivered fps, see
+    /// [`AmfEncoder::set_rate_control_fps`]); `cfg.fps` stays the nominal / PTS rate.
+    rc_fps: u32,
+    /// Set once a live `FrameRate` write was rejected: stop trying (needs a re-init to change).
+    rc_fps_unsupported: bool,
+    logged_preconverted: bool,
 }
 
 #[cfg(windows)]
@@ -751,6 +1028,7 @@ impl AmfEncoder {
             }
         }
 
+        let fps_nominal = cfg.fps.max(1);
         let context = AmfContextHandle::create(lib.factory())?;
         let mut init_res = context.init_dx11(device.as_raw(), AMF_DX11_1);
         if init_res != AMF_OK {
@@ -768,14 +1046,7 @@ impl AmfEncoder {
         }
 
         // Build and validate the GPU input surface path before initializing the encoder component.
-        let (mut input, mut surface_fmt) = Self::setup_input_path(
-            &context,
-            &device,
-            sample_tex,
-            (sample.width, sample.height),
-            codec,
-            &cfg,
-        )?;
+        let (mut input, mut surface_fmt) = Self::setup_input_path(&context, &device, sample, codec, &cfg)?;
 
         let comp_id = match codec {
             AmfCodec::Hevc => AMF_COMPONENT_HEVC,
@@ -793,15 +1064,21 @@ impl AmfEncoder {
                     ),
                 );
                 drop(encoder);
-                let nv12 = Self::setup_nv12_path(
-                    &context,
-                    &device,
-                    sample_tex,
-                    (sample.width, sample.height),
-                    &cfg,
-                )?;
+                let nv12 = Self::setup_nv12_path(&context, &device, sample, &cfg)?;
                 input = InputPath::Nv12(nv12);
                 surface_fmt = AMF_SURFACE_NV12;
+                encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
+                Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
+                encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32)?;
+            } else if surface_fmt == AMF_SURFACE_NV12 && sample.nv12_size().is_none() && in_size_matches(sample, &cfg) {
+                // NV12 rejected by this runtime: last resort is the BGRA input (AMF converts itself).
+                log(
+                    crate::control::Level::Warn,
+                    &format!("amf: encoder.init(AMF_SURFACE_NV12) rejected ({init_err}); trying BGRA input"),
+                );
+                drop(encoder);
+                input = Self::setup_bgra_path(&context, &device, sample_tex, (cfg.width, cfg.height))?;
+                surface_fmt = AMF_SURFACE_BGRA;
                 encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
                 Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
                 encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32)?;
@@ -820,83 +1097,117 @@ impl AmfEncoder {
             runtime_version: lib.version_string(),
             frame_no: 0,
             logged_sps: false,
+            rc_fps: fps_nominal,
+            rc_fps_unsupported: false,
+            logged_preconverted: false,
         };
         log(
             crate::control::Level::Info,
             &format!("amf: initialized {} ({})", codec.as_str(), enc.describe()),
         );
+        enc.log_color_state(surface_fmt);
         Ok(enc)
     }
 
+    /// NV12 path. `sample` is either a BGRA frame (validated by converting it once through the
+    /// local VideoProcessor) or a frame the capture already converted (validated by wrapping its
+    /// own texture; its size must equal the encode size).
     fn setup_nv12_path(
         context: &AmfContextHandle,
         device: &ID3D11Device,
-        sample_tex: &ID3D11Texture2D,
-        in_size: (u32, u32),
+        sample: &CapturedFrame,
         cfg: &EncoderConfig,
-    ) -> Result<D3dNv12Ring> {
+    ) -> Result<Nv12Input> {
+        let sample_tex = sample
+            .texture()
+            .ok_or_else(|| HostError::Encoder("amf: requires a D3D11 GPU frame".into()))?;
         let out_size = (cfg.width, cfg.height);
+        let in_size = (sample.width, sample.height);
+        if let Some(sz) = sample.nv12_size() {
+            if sz != out_size {
+                return Err(HostError::Encoder(format!(
+                    "amf: pre-converted NV12 frame is {}x{} but the encoder wants {}x{}",
+                    sz.0, sz.1, out_size.0, out_size.1
+                )));
+            }
+            let test_surf = context.create_surface_from_dx11_native(sample_tex.as_raw())?;
+            drop(test_surf);
+            return Ok(Nv12Input::passthrough_only(device, out_size, cfg.fps));
+        }
         let mut ring = D3dNv12Ring::new(device, in_size, out_size, cfg.fps)?;
         let first = ring.convert(sample_tex)?;
         let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
         drop(test_surf);
-        Ok(ring)
+        Ok(Nv12Input::with_ring(device, ring, cfg.fps))
     }
 
-    fn setup_input_path(
+    /// BGRA input (AMF converts RGB -> YUV itself): the capture texture directly, else a 4-slot
+    /// copy ring. Same-size only.
+    fn setup_bgra_path(
         context: &AmfContextHandle,
         device: &ID3D11Device,
         sample_tex: &ID3D11Texture2D,
-        in_size: (u32, u32),
+        out_size: (u32, u32),
+    ) -> Result<InputPath> {
+        match context.create_surface_from_dx11_native(sample_tex.as_raw()) {
+            Ok(test_surf) => {
+                drop(test_surf);
+                Ok(InputPath::BgraDirect { size: out_size })
+            }
+            Err(direct_err) => {
+                log(
+                    crate::control::Level::Warn,
+                    &format!("amf: direct BGRA wrap failed ({direct_err}); trying BGRA ring"),
+                );
+                let mut bgra = D3dBgraRing::new(device, out_size)?;
+                let first = bgra.copy_from(sample_tex);
+                let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
+                drop(test_surf);
+                Ok(InputPath::BgraRing(bgra))
+            }
+        }
+    }
+
+    /// Picks the input path. Default is NV12 (conversion by `ID3D11VideoProcessor`, explicit
+    /// BT.709 limited, done by the capture straight from the duplication surface): the explicit
+    /// matrix/range removes any ambiguity about what AMF's internal RGB->YUV shader does, and the
+    /// full-frame BGRA copy disappears. `RV_AMF_INPUT=bgra` forces the old BGRA-direct path.
+    fn setup_input_path(
+        context: &AmfContextHandle,
+        device: &ID3D11Device,
+        sample: &CapturedFrame,
         codec: AmfCodec,
         cfg: &EncoderConfig,
     ) -> Result<(InputPath, AMF_SURFACE_FORMAT)> {
+        let sample_tex = sample
+            .texture()
+            .ok_or_else(|| HostError::Encoder("amf: requires a D3D11 GPU frame".into()))?;
         let out_size = (cfg.width, cfg.height);
-        // Same-size 8-bit SDR HEVC: feed BGRA directly into VCN 4 ASIC (skips VideoProcessorBlt
-        // on GFX queue and skips the redundant CopyResource).
-        if codec == AmfCodec::Hevc && in_size == out_size && is_8bit_sdr_bgra(sample_tex) {
-            match context.create_surface_from_dx11_native(sample_tex.as_raw()) {
-                Ok(test_surf) => {
-                    drop(test_surf);
-                    return Ok((InputPath::BgraDirect { size: out_size }, AMF_SURFACE_BGRA));
-                }
-                Err(direct_err) => {
-                    log(
-                        crate::control::Level::Warn,
-                        &format!(
-                            "amf: direct BGRA wrap from copy_ring failed ({direct_err}); trying BGRA ring"
-                        ),
-                    );
-                    if let Ok(mut bgra) = D3dBgraRing::new(device, out_size) {
-                        let first = bgra.copy_from(sample_tex);
-                        if let Ok(test_surf) = context.create_surface_from_dx11_native(first.as_raw()) {
-                            drop(test_surf);
-                            return Ok((InputPath::BgraRing(bgra), AMF_SURFACE_BGRA));
-                        }
-                    }
-                    log(
-                        crate::control::Level::Warn,
-                        "amf: BGRA ring path failed; falling back to NV12 VideoProcessor",
-                    );
-                }
+        let in_size = (sample.width, sample.height);
+        if sample.nv12_size().is_some() {
+            let n = Self::setup_nv12_path(context, device, sample, cfg)?;
+            return Ok((InputPath::Nv12(n), AMF_SURFACE_NV12));
+        }
+        let bgra_ok = in_size == out_size && is_8bit_sdr_bgra(sample_tex);
+        let force_bgra = std::env::var("RV_AMF_INPUT").is_ok_and(|v| v.eq_ignore_ascii_case("bgra"));
+        if force_bgra && bgra_ok && codec == AmfCodec::Hevc {
+            match Self::setup_bgra_path(context, device, sample_tex, out_size) {
+                Ok(p) => return Ok((p, AMF_SURFACE_BGRA)),
+                Err(e) => log(crate::control::Level::Warn, &format!("amf: RV_AMF_INPUT=bgra failed ({e}); using NV12")),
             }
         }
-
-        match Self::setup_nv12_path(context, device, sample_tex, in_size, cfg) {
-            Ok(ring) => Ok((InputPath::Nv12(ring), AMF_SURFACE_NV12)),
+        match Self::setup_nv12_path(context, device, sample, cfg) {
+            Ok(n) => Ok((InputPath::Nv12(n), AMF_SURFACE_NV12)),
             Err(nv12_err) => {
-                if in_size != out_size {
+                if !bgra_ok {
                     return Err(nv12_err);
                 }
                 log(
                     crate::control::Level::Warn,
                     &format!("amf: NV12 VideoProcessor path failed ({nv12_err}); trying BGRA fallback"),
                 );
-                let mut bgra = D3dBgraRing::new(device, out_size)?;
-                let first = bgra.copy_from(sample_tex);
-                let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
-                drop(test_surf);
-                Ok((InputPath::BgraRing(bgra), AMF_SURFACE_BGRA))
+                let p = Self::setup_bgra_path(context, device, sample_tex, out_size)?;
+                Ok((p, AMF_SURFACE_BGRA))
             }
         }
     }
@@ -911,7 +1222,7 @@ impl AmfEncoder {
         let target_bps = (cfg.bitrate_bps as i64).max(100_000);
         let peak_bps = target_bps;
         let vbv_bits = vbv_buffer_bits(cfg.bitrate_bps, fps);
-        let max_au_bits = max_au_size_bits(cfg.bitrate_bps, fps);
+        let max_au_bits = max_au_size_bits(cfg.bitrate_bps, fps, cfg.reliable_link);
         let gop = gop_frames_for_fps(fps);
         let (w, h) = (cfg.width as i32, cfg.height as i32);
 
@@ -992,22 +1303,6 @@ impl AmfEncoder {
                 set_opt(HEVC_MIN_QP_P, AMFVariantStruct::from_i64(14));
                 set_opt(HEVC_MAX_QP_P, AMFVariantStruct::from_i64(38));
                 set_opt(HEVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(QUERY_TIMEOUT_MS));
-                if surface_fmt == AMF_SURFACE_BGRA {
-                    set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_FULL));
-                    // Under ULTRA_LOW_LATENCY on AMF 1.5+, VCN derives BT.709 Full Range from
-                    // AMF_SURFACE_BGRA + HEVC_NOMINAL_RANGE_FULL and may return AMF_INVALID_ARG
-                    // for explicit In/OutColorProfile; apply best-effort without noisy warnings.
-                    let _ = encoder.set_property(
-                        HEVC_INPUT_COLOR_PROFILE,
-                        AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709),
-                    );
-                    let _ = encoder.set_property(
-                        HEVC_OUTPUT_COLOR_PROFILE,
-                        AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_FULL_709),
-                    );
-                } else if surface_fmt == AMF_SURFACE_NV12 {
-                    set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_STUDIO));
-                }
             }
             AmfCodec::H264 => {
                 // CRITICAL: Usage MUST be set FIRST because AMF resets dependent presets on Usage change.
@@ -1049,15 +1344,97 @@ impl AmfEncoder {
                 set_opt(AVC_ENGINE_TYPE, AMFVariantStruct::from_i64(AMF_MEMORY_DX11 as i64));
             }
         }
+
+        // Colour signalling. Every input path produces BT.709 *limited-range* 4:2:0 (the
+        // VideoProcessor output on the NV12 path; the explicit studio profile on the BGRA path) and
+        // the VUI says exactly that, so the decoder's default (limited, BT.709 for HD) is right and
+        // Android needs no range hint. Failures are logged, never swallowed.
+        let bgra = surface_fmt == AMF_SURFACE_BGRA;
+        match codec {
+            AmfCodec::Hevc => {
+                set_opt(HEVC_NOMINAL_RANGE, AMFVariantStruct::from_i64(HEVC_NOMINAL_RANGE_STUDIO));
+                // RGB input is full range (0..255); NV12 input is already studio range.
+                set_opt(HEVC_INPUT_FULL_RANGE_COLOR, AMFVariantStruct::from_bool(bgra));
+                if bgra {
+                    // Drives AMF's internal RGB->YUV converter only; unused for NV12 input.
+                    set_opt(HEVC_INPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_709));
+                    set_opt(HEVC_OUTPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_709));
+                }
+                set_opt(HEVC_OUT_PRIMARIES, AMFVariantStruct::from_i64(AMF_COLOR_PRIMARIES_BT709));
+                set_opt(HEVC_OUT_TRANSFER_CHAR, AMFVariantStruct::from_i64(AMF_COLOR_TRANSFER_BT709));
+                set_opt(HEVC_OUT_MATRIX_COEFF, AMFVariantStruct::from_i64(AMF_COLOR_MATRIX_BT709));
+            }
+            AmfCodec::H264 => {
+                set_opt(AVC_OUTPUT_FULL_RANGE_COLOR, AMFVariantStruct::from_bool(false));
+                set_opt(AVC_INPUT_FULL_RANGE_COLOR, AMFVariantStruct::from_bool(bgra));
+                if bgra {
+                    set_opt(AVC_INPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_709));
+                    set_opt(AVC_OUTPUT_COLOR_PROFILE, AMFVariantStruct::from_i64(AMF_COLOR_PROFILE_709));
+                }
+                set_opt(AVC_OUT_PRIMARIES, AMFVariantStruct::from_i64(AMF_COLOR_PRIMARIES_BT709));
+                set_opt(AVC_OUT_TRANSFER_CHAR, AMFVariantStruct::from_i64(AMF_COLOR_TRANSFER_BT709));
+                set_opt(AVC_OUT_MATRIX_COEFF, AMFVariantStruct::from_i64(AMF_COLOR_MATRIX_BT709));
+            }
+        }
         Ok(())
     }
 
-    /// Polls `QueryOutput` up to `max_wait` when the driver returns `AMF_REPEAT`
-    /// (some Radeon drivers do not block inside `QueryOutput` even when QueryTimeout is set).
+    /// Logs once what the component reports for the colour properties after `Init` (read back with
+    /// `GetProperty`, not what we asked for) and the chosen range / matrix.
+    fn log_color_state(&self, surface_fmt: AMF_SURFACE_FORMAT) {
+        let (nominal, in_full, prim, trans, mat, in_prof, out_prof) = match self.codec {
+            AmfCodec::Hevc => (
+                HEVC_NOMINAL_RANGE,
+                HEVC_INPUT_FULL_RANGE_COLOR,
+                HEVC_OUT_PRIMARIES,
+                HEVC_OUT_TRANSFER_CHAR,
+                HEVC_OUT_MATRIX_COEFF,
+                HEVC_INPUT_COLOR_PROFILE,
+                HEVC_OUTPUT_COLOR_PROFILE,
+            ),
+            AmfCodec::H264 => (
+                AVC_OUTPUT_FULL_RANGE_COLOR,
+                AVC_INPUT_FULL_RANGE_COLOR,
+                AVC_OUT_PRIMARIES,
+                AVC_OUT_TRANSFER_CHAR,
+                AVC_OUT_MATRIX_COEFF,
+                AVC_INPUT_COLOR_PROFILE,
+                AVC_OUTPUT_COLOR_PROFILE,
+            ),
+        };
+        let g = |n: &str| self.encoder.get_i64(n).map_or_else(|| "?".to_string(), |v| v.to_string());
+        let range = match self.encoder.get_i64(nominal) {
+            Some(0) => "limited(16-235)",
+            Some(_) => "FULL(0-255)",
+            None => "unknown",
+        };
+        log(
+            crate::control::Level::Info,
+            &format!(
+                "amf: color {} path={} range={range} matrix=BT.709 (requested; readback nominal={} in_full={} in_profile={} out_profile={} primaries={} transfer={} matrix={})",
+                self.codec.as_str(),
+                if surface_fmt == AMF_SURFACE_BGRA { "bgra(full RGB in)" } else { "nv12(limited, VideoProcessor)" },
+                g(nominal),
+                g(in_full),
+                g(in_prof),
+                g(out_prof),
+                g(prim),
+                g(trans),
+                g(mat),
+            ),
+        );
+    }
+
+    /// Polls `QueryOutput` up to `max_wait` when the driver returns `AMF_REPEAT`.
+    ///
+    /// `HevcQueryTimeout` makes most runtimes block *inside* `QueryOutput`, so a call that already
+    /// took a while is simply repeated (no extra sleep, lowest latency). Only a runtime that
+    /// returns immediately gets a short yield and then sub-millisecond sleeps: never a busy spin.
     fn drain_one_output_wait(&self, max_wait: std::time::Duration) -> Result<Option<Vec<u8>>> {
         let start = std::time::Instant::now();
         let mut spins = 0u32;
         loop {
+            let call = std::time::Instant::now();
             let (res, maybe_data) = self.encoder.query_output();
             match (res, maybe_data) {
                 (AMF_OK, Some(data)) => {
@@ -1068,16 +1445,52 @@ impl AmfEncoder {
                     if start.elapsed() >= max_wait {
                         return Ok(None);
                     }
+                    if call.elapsed() >= std::time::Duration::from_micros(200) {
+                        continue; // the driver already waited for us
+                    }
                     spins += 1;
-                    if spins <= 1 {
+                    if spins <= 2 {
                         std::thread::yield_now();
                     } else {
-                        std::thread::sleep(std::time::Duration::from_micros(500));
+                        std::thread::sleep(std::time::Duration::from_micros(300));
                     }
                 }
                 (AMF_EOF, _) | (AMF_OK, None) => return Ok(None),
                 (other, _) => return Err(amf_err("Component::QueryOutput", other)),
             }
+        }
+    }
+
+    /// Logs the VUI colour description of the first emitted SPS and warns if it does not describe
+    /// the BT.709 limited-range pixels this encoder produces.
+    fn log_sps_vui(nal: &[u8]) {
+        match parse_hevc_sps_vui(nal) {
+            Some(v) => {
+                let colour = v.colour.map_or_else(
+                    || "colour_description absent".to_string(),
+                    |(p, t, m)| format!("primaries={p} transfer={t} matrix={m}"),
+                );
+                let range = if !v.signal_type_present {
+                    "video_signal_type absent (decoder default = limited)"
+                } else if v.full_range {
+                    "video_full_range=1 (FULL)"
+                } else {
+                    "video_full_range=0 (limited)"
+                };
+                let ok = !v.full_range && v.colour.is_none_or(|c| c == (1, 1, 1));
+                if ok {
+                    log(
+                        crate::control::Level::Info,
+                        &format!("amf: hevc VUI: {range}, {colour} (matches BT.709 limited pixels)"),
+                    );
+                } else {
+                    log(
+                        crate::control::Level::Warn,
+                        &format!("amf: hevc VUI MISMATCH: {range}, {colour}; pixels are BT.709 limited (colours/contrast may look off)"),
+                    );
+                }
+            }
+            None => log(crate::control::Level::Info, "amf: hevc VUI not parsed (unsupported SPS layout); cannot verify range/matrix"),
         }
     }
 
@@ -1087,9 +1500,25 @@ impl AmfEncoder {
             .texture()
             .ok_or_else(|| HostError::Encoder("amf: frame has no D3D11 texture".into()))?;
 
+        let pre = frame.nv12_size();
+        if let Some(sz) = pre {
+            if sz != (self.cfg.width, self.cfg.height) {
+                return Err(HostError::Encoder(format!(
+                    "amf: pre-converted NV12 frame is {}x{}, encoder is {}x{}",
+                    sz.0, sz.1, self.cfg.width, self.cfg.height
+                )));
+            }
+            if !self.logged_preconverted {
+                self.logged_preconverted = true;
+                log(
+                    crate::control::Level::Info,
+                    "amf: input = NV12 converted in capture straight from the duplication surface (no full-frame BGRA copy)",
+                );
+            }
+        }
         let ring_tex = self
             .input
-            .prepare(src_tex, frame.width, frame.height, self.cfg.fps)?;
+            .prepare(src_tex, frame.width, frame.height, pre.is_some())?;
         let surface = self.context.create_surface_from_dx11_native(ring_tex.as_raw())?;
         if self.input.needs_crop() {
             let _ = surface.set_crop(0, 0, self.cfg.width as i32, self.cfg.height as i32);
@@ -1102,22 +1531,23 @@ impl AmfEncoder {
         surface.set_duration(dur_100ns);
 
         if force_idr || self.frame_no == 0 {
-            match self.codec {
-                AmfCodec::Hevc => {
-                    let _ = surface.set_property(
-                        HEVC_FORCE_PICTURE_TYPE,
-                        AMFVariantStruct::from_i64(HEVC_PICTURE_TYPE_IDR),
-                    );
-                    let _ = surface.set_property(HEVC_INSERT_HEADER, AMFVariantStruct::from_bool(true));
-                }
-                AmfCodec::H264 => {
-                    let _ = surface.set_property(
-                        AVC_FORCE_PICTURE_TYPE,
-                        AMFVariantStruct::from_i64(AVC_PICTURE_TYPE_IDR),
-                    );
-                    let _ = surface.set_property(AVC_INSERT_SPS, AMFVariantStruct::from_bool(true));
-                    let _ = surface.set_property(AVC_INSERT_PPS, AMFVariantStruct::from_bool(true));
-                }
+            let (r1, r2, r3) = match self.codec {
+                AmfCodec::Hevc => (
+                    surface.set_property(HEVC_FORCE_PICTURE_TYPE, AMFVariantStruct::from_i64(HEVC_PICTURE_TYPE_IDR)),
+                    surface.set_property(HEVC_INSERT_HEADER, AMFVariantStruct::from_bool(true)),
+                    AMF_OK,
+                ),
+                AmfCodec::H264 => (
+                    surface.set_property(AVC_FORCE_PICTURE_TYPE, AMFVariantStruct::from_i64(AVC_PICTURE_TYPE_IDR)),
+                    surface.set_property(AVC_INSERT_SPS, AMFVariantStruct::from_bool(true)),
+                    surface.set_property(AVC_INSERT_PPS, AMFVariantStruct::from_bool(true)),
+                ),
+            };
+            if r1 != AMF_OK || r2 != AMF_OK || r3 != AMF_OK {
+                log(
+                    crate::control::Level::Warn,
+                    &format!("amf: forcing IDR on the surface was rejected ({r1}, {r2}, {r3})"),
+                );
             }
         }
 
@@ -1149,9 +1579,12 @@ impl AmfEncoder {
         match self.drain_one_output_wait(wait)? {
             Some(bytes) => {
                 if !self.logged_sps && self.codec == AmfCodec::Hevc {
-                    if let Some(hex) = extract_hevc_sps_hex(&bytes) {
+                    if let Some(nal) = find_hevc_sps_nal(&bytes) {
                         self.logged_sps = true;
-                        log(crate::control::Level::Info, &format!("amf: hevc-sps={hex}"));
+                        if let Some(hex) = extract_hevc_sps_hex(&bytes) {
+                            log(crate::control::Level::Info, &format!("amf: hevc-sps={hex}"));
+                        }
+                        Self::log_sps_vui(nal);
                     }
                 }
                 Ok(bytes)
@@ -1163,7 +1596,8 @@ impl AmfEncoder {
     /// Dynamically updates target/peak bitrate and VBV buffer size without recreating the encoder.
     pub fn set_bitrate_live(&mut self, bps: u32) -> Result<bool> {
         let target_bps = (bps as i64).max(100_000);
-        let vbv_bits = vbv_buffer_bits(bps, self.cfg.fps);
+        let rc_fps = self.rc_fps.max(1);
+        let vbv_bits = vbv_buffer_bits(bps, rc_fps);
         let (k_target, k_peak, k_vbv) = match self.codec {
             AmfCodec::Hevc => (HEVC_TARGET_BITRATE, HEVC_PEAK_BITRATE, HEVC_VBV_BUFFER_SIZE),
             AmfCodec::H264 => (AVC_TARGET_BITRATE, AVC_PEAK_BITRATE, AVC_VBV_BUFFER_SIZE),
@@ -1176,17 +1610,20 @@ impl AmfEncoder {
         } else {
             target_bps
         };
-        let _ = self
-            .encoder
-            .set_property(k_peak, AMFVariantStruct::from_i64(peak_bps));
-        let _ = self
-            .encoder
-            .set_property(k_vbv, AMFVariantStruct::from_i64(vbv_bits));
+        let r_peak = self.encoder.set_property(k_peak, AMFVariantStruct::from_i64(peak_bps));
+        let r_vbv = self.encoder.set_property(k_vbv, AMFVariantStruct::from_i64(vbv_bits));
+        let mut r_au = AMF_OK;
         if self.codec == AmfCodec::Hevc {
-            let max_au = max_au_size_bits(bps, self.cfg.fps);
-            let _ = self
+            let max_au = max_au_size_bits(bps, rc_fps, self.cfg.reliable_link);
+            r_au = self
                 .encoder
                 .set_property(HEVC_MAX_AU_SIZE, AMFVariantStruct::from_i64(max_au));
+        }
+        if r_peak != AMF_OK || r_vbv != AMF_OK || r_au != AMF_OK {
+            log(
+                crate::control::Level::Warn,
+                &format!("amf: live bitrate: peak={r_peak} vbv={r_vbv} max_au={r_au} (target={r_target})"),
+            );
         }
 
         if r_target == AMF_OK {
@@ -1195,6 +1632,51 @@ impl AmfEncoder {
         } else {
             Ok(false)
         }
+    }
+
+    /// Tells the rate controller the frame rate content is really delivered at, so each frame
+    /// gets `bitrate / delivered_fps` bits instead of `bitrate / configured_fps` (a 60 fps game on
+    /// a 120 fps stream otherwise only ever uses half its budget per frame). Only the
+    /// `FrameRate` property is written: no re-init, no IDR. `Ok(false)` = not applied (the caller
+    /// keeps the previous value; after one rejection no further writes are attempted).
+    pub fn set_rate_control_fps(&mut self, fps: u32) -> Result<bool> {
+        let fps = fps.clamp(1, self.cfg.fps.max(1));
+        if fps == self.rc_fps {
+            return Ok(true);
+        }
+        if self.rc_fps_unsupported {
+            return Ok(false);
+        }
+        let key = match self.codec {
+            AmfCodec::Hevc => HEVC_FRAME_RATE,
+            AmfCodec::H264 => AVC_FRAME_RATE,
+        };
+        let r = self.encoder.set_property(key, AMFVariantStruct::from_rate(fps, 1));
+        if r != AMF_OK {
+            self.rc_fps_unsupported = true;
+            log(
+                crate::control::Level::Warn,
+                &format!("amf: live FrameRate update rejected ({}, {r}); rate control keeps {} fps", result_name(r), self.rc_fps),
+            );
+            return Ok(false);
+        }
+        let old = self.rc_fps;
+        self.rc_fps = fps;
+        if self.codec == AmfCodec::Hevc {
+            let max_au = max_au_size_bits(self.cfg.bitrate_bps, fps, self.cfg.reliable_link);
+            let r = self.encoder.set_property(HEVC_MAX_AU_SIZE, AMFVariantStruct::from_i64(max_au));
+            if r != AMF_OK {
+                crate::logfile::write_line("debug", &format!("amf: MaxAUSize update with FrameRate failed ({r})"));
+            }
+        }
+        crate::logfile::write_line("debug", &format!("amf: rate-control frame rate {old} -> {fps} fps (target {} fps)", self.cfg.fps));
+        Ok(true)
+    }
+
+    /// `Some(encode size)` when frames can (and should) be handed over already converted to NV12
+    /// by the capture; `None` when this encoder needs BGRA frames.
+    pub fn nv12_capture_size(&self) -> Option<(u32, u32)> {
+        matches!(self.input, InputPath::Nv12(_)).then_some((self.cfg.width, self.cfg.height))
     }
 
     /// Human-readable encoder summary for logs and diagnostics.
@@ -1228,13 +1710,58 @@ mod tests {
     fn vbv_and_gop_helpers_stay_bounded() {
         assert_eq!(vbv_buffer_bits(14_000_000, 120), 3_500_000);
         assert_eq!(vbv_buffer_bits(1_000_000, 60), 512_000);
-        assert_eq!(max_au_size_bits(60_000_000, 120), 750_000);
-        assert_eq!(max_au_size_bits(1_000_000, 120), 256_000);
+        // 60 Mbps @120 fps = 500 kbit/frame: 6x on USB, 4x on LAN; floor 400 kbit.
+        assert_eq!(max_au_size_bits(60_000_000, 120, true), 3_000_000);
+        assert_eq!(max_au_size_bits(60_000_000, 120, false), 2_000_000);
+        assert_eq!(max_au_size_bits(1_000_000, 120, true), 400_000);
+        assert_eq!(max_au_size_bits(1_000_000, 120, false), 400_000);
         assert_eq!(gop_frames_for_fps(60), 600);
         assert_eq!(gop_frames_for_fps(120), 1200);
         assert_eq!(gop_frames_for_fps(240), 1200);
         assert_eq!(AmfCodec::Hevc.as_str(), "hevc");
         assert_eq!(AmfCodec::H264.as_str(), "h264");
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn sps_vui_parser_reads_range_and_matrix() {
+        // x265 SPS (640x360, 8-bit, 1 RPS): BT.709 limited / BT.709 full / BT.601-ish full.
+        let limited709 = "4201010408000003009e0800000300003f9000a0402d2cb2549265780b501010104000000300400000030142";
+        let full709 = "4201010408000003009e0800000300003f9000a0402d2cb2549265780b701010104000000300400000030142";
+        let full601 = "4201010408000003009e0800000300003f9000a0402d2cb2549265780b705060604000000300400000030142";
+        let v = parse_hevc_sps_vui(&unhex(limited709)).unwrap();
+        assert!(v.vui_present && v.signal_type_present && !v.full_range);
+        assert_eq!(v.colour, Some((1, 1, 1)));
+        let v = parse_hevc_sps_vui(&unhex(full709)).unwrap();
+        assert!(v.full_range);
+        assert_eq!(v.colour, Some((1, 1, 1)));
+        let v = parse_hevc_sps_vui(&unhex(full601)).unwrap();
+        assert!(v.full_range);
+        assert_eq!(v.colour, Some((5, 6, 6)));
+        // truncated / garbage never panics
+        assert_eq!(parse_hevc_sps_vui(&unhex("4201")), None);
+        assert_eq!(parse_hevc_sps_vui(&unhex("42010101")), None);
+    }
+
+    #[test]
+    fn rate_control_fps_follows_delivery_within_bounds() {
+        assert_eq!(rate_control_fps_for(120.0, 120), 120);
+        assert_eq!(rate_control_fps_for(61.0, 120), 65);
+        assert_eq!(rate_control_fps_for(60.0, 120), 60);
+        assert_eq!(rate_control_fps_for(10.0, 120), MIN_RC_FPS);
+        assert_eq!(rate_control_fps_for(500.0, 120), 120);
+        assert_eq!(rate_control_fps_for(0.0, 20), 20); // never above the target, even below the floor
+        assert_eq!(rate_control_fps_for(f64::NAN, 60), MIN_RC_FPS);
+    }
+
+    #[test]
+    fn nv12_alignment_matches_vcn() {
+        assert_eq!(nv12_aligned(2800, 1752), (2816, 1760));
+        assert_eq!(nv12_aligned(1920, 1080), (1920, 1088));
+        assert_eq!(nv12_aligned(64, 16), (64, 16));
     }
 
     #[test]

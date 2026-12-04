@@ -20,6 +20,7 @@ pub mod sysinfo;
 pub mod textfocus;
 pub mod sudovda;
 pub mod vdisplay;
+pub mod winperf;
 
 #[cfg(windows)]
 mod capture_win;

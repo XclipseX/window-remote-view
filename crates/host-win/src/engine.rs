@@ -107,6 +107,9 @@ struct Args {
     audio_device: Option<String>,
     audio_volume: u32,
     audio_muted: bool,
+    /// `--game-priority on|off` (default on): lower the GPU scheduling priority of the capture /
+    /// convert device so a game on the same GPU wins.
+    game_priority: bool,
     /// Unknown flags (and the value that followed) skipped instead of failing, so a newer GUI/service
     /// never kills an older worker (and vice versa). Logged once logging is up.
     ignored: Vec<String>,
@@ -141,6 +144,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         audio_device: None,
         audio_volume: 100,
         audio_muted: false,
+        game_priority: true,
         ignored: Vec::new(),
     };
     let mut explicit_mode = false;
@@ -191,6 +195,13 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 }
             }
             "--audio-mute" => a.audio_muted = true,
+            "--game-priority" => {
+                a.game_priority = match val("--game-priority")?.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    o => return Err(format!("--game-priority: on|off, got {o}")),
+                }
+            }
             "--width" => a.width = val("--width")?.parse().map_err(|_| "bad --width")?,
             "--height" => a.height = val("--height")?.parse().map_err(|_| "bad --height")?,
             "--quality" => {
@@ -330,6 +341,9 @@ impl HighResTimerGuard {
     fn new() -> Self {
         #[cfg(windows)]
         {
+            // Win11: a request for a finer timer is ignored for background / windowless processes
+            // unless the process opts out of timer-resolution throttling.
+            crate::winperf::allow_fine_timer_resolution();
             let r = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
             if r == 0 {
                 info!("timer: Windows timeBeginPeriod(1) enabled");
@@ -365,6 +379,8 @@ fn boost_thread_priority(name: &str) {
             warn!("priority: SetThreadPriority({name}) failed: {e}");
         }
     }
+    // Latency-critical thread (video / session): never EcoQoS-throttled.
+    crate::winperf::full_speed_this_thread(name);
     #[cfg(not(windows))]
     let _ = name;
 }
@@ -953,6 +969,66 @@ fn evaluate_video_pacing(
     }
 }
 
+/// Follows the delivered frame rate so the encoder's rate control allocates bits for the frames that
+/// are really produced (a 60 fps game on a 120 fps stream otherwise only ever spends half its budget
+/// per frame). Rising is applied at once (a burst of content must not be starved), falling needs two
+/// consecutive 0.5 s windows at least 20% below the current value.
+struct RcFpsAdapter {
+    cur: u32,
+    win_start: Instant,
+    win_frames: u32,
+    low_windows: u32,
+    /// The encoder refused a live frame-rate change: stop trying until it is rebuilt.
+    unsupported: bool,
+}
+
+impl RcFpsAdapter {
+    const WINDOW: Duration = Duration::from_millis(500);
+    const FAST_CHECK: Duration = Duration::from_millis(100);
+
+    fn new(target: u32, now: Instant) -> Self {
+        Self { cur: target.max(1), win_start: now, win_frames: 0, low_windows: 0, unsupported: false }
+    }
+
+    /// One encoded frame was delivered at `now`. Returns the rate-control fps to apply, if it changes.
+    fn on_frame(&mut self, now: Instant, target: u32) -> Option<u32> {
+        if self.unsupported {
+            return None;
+        }
+        self.win_frames += 1;
+        let el = now.saturating_duration_since(self.win_start);
+        if el < Self::FAST_CHECK {
+            return None;
+        }
+        let measured = f64::from(self.win_frames) / el.as_secs_f64();
+        let want = crate::encode::amf::rate_control_fps_for(measured, target);
+        if want * 10 > self.cur * 11 && self.win_frames >= 4 {
+            // Content sped up: follow immediately (and restart the window at the new rate).
+            self.cur = want;
+            self.low_windows = 0;
+            self.win_start = now;
+            self.win_frames = 0;
+            return Some(want);
+        }
+        if el < Self::WINDOW {
+            return None;
+        }
+        self.win_start = now;
+        self.win_frames = 0;
+        if want * 5 <= self.cur * 4 {
+            self.low_windows += 1;
+            if self.low_windows >= 2 {
+                self.low_windows = 0;
+                self.cur = want;
+                return Some(want);
+            }
+        } else {
+            self.low_windows = 0;
+        }
+        None
+    }
+}
+
 fn video_thread(
     out_name: String,
     out_rect: crate::Rect,
@@ -982,6 +1058,7 @@ fn video_thread(
     let mut last_frame: Option<CapturedFrame> = None;
     let mut dirty = false;
     let mut seen_floor_fps: Option<u32> = None;
+    let mut rc_adapt = RcFpsAdapter::new(60, Instant::now());
     // stats window
     let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
 
@@ -1017,7 +1094,22 @@ fn video_thread(
             }
         }
 
+        // Encoder consumes NV12: have the capture convert the duplication surface straight to it
+        // (no BGRA copy); `None` for MF / OpenH264 / not yet created.
+        cap.set_nv12_target(enc.as_ref().and_then(|e| e.nv12_capture_size()));
+
         let locked = sh.locked.load(Ordering::Relaxed);
+        // A frame is already waiting for its slot: do not acquire (and convert) another one that
+        // would only replace it before it is encoded; sleep until it is due, then take the newest.
+        if dirty && !locked && last_frame.is_some() && !sh.idr.load(Ordering::Relaxed) {
+            let min_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+            let tol = (min_interval / 4).min(Duration::from_millis(2));
+            let el = last_encode.elapsed();
+            if el + tol < min_interval {
+                std::thread::sleep((min_interval - el).min(Duration::from_millis(2)));
+                continue;
+            }
+        }
         let acquired = if locked {
             // Lock screen / secure desktop: nothing can be captured. Keep the last frame flowing.
             std::thread::sleep(Duration::from_millis(8));
@@ -1141,6 +1233,21 @@ fn video_thread(
                 }
             }
             if !applied_live {
+                if let Some(sz) = frame.nv12_size() {
+                    if sz != (tw, th) {
+                        // The retained frame was converted to NV12 for the previous encode size: it
+                        // cannot seed an encoder of the new size. Re-open the duplication, which
+                        // delivers the whole current screen again as a BGRA frame.
+                        info!("video: encode size {}x{} -> {tw}x{th}: re-capturing a BGRA frame", sz.0, sz.1);
+                        drop(enc.take());
+                        active = None;
+                        cap.set_nv12_target(None);
+                        cap.reopen();
+                        last_frame = None;
+                        dirty = false;
+                        continue;
+                    }
+                }
                 drop(enc.take());
                 let cfg = EncoderConfig { width: tw, height: th, fps, bitrate_bps: 0, reliable_link: sh.reliable_link.load(Ordering::Relaxed) };
                 let mut log = |m: &str| info!("{m}");
@@ -1162,8 +1269,19 @@ fn video_thread(
                         empty_since = None;
                         sup = HwSupervisor::new();
                         first_input = None;
+                        rc_adapt = RcFpsAdapter::new(fps, Instant::now());
                         sh.idr.store(true, Ordering::Relaxed);
                         let _ = ev.send(VideoEvent::Active(a));
+                    }
+                    Err(e) if frame.nv12_size().is_some() => {
+                        // Only AMF can consume a capture-converted NV12 frame; anything else needs BGRA.
+                        warn!("video: encoder cannot start from a pre-converted NV12 frame ({e}); re-capturing a BGRA frame");
+                        active = None;
+                        cap.set_nv12_target(None);
+                        cap.reopen();
+                        last_frame = None;
+                        dirty = false;
+                        continue;
                     }
                     Err(e) => {
                         let _ = ev.send(VideoEvent::Fatal(format!("encoder init failed: {e}")));
@@ -1190,10 +1308,20 @@ fn video_thread(
                 w_frames += 1;
                 w_bytes += data.len() as u64;
                 w_enc += dt;
-                let codec_flag = enc.as_ref().map_or(rv_proto::codec_flags::CODEC_H264, |e| e.codec());
+                let codec_flag = e.codec();
                 let out = VideoOut { frame_id, ts_us: start.elapsed().as_micros() as u32, key: force, codec_flag, data };
                 frame_id = frame_id.wrapping_add(1);
                 last_sent = Instant::now();
+                if let Some(new_fps) = rc_adapt.on_frame(last_sent, fps) {
+                    match e.set_rate_control_fps(new_fps) {
+                        Ok(true) => debug!("video: rate-control frame rate -> {new_fps} fps (delivered rate, target {fps})"),
+                        Ok(false) => rc_adapt.unsupported = true,
+                        Err(err) => {
+                            warn!("video: rate-control frame rate update failed: {err}");
+                            rc_adapt.unsupported = true;
+                        }
+                    }
+                }
                 if tx.try_send(out).is_err() {
                     sh.idr.store(true, Ordering::Relaxed); // dropped a delta: resync
                 }
@@ -1261,6 +1389,7 @@ fn video_thread(
 }
 
 fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
+    crate::winperf::mmcss_audio_this_thread();
     let mut enc = match OpusFrameEncoder::new(128_000) {
         Ok(e) => e,
         Err(e) => return warn!("audio: opus init failed: {e}"),
@@ -1405,15 +1534,18 @@ fn cursor_thread(sh: Arc<Shared>, tx: Sender<CursorUpdate>) {
         // Text-input focus detector (own COM STA thread); shares the cursor channel.
         let (sh2, tx2) = (sh.clone(), tx.clone());
         std::thread::spawn(move || {
+            crate::winperf::eco_qos_this_thread("textfocus");
             crate::textfocus::run(
                 || sh2.stop.load(Ordering::Relaxed),
-                || sh2.ready.load(Ordering::Relaxed),
+                // No UIA polling while the client is gone or has the video paused (backgrounded).
+                || sh2.ready.load(Ordering::Relaxed) && !sh2.paused.load(Ordering::Relaxed),
                 || sh2.cap_rect.lock().map(|g| *g).unwrap_or_default(),
                 tx2,
             )
         });
     }
     let mut tracker = CursorTracker::new();
+    let mut idle_polls = 0u32;
     let mut last_rect = crate::Rect::default();
     let mut scale = 1.0f64;
     // SYSTEM: the cursor of the input desktop (lock screen) is only readable from that desktop.
@@ -1445,12 +1577,15 @@ fn cursor_thread(sh: Arc<Shared>, tx: Sender<CursorUpdate>) {
                 tracker.reset(); // re-render the shape at the new scale
             }
         }
-        for u in crate::cursor::poll(&mut tracker, rect, scale, Instant::now()) {
+        let updates = crate::cursor::poll(&mut tracker, rect, scale, Instant::now());
+        // 4 ms while the pointer moves; 8 ms once it has been still for ~0.5 s (halves the wakeups).
+        idle_polls = if updates.is_empty() { idle_polls.saturating_add(1) } else { 0 };
+        for u in updates {
             if tx.send(u).is_err() {
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(Duration::from_millis(if idle_polls > 125 { 8 } else { 4 }));
     }
 }
 
@@ -1510,7 +1645,14 @@ fn candidate_name(c: &aoa::Candidate) -> String {
 
 /// `last_name` remembers the last normal-mode device name so the same device
 /// keeps it after it re-enumerates as an accessory (18D1:2D00).
-fn list_devices_with(scan_all: bool, link_open: bool, probe_accessory: bool, peer_name: Option<&str>, last_name: &mut Option<String>) -> Vec<DeviceItem> {
+fn list_devices_with(
+    scan_all: bool,
+    link_open: bool,
+    probe_accessory: bool,
+    adb: &[String],
+    peer_name: Option<&str>,
+    last_name: &mut Option<String>,
+) -> Vec<DeviceItem> {
     let mut v = Vec::new();
     for c in aoa::list_candidates_opts(scan_all, probe_accessory).unwrap_or_default() {
         let acc = c.is_accessory();
@@ -1534,7 +1676,9 @@ fn list_devices_with(scan_all: bool, link_open: bool, probe_accessory: bool, pee
             connected: acc && link_open,
         });
     }
-    for s in adb_serials() {
+    // `adb devices` spawns a process (and may start the adb server): the caller passes serials it
+    // fetched itself (rarely, and never while a session is streaming).
+    for s in adb.iter().cloned() {
         v.push(DeviceItem { kind: "adb".into(), name: format!("adb {s}"), serial: s, vid: 0, pid: 0, accessory: false, driver_ok: true, connected: false });
     }
     v
@@ -1550,22 +1694,37 @@ fn lan_device_item(sh: &Shared) -> Option<DeviceItem> {
 /// no host worker runs (it opens devices to read strings / test the driver);
 /// while the worker runs the GUI uses the worker's `devices` events instead.
 pub fn scan_devices(last_name: &mut Option<String>) -> Vec<DeviceItem> {
-    list_devices_with(false, false, true, None, last_name)
+    list_devices_with(false, false, true, &adb_serials(), None, last_name)
 }
 
-fn list_devices(scan_all: bool, sh: &Shared, last_name: &mut Option<String>) -> Vec<DeviceItem> {
+fn list_devices(scan_all: bool, sh: &Shared, adb: &[String], last_name: &mut Option<String>) -> Vec<DeviceItem> {
     let peer_name = sh.peer_name.lock().unwrap().clone();
     let link_open = sh.usb_link_open.load(Ordering::Relaxed);
-    let mut v = list_devices_with(scan_all, link_open, !link_open, peer_name.as_deref(), last_name);
+    let mut v = list_devices_with(scan_all, link_open, !link_open, adb, peer_name.as_deref(), last_name);
     v.extend(lan_device_item(sh));
     v
 }
 
+/// Device poll period while no session is streaming (list shown in the GUI).
+const DEVICES_IDLE_POLL: Duration = Duration::from_secs(2);
+/// While a client streams, the list only matters for the GUI row of the live device: poll rarely.
+const DEVICES_STREAMING_POLL: Duration = Duration::from_secs(10);
+/// `adb devices` (a process spawn) is refreshed at most this often, and never while streaming.
+const ADB_REFRESH: Duration = Duration::from_secs(10);
+
 fn devices_thread(scan_all: bool, sh: Arc<Shared>) {
+    crate::winperf::eco_qos_this_thread("devices");
     let mut last: Option<Vec<DeviceItem>> = None;
     let mut last_name: Option<String> = None;
+    let mut adb_cache: Vec<String> = Vec::new();
+    let mut adb_at: Option<Instant> = None;
     while !sh.stop.load(Ordering::Relaxed) {
-        let items = list_devices(scan_all, &sh, &mut last_name);
+        let streaming = sh.usb_link_open.load(Ordering::Relaxed) || sh.ready.load(Ordering::Relaxed);
+        if !streaming && adb_at.is_none_or(|t| t.elapsed() >= ADB_REFRESH) {
+            adb_cache = adb_serials();
+            adb_at = Some(Instant::now());
+        }
+        let items = list_devices(scan_all, &sh, &adb_cache, &mut last_name);
         sh.usb_present.store(items.iter().any(|d| d.kind != "lan"), Ordering::Relaxed);
         if last.as_ref() != Some(&items) {
             if control::json_mode() {
@@ -1574,7 +1733,13 @@ fn devices_thread(scan_all: bool, sh: Arc<Shared>) {
             info!("devices: {}", if items.is_empty() { "none".to_string() } else { items.iter().map(|d| format!("{} [{:04x}:{:04x} driver_ok={}]", d.name, d.vid, d.pid, d.driver_ok)).collect::<Vec<_>>().join(", ") });
             last = Some(items);
         }
-        for _ in 0..40 {
+        let poll = if sh.usb_link_open.load(Ordering::Relaxed) || sh.ready.load(Ordering::Relaxed) {
+            DEVICES_STREAMING_POLL
+        } else {
+            DEVICES_IDLE_POLL
+        };
+        let ticks = (poll.as_millis() / 50) as u32;
+        for _ in 0..ticks {
             if sh.stop.load(Ordering::Relaxed) || sh.dev_refresh.swap(false, Ordering::Relaxed) {
                 break;
             }
@@ -2395,6 +2560,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
     for ig in &a.ignored {
         warn!("bỏ qua tham số không biết: {ig} (khác phiên bản giữa GUI/dịch vụ/host?)");
     }
+    crate::winperf::set_game_priority(a.game_priority);
     let _timer = HighResTimerGuard::new();
     let dpi_line = crate::session_state::set_dpi_aware();
     if crate::session_state::running_as_system() {
@@ -2703,6 +2869,50 @@ fn create_vdd(_mode: DisplayMode, _primary: bool) -> std::result::Result<(crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rc_fps_adapter_rises_fast_and_falls_slowly() {
+        let t0 = Instant::now();
+        let mut a = RcFpsAdapter::new(120, t0);
+        // 60 fps content: first 0.5 s window is low (no change yet), second one lowers it.
+        let mut now = t0;
+        let mut changes = Vec::new();
+        for _ in 0..180 {
+            now += Duration::from_micros(16_667);
+            if let Some(f) = a.on_frame(now, 120) {
+                changes.push((now.duration_since(t0).as_millis(), f));
+            }
+        }
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].1, 60);
+        assert!(changes[0].0 >= 1000, "falling needs two windows: {changes:?}");
+        // Content speeds up to 120 fps: followed within ~100-150 ms, not after seconds.
+        let rise_from = now;
+        let mut rose = None;
+        for _ in 0..120 {
+            now += Duration::from_micros(8_333);
+            // May first step to an intermediate value while the old window drains.
+            if let Some(f) = a.on_frame(now, 120).filter(|f| *f == 120) {
+                rose = Some((now.duration_since(rise_from).as_millis(), f));
+                break;
+            }
+        }
+        let (ms, f) = rose.expect("rises");
+        assert_eq!(f, 120);
+        assert!(ms <= 400, "rose after {ms} ms");
+        // Unsupported: no further changes proposed.
+        a.unsupported = true;
+        assert_eq!(a.on_frame(now + Duration::from_secs(5), 120), None);
+    }
+
+    #[test]
+    fn game_priority_flag_parses() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_args(v(&["--usb"])).unwrap().game_priority);
+        assert!(!parse_args(v(&["--game-priority", "off"])).unwrap().game_priority);
+        assert!(parse_args(v(&["--game-priority", "on"])).unwrap().game_priority);
+        assert!(parse_args(v(&["--game-priority", "maybe"])).is_err());
+    }
 
     #[test]
     fn unknown_flags_are_ignored_with_their_value() {

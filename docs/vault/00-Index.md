@@ -1,6 +1,6 @@
 ---
 type: index
-updated: 2026-12-03
+updated: 2026-12-04
 ---
 # Project Index (Map of Content)
 
@@ -16,6 +16,7 @@ updated: 2026-12-03
 - [[decisions/ADR-0006-always-on-boot-daemon]] – `RemoteViewSvc` tự chạy ngay từ Winlogon lúc boot, `%ProgramData%` dùng chung, bền bỉ chuyển desktop/sleep-wake, Android tự attach & reconnect tức thì
 - [[decisions/ADR-0007-service-self-update]] – dịch vụ SYSTEM tự cài lại SudoVDA và tự cập nhật từ GitHub Release (SHA-256), chạy từ Program Files, UAC chỉ lần đầu
 - [[decisions/ADR-0008-usb-and-wifi-simultaneous]] – `--both`: USB + Wi-Fi/LAN cùng lúc, một pipeline encode fan-out tới 2 client (mặc định của GUI và dịch vụ)
+- [[decisions/ADR-0010-capture-nv12-direct-no-bgra-copy]] – capture đổi thẳng bề mặt DXGI sang NV12 (bỏ CopyResource BGRA), màu BT.709 limited nhất quán, game_priority
 - [[decisions/ADR-0009-auto-keyboard-text-focus]] – host phát hiện ô nhập chữ (UIA/caret) -> Android tự bật bàn phím (hệ thống+thanh phím / RemoteView / Windows OSK)
 
 ## Known bugs / gotchas
@@ -25,6 +26,7 @@ updated: 2026-12-03
 
 - [[bugs/2026-11-30-gui-service-version-skew-idle-fps]] – GUI mới + dịch vụ cũ từ chối `--idle-fps` -> vòng lặp restart; parser bỏ qua cờ lạ, GUI hiện lỗi thật, tự cập nhật dịch vụ
 - [[bugs/2026-12-04-lan-wifi-recv-loop-firewall-beacon]] – Wi-Fi/LAN không chạy: recv loop chết vì WSAECONNRESET, firewall check UTF-16, beacon 1 card, không timeout/IDR/FEC/pacing
+- [[bugs/2026-12-04-amf-color-profile-constant]] – hằng FULL_709 sai (4≠7) và lỗi màu bị nuốt
 - [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 

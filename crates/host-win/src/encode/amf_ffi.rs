@@ -461,8 +461,20 @@ pub const HEVC_NOMINAL_RANGE_STUDIO: i64 = 0;
 pub const HEVC_NOMINAL_RANGE_FULL: i64 = 1;
 pub const HEVC_INPUT_COLOR_PROFILE: &str = "HevcInColorProfile";
 pub const HEVC_OUTPUT_COLOR_PROFILE: &str = "HevcOutColorProfile";
+/// `AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM` (`components/ColorSpace.h`): 601=0, 709=1 (studio range),
+/// 2020=2, JPEG/FULL_601=3, FULL_709=7, FULL_2020=8. (`FULL_709` used to be 4 here, which is not a
+/// valid profile and made AMF reject the property silently.)
 pub const AMF_COLOR_PROFILE_709: i64 = 1;
-pub const AMF_COLOR_PROFILE_FULL_709: i64 = 4;
+pub const AMF_COLOR_PROFILE_FULL_709: i64 = 7;
+/// `AMF_COLOR_PRIMARIES_BT709` / `AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709` / `AMF_COLOR_MATRIX_COEFF_BT_709`
+/// (same numbering as the HEVC/AVC VUI fields).
+pub const AMF_COLOR_PRIMARIES_BT709: i64 = 1;
+pub const AMF_COLOR_TRANSFER_BT709: i64 = 1;
+pub const AMF_COLOR_MATRIX_BT709: i64 = 1;
+pub const HEVC_INPUT_FULL_RANGE_COLOR: &str = "HevcInputFullRangeColor";
+pub const HEVC_OUT_TRANSFER_CHAR: &str = "HevcOutColorTransferChar";
+pub const HEVC_OUT_PRIMARIES: &str = "HevcOutColorPrimaries";
+pub const HEVC_OUT_MATRIX_COEFF: &str = "HevcOutMatrixCoeff";
 pub const HEVC_MIN_QP_I: &str = "HevcMinQP_I";
 pub const HEVC_MAX_QP_I: &str = "HevcMaxQP_I";
 pub const HEVC_MIN_QP_P: &str = "HevcMinQP_P";
@@ -518,6 +530,14 @@ pub const AVC_PRE_ANALYSIS_ENABLE: &str = "EnablePreAnalysis";
 pub const AVC_ENABLE_VBAQ: &str = "EnableVBAQ";
 pub const AVC_QUERY_TIMEOUT: &str = "QueryTimeout";
 pub const AVC_ENGINE_TYPE: &str = "EngineType";
+pub const AVC_MAX_AU_SIZE: &str = "MaxAUSize";
+pub const AVC_INPUT_FULL_RANGE_COLOR: &str = "InputFullRangeColor";
+pub const AVC_OUTPUT_FULL_RANGE_COLOR: &str = "FullRangeColor";
+pub const AVC_INPUT_COLOR_PROFILE: &str = "InColorProfile";
+pub const AVC_OUTPUT_COLOR_PROFILE: &str = "OutColorProfile";
+pub const AVC_OUT_TRANSFER_CHAR: &str = "OutColorTransferChar";
+pub const AVC_OUT_PRIMARIES: &str = "OutColorPrimaries";
+pub const AVC_OUT_MATRIX_COEFF: &str = "OutMatrixCoeff";
 
 // Per-surface AVC properties
 pub const AVC_FORCE_PICTURE_TYPE: &str = "ForcePictureType";

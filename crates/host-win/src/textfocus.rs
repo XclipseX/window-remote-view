@@ -1,8 +1,10 @@
 //! Text-input focus detection: tells the client when a text-editable control on the
 //! captured display gains / loses keyboard focus so the Android side can pop up a keyboard.
 //!
-//! Detection (Windows): `IUIAutomation::GetFocusedElement` polled every 150 ms on a dedicated COM
-//! STA thread (Edit / Document / editable `ValuePattern`, `IsPassword`), with a fallback to the
+//! Detection (Windows): `IUIAutomation::GetFocusedElement` polled every 250 ms (500 ms with a detached
+//! keyboard attached) on a dedicated COM STA thread, paused while no client is streaming and replaced by
+//! the cheap caret check while a fullscreen window (a game) is in the foreground (UIA clients make
+//! Chromium/Electron/CEF apps switch to accessibility mode, which costs CPU) (Edit / Document / editable `ValuePattern`, `IsPassword`), with a fallback to the
 //! foreground thread's caret (`GetGUIThreadInfo`) when UIA fails (e.g. SYSTEM on the secure
 //! desktop). The pure state machine ([`TextFocusTracker`], [`norm_rect`]) is unit-tested everywhere.
 
@@ -12,7 +14,10 @@ use crate::cursor::CursorUpdate;
 use crate::Rect;
 
 /// Poll period of the detector.
-pub const POLL_INTERVAL: Duration = Duration::from_millis(150);
+pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Poll period while the foreground window is fullscreen (game) or the client has a detached
+/// keyboard (so the on-screen keyboard is not needed anyway).
+pub const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// "No text focus" must persist this long before `active=false` is sent (focus hops between controls).
 pub const INACTIVE_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Rect changes smaller than this (normalised units, 0..=65535) are not re-sent.
@@ -203,13 +208,16 @@ pub fn run(
                 return;
             }
         }
-        let cur = det.detect(cap_rect());
+        // A fullscreen foreground window (game, F11 video) must not be probed through UIA: use the
+        // cheap caret check (no cross-process automation calls) and a slower cadence.
+        let fullscreen = crate::winperf::foreground_is_fullscreen();
+        let cur = if fullscreen { det.detect_light(cap_rect()) } else { det.detect(cap_rect()) };
         if let Some(u) = tracker.update(cur, Instant::now()) {
             if tx.send(u).is_err() {
                 return;
             }
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(if fullscreen || ext_last == Some(true) { SLOW_POLL_INTERVAL } else { POLL_INTERVAL });
     }
 }
 
@@ -316,6 +324,7 @@ mod imp {
             let join = std::thread::Builder::new()
                 .name("rv-textfocus-sta".into())
                 .spawn(move || {
+                    crate::winperf::eco_qos_this_thread("textfocus-sta");
                     if is_system {
                         let _ = crate::session_state::follow_input_desktop();
                     }
@@ -410,6 +419,11 @@ mod imp {
                 w.shutdown();
             }
             self.worker = StaWorker::spawn(self.is_system);
+        }
+
+        /// Caret-only detection (`GetGUIThreadInfo`): no UIA, safe to call while a game is foreground.
+        pub fn detect_light(&mut self, cap: Rect) -> Option<TextFocus> {
+            caret_focus(cap)
         }
 
         pub fn detect(&mut self, cap: Rect) -> Option<TextFocus> {
@@ -534,6 +548,9 @@ mod imp {
             Self
         }
         pub fn detect(&mut self, _cap: Rect) -> Option<TextFocus> {
+            None
+        }
+        pub fn detect_light(&mut self, _cap: Rect) -> Option<TextFocus> {
             None
         }
     }

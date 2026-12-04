@@ -865,6 +865,9 @@ fn make_type(subtype: GUID, cfg: &EncoderConfig, output: bool) -> Result<IMFMedi
         } else {
             e(t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32))?;
             e(t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32))?;
+            // Same BT.709 description on every path (best effort: plain attributes on the type).
+            let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         }
         Ok(t)
     }

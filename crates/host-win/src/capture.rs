@@ -165,6 +165,17 @@ impl CapturedFrame {
         }
     }
 
+    /// `Some((w, h))` when this GPU frame was already converted to NV12 (BT.709 limited) at the
+    /// encode size `w x h` by the capture; its texture is then NV12 and has no BGRA readback.
+    /// `width`/`height` always stay the desktop (source) size.
+    pub fn nv12_size(&self) -> Option<(u32, u32)> {
+        match &self.data {
+            FrameData::Cpu(_) => None,
+            #[cfg(windows)]
+            FrameData::Gpu(g) => g.nv12,
+        }
+    }
+
     /// Unique D3D11 device id assigned when the duplicator opened (`None` for CPU frames).
     pub fn device_id(&self) -> Option<u64> {
         match &self.data {
@@ -260,6 +271,8 @@ pub struct Capturer {
     last_enum: Option<Instant>,
     /// Keeps this thread on the input desktop (lock screen / UAC) when running as SYSTEM.
     follower: crate::session_state::DesktopFollower,
+    /// Encode size of the NV12 frames the encoder asked for (`None` = BGRA frames).
+    nv12_target: Option<(u32, u32)>,
 }
 
 impl Capturer {
@@ -290,7 +303,37 @@ impl Capturer {
             #[cfg(windows)]
             last_enum: None,
             follower: crate::session_state::DesktopFollower::new("capture", Duration::from_millis(250), false),
+            nv12_target: None,
         }
+    }
+
+    /// Asks the capture to hand over frames already converted to NV12 (BT.709 limited) at the
+    /// encode size, straight from the duplication surface (`None` = BGRA copies). Cheap; call it
+    /// every loop. The conversion silently falls back to BGRA frames if the driver refuses it, so
+    /// the consumer must accept both (see [`CapturedFrame::nv12_size`]).
+    pub fn set_nv12_target(&mut self, target: Option<(u32, u32)>) {
+        if self.nv12_target == target {
+            return;
+        }
+        self.nv12_target = target;
+        if let Some(d) = self.dup.as_mut() {
+            d.set_nv12_target(target);
+        }
+    }
+
+    /// Drops the current duplication so the next `acquire` re-opens it and delivers the whole
+    /// current screen as a fresh first frame (used when a retained frame can no longer be used,
+    /// e.g. a pre-converted NV12 frame whose encode size changed).
+    pub fn reopen(&mut self) {
+        self.dup = None;
+        #[cfg(windows)]
+        {
+            self.gdi = None;
+        }
+        self.retry_at = Instant::now();
+        self.backoff = Duration::from_millis(50);
+        self.fail_since = None;
+        self.switched_or_reopened = true;
     }
 
     /// Whether re-enumeration should prefer an attached virtual output if `prefer`
@@ -395,7 +438,8 @@ impl Capturer {
         if Instant::now() >= self.retry_at {
             self.follower.poll_now(); // be on the right desktop before duplicating
             match DesktopDuplicator::open_opts(self.prefer.as_deref(), self.prefer_virtual) {
-                Ok(d) => {
+                Ok(mut d) => {
+                    d.set_nv12_target(self.nv12_target);
                     self.rect = d.desktop_rect();
                     self.prefer = Some(d.device_name().to_string());
                     #[cfg(windows)]
@@ -547,6 +591,7 @@ impl DesktopDuplicator {
     pub fn size(&self) -> (u32, u32) {
         (0, 0)
     }
+    pub fn set_nv12_target(&mut self, _target: Option<(u32, u32)>) {}
     pub fn acquire(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         Err(HostError::Unsupported("DXGI Desktop Duplication needs Windows"))
     }

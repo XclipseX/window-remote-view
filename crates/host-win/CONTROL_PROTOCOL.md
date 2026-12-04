@@ -94,6 +94,14 @@ Protocol differences (all additive):
 {"cmd":"stop"}
 ```
 
+Host args added 2026-12-04: `--game-priority on|off` (default `on`) lowers the GPU scheduling
+priority of the capture/convert D3D11 device (`IDXGIDevice::SetGPUThreadPriority(-3)`) so a game on
+the same GPU wins; the process opts out of timer-resolution throttling
+(`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`) so `timeBeginPeriod(1)` is honoured on Windows 11.
+Video: every encoder path produces BT.709 limited-range 4:2:0 and (HEVC) the SPS VUI says so
+(`video_full_range_flag=0`, primaries/transfer/matrix = 1); the `StreamConfig` message is unchanged.
+Env `RV_AMF_INPUT=bgra` forces the old AMF BGRA-direct input (default is NV12 converted in capture).
+
 `set_idle_fps` (0 = off, else 1..=240; host arg `--idle-fps N`, default 10) sets the minimum
 floor FPS allowed when the screen is static (never drops below `N` FPS by repeating the last
 frame when `N > 0`, clamped to `fps`; `0` keeps 1 FPS keepalive). Active content always runs up
