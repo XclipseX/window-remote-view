@@ -445,7 +445,7 @@ impl DesktopDuplicator {
                 // recomposition): skip convert + encode. Safety valve: every 30th such frame is
                 // delivered anyway so a driver with incomplete metadata can never freeze the stream.
                 self.noop_run += 1;
-                if self.noop_run % 30 != 0 {
+                if !self.noop_run.is_multiple_of(30) {
                     let _ = self.dup.ReleaseFrame();
                     return Ok(None);
                 }
@@ -466,6 +466,7 @@ impl DesktopDuplicator {
             // view on the DXGI texture) and release it: no 19.6 MB BGRA copy, only the 7.4 MB NV12.
             // Any failure falls back to the copy path below for this duplicator.
             if let Some(out) = self.nv12_target {
+                use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB};
                 let is_bgra = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
                 if !self.nv12_disabled && is_bgra {
                     match self.convert_nv12(&tex, (desc.Width, desc.Height), out) {
