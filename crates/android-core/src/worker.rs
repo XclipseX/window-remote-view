@@ -263,7 +263,7 @@ fn run<I: DatagramIo, S: EventSink>(
         return;
     }
     let mut last_start = Instant::now();
-    let connect_started = Instant::now();
+    let mut connect_started = Instant::now();
     let mut attempt: u32 = 0;
     let mut timeout_reported = false;
     let mut established_at: Option<Instant> = None;
@@ -353,6 +353,9 @@ fn run<I: DatagramIo, S: EventSink>(
                     st.upload.clear();
                     failed = false;
                     last_start = Instant::now();
+                    connect_started = last_start;
+                    timeout_reported = false;
+                    st.total_dg = 0;
                     attempt = 0;
                     let _ = client.start();
                 }

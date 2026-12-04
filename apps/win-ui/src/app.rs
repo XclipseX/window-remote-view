@@ -884,6 +884,7 @@ impl App {
                     self.log(LogLevel::Error, msg.clone());
                     self.error = Some(msg);
                     self.status = Some(StatusEvent {
+                        lan: Default::default(),
                         state: State::Error,
                         link: Link::None,
                         peer: None,
@@ -1057,6 +1058,7 @@ impl App {
         let el = d.started.elapsed().as_secs_f32();
         let mk = |state, msg: &str| {
             HostEvent::Status(StatusEvent {
+                lan: Default::default(),
                 state,
                 link: Link::Usb,
                 peer: Some("Galaxy Tab S10+".into()),
@@ -1068,6 +1070,7 @@ impl App {
         if d.tick == 0 {
             d.tick = 1;
             evs.push(HostEvent::Status(StatusEvent {
+                lan: Default::default(),
                 state: State::Waiting,
                 link: Link::None,
                 peer: None,
@@ -1186,9 +1189,9 @@ impl App {
                 if self.cfg.mode == Mode::Usb {
                     "Cắm cáp USB; thiết bị tự được nhận diện, không cần nhập mã".into()
                 } else if self.cfg.mode == Mode::Both {
-                    "Cắm cáp USB (tự nhận) hoặc mở ứng dụng trên thiết bị nhận qua Wi-Fi và nhập mã PIN".into()
+                    "Cắm cáp USB (tự nhận) hoặc mở ứng dụng trên thiết bị nhận qua Wi-Fi và chạm tên máy này (không cần mã PIN)".into()
                 } else {
-                    "Mở ứng dụng trên thiết bị nhận và nhập mã PIN".into()
+                    "Mở ứng dụng trên thiết bị nhận và chạm tên máy này (không cần mã PIN)".into()
                 },
             ),
             View::Connecting => (Color32::from_rgb(235, 170, 40), "Đang kết nối", "Đang thiết lập kết nối an toàn...".into()),
@@ -1269,7 +1272,7 @@ impl App {
                 });
             });
             let hint = match self.cfg.mode {
-                Mode::Both => "Mặc định: USB và Wi-Fi/LAN cùng lúc (tối đa 2 thiết bị, mỗi đường một thiết bị). USB tự nhận diện; thiết bị Wi-Fi nhập mã PIN bên dưới. Kích thước màn hình ảo theo thiết bị USB.",
+                Mode::Both => "Mặc định: USB và Wi-Fi/LAN cùng lúc (tối đa 2 thiết bị, mỗi đường một thiết bị). USB tự nhận diện; thiết bị Wi-Fi chỉ cần chạm tên máy này (không cần mã PIN). Kích thước màn hình ảo theo thiết bị USB.",
                 Mode::Usb => "Cắm cáp USB, độ trễ thấp nhất. Thiết bị tự được nhận diện, không cần nhập mã; driver USB tự cài ở lần đầu.",
                 Mode::Lan => "Cùng mạng Wi-Fi/LAN với thiết bị nhận",
                 Mode::Adb => "Qua adb reverse, cần bật Gỡ lỗi USB trên thiết bị",
@@ -1283,7 +1286,29 @@ impl App {
 
     fn pin_card(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(RichText::new("Mã PIN ghép nối").strong());
+            ui.label(RichText::new("Kết nối Wi-Fi / LAN").strong());
+            let lan = self.status.as_ref().map(|s| s.lan.clone()).unwrap_or_default();
+            if let Some(e) = &lan.lan_error {
+                ui.colored_label(Color32::from_rgb(230, 70, 60), e);
+            } else if self.running {
+                ui.colored_label(Color32::from_rgb(40, 190, 110), "Cổng UDP 47800 đang lắng nghe");
+            }
+            if lan.lan_ips.is_empty() {
+                ui.weak("Không cần mã PIN: mở ứng dụng trên thiết bị nhận cùng Wi-Fi rồi chạm tên máy này.");
+            } else {
+                ui.weak(format!("Không cần mã PIN. Thiết bị nhận thấy máy này ở: {}", lan.lan_ips.join(", ")));
+            }
+            if let Some(b) = &lan.build {
+                let gui = crate::update::BUILD_SHA;
+                let skew = gui != "dev" && b != "unknown" && !gui.is_empty() && !b.starts_with(&gui[..gui.len().min(7)]) && !gui.starts_with(&b[..b.len().min(7)]);
+                if skew {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 160, 40),
+                        format!("Phiên bản host ({}) khác giao diện ({}): hãy khởi động lại dịch vụ / cập nhật", &b[..b.len().min(7)], &gui[..gui.len().min(7)]),
+                    );
+                }
+            }
+            ui.collapsing("Mã PIN dự phòng / QR", |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let text = match &self.pin {
@@ -1310,6 +1335,7 @@ impl App {
                         draw_qr(ui, &payload, 150.0);
                     }
                 });
+            });
             });
         });
     }

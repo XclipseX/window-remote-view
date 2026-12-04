@@ -197,10 +197,12 @@ where
         .spawn(move || {
             crate::glue::tune_current_thread(crate::glue::ThreadRole::UdpRecv);
             let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
+            let mut consecutive_errs: u32 = 0;
             while !stop_flag.load(Ordering::Relaxed) {
                 match recv_sock.recv(&mut buf) {
                     Ok(0) => continue,
                     Ok(n) => {
+                        consecutive_errs = 0;
                         recv_stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                         recv_stats.dgrams_in.fetch_add(1, Ordering::Relaxed);
                         recv_stats.clear_error();
@@ -226,11 +228,22 @@ where
                         continue;
                     }
                     Err(e) => {
-                        if !stop_flag.load(Ordering::Relaxed) {
-                            recv_stats.record_error(format!("udp recv: {e}"));
-                            log::warn!("rv-udp-recv exited on socket error: {e}");
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
                         }
-                        break;
+                        // Transient socket errors (network switch, ENOBUFS, ...) must not end the session's
+                        // only reader: keep going, give up only after a long unbroken run of errors.
+                        recv_stats.record_error(format!("udp recv: {e}"));
+                        consecutive_errs += 1;
+                        if consecutive_errs == 1 || consecutive_errs % 100 == 0 {
+                            log::warn!("rv-udp-recv socket error #{consecutive_errs} (continuing): {e}");
+                        }
+                        if consecutive_errs > 500 {
+                            log::warn!("rv-udp-recv exiting after {consecutive_errs} consecutive socket errors");
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
                     }
                 }
             }
@@ -288,6 +301,7 @@ impl DiscoveryHandle {
             .name("rv-lan-disc".into())
             .spawn(move || {
                 let mut seen: HashMap<[u8; 16], (String, String)> = HashMap::new();
+                let mut errs: u32 = 0;
                 let mut local = rv_transport::discovery::local_v4_nets();
                 let mut local_at = std::time::Instant::now();
                 let mut buf = [0u8; 512];
@@ -300,7 +314,8 @@ impl DiscoveryHandle {
                                     local = rv_transport::discovery::local_v4_nets();
                                     local_at = std::time::Instant::now();
                                 }
-                                let ip = rv_transport::discovery::pick_host_ip(from.ip(), &announce.ips, &local);
+                                let prefer = seen.get(&announce.host_id).and_then(|(_, a)| a.parse::<SocketAddr>().ok()).map(|a| a.ip());
+                                let ip = rv_transport::discovery::pick_host_ip(from.ip(), &announce.ips, &local, prefer);
                                 let addr = SocketAddr::new(ip, announce.port).to_string();
                                 let changed = seen
                                     .get(&announce.host_id)
@@ -328,10 +343,15 @@ impl DiscoveryHandle {
                             continue;
                         }
                         Err(e) => {
-                            if !stop_flag.load(Ordering::Relaxed) {
-                                log::warn!("rv-lan-disc stopped on error: {e}");
+                            if stop_flag.load(Ordering::Relaxed) {
+                                break;
                             }
-                            break;
+                            // Never stop discovery on a transient error (Wi-Fi roam, ICMP reset, ...).
+                            errs += 1;
+                            if errs == 1 || errs % 60 == 0 {
+                                log::warn!("rv-lan-disc socket error #{errs} (continuing): {e}");
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
                         }
                     }
                 }

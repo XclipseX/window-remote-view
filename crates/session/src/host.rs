@@ -72,6 +72,7 @@ pub struct HostSession<I: DatagramIo> {
     pending: Option<Pending>,
     events: VecDeque<HostSessionEvent>,
     loss: f32,
+    loss_floor: f32,
     codec: u8,
     epoch: Instant,
     last_msg1: Option<Instant>,
@@ -96,6 +97,7 @@ impl<I: DatagramIo> HostSession<I> {
             pending: None,
             events: VecDeque::new(),
             loss: 0.0,
+            loss_floor: 0.0,
             codec: codec_flags::CODEC_H265,
             epoch: now,
             last_msg1: None,
@@ -134,6 +136,17 @@ impl<I: DatagramIo> HostSession<I> {
     /// Loss estimate (0..1) used for FEC sizing; updated from client FeedbackStats.
     pub fn set_loss(&mut self, loss: f32) {
         self.loss = loss.clamp(0.0, 1.0);
+    }
+
+    /// Minimum loss assumed for FEC sizing regardless of feedback (Wi-Fi: parity from the first
+    /// frame instead of >= 1 s after the first damage). 0 disables the floor.
+    pub fn set_loss_floor(&mut self, floor: f32) {
+        self.loss_floor = floor.clamp(0.0, 1.0);
+    }
+
+    /// Last loss estimate reported by the client (0..1).
+    pub fn reported_loss(&self) -> f32 {
+        self.loss
     }
 
     /// Legacy event stream (no lifecycle events); see [`HostSessionEvent`].
@@ -274,6 +287,8 @@ impl<I: DatagramIo> HostSession<I> {
                     return Err(SessionError::Locked(left));
                 }
                 match &self.pending {
+                    // Client re-sent msg3 (UDP, no ack) after we already accepted it: harmless.
+                    None if self.is_established() && sid == self.session_id => return Ok(()),
                     None => return Err(SessionError::Handshake("unexpected msg3")),
                     Some(p) if p.session_id != sid => return Err(SessionError::SessionId),
                     _ => {}
@@ -322,7 +337,7 @@ impl<I: DatagramIo> HostSession<I> {
         data: &[u8],
         keyframe: bool,
     ) -> Result<usize> {
-        let loss = self.loss;
+        let loss = self.loss.max(self.loss_floor);
         let codec = self.codec;
         // Prefix the real length: VideoPacket has no frame_len field, and
         // shards are zero-padded to equal size.

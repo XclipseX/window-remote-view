@@ -15,7 +15,16 @@
 //!
 //! Single-transport modes (`--usb`, `--lan`, `--adb`, auto) keep using `run_session` in `engine.rs`.
 
+use super::lanpace::{FecCtl, RateCtl};
 use super::*;
+
+/// Minimum spacing between key frames granted to LAN `RequestIdr`s (loss storms must not trigger an
+/// IDR storm: IDRs are the biggest bursts and cause more loss). Value = `mono_ms()` of the last grant.
+static LAST_IDR_GRANT_MS: AtomicU64 = AtomicU64::new(0);
+const IDR_COALESCE_MS: u64 = 250;
+/// With a Wi-Fi client streaming and no key frame for this long, force one (cheap on LAN; heals
+/// anything the client could not detect, e.g. a fully lost frame while the screen is static).
+const LAN_SAFETY_IDR: Duration = Duration::from_secs(5);
 
 /// What a client said in `Hello`.
 #[derive(Clone, Copy)]
@@ -65,6 +74,13 @@ struct Client {
     input_system: bool,
     last_input_reattach: Option<Instant>,
     last_log_flush: Instant,
+    /// Wi-Fi only: FEC parity floor and AIMD bitrate controller fed by `FeedbackStats`.
+    fec: FecCtl,
+    rate: RateCtl,
+    loss_permille: u16,
+    last_fb_log: Instant,
+    /// Why the link was lost (GUI status / log).
+    lost_reason: String,
 }
 
 impl Drop for Client {
@@ -95,6 +111,10 @@ impl Client {
             HostSession::new(transport, ctx.kp.clone(), &session_otp, rv_session::USB_HOST_ID).map_err(|e| e.to_string())?;
         session.set_codec(rv_proto::codec_flags::CODEC_H264);
         session.set_reliable(reliable);
+        let fec = FecCtl::new();
+        if !reliable {
+            session.set_loss_floor(fec.floor());
+        }
         Ok(Self {
             link,
             session,
@@ -130,7 +150,19 @@ impl Client {
             input_system: crate::session_state::running_as_system(),
             last_input_reattach: None,
             last_log_flush: Instant::now(),
+            fec,
+            rate: RateCtl::new(),
+            loss_permille: 0,
+            last_fb_log: Instant::now(),
+            lost_reason: String::new(),
         })
+    }
+
+    /// Wi-Fi: follow the encoder bitrate with the send pacer.
+    fn set_pace_rate(&mut self, bitrate_bps: u64) {
+        if let TransportKind::Lan(h) = &self.session.io_mut().kind {
+            h.pace.set_stream_bitrate(bitrate_bps);
+        }
     }
 
     fn lan_addr(&self) -> Option<String> {
@@ -189,6 +221,7 @@ impl Client {
                 Ok(None) => break,
                 Err(e) => {
                     warn!("link lost ({}): {e}", self.link);
+                    self.lost_reason = e;
                     self.lost = true;
                     return;
                 }
@@ -264,6 +297,10 @@ impl Client {
                     self.state = State::Connected;
                     self.message = "Đã kết nối, đang chuẩn bị truyền hình ảnh".into();
                     ctx.send_stream_config(&mut self.session);
+                    if let Some(a) = ctx.active {
+                        self.set_pace_rate(a.bitrate_bps as u64);
+                    }
+                    LAST_IDR_GRANT_MS.store(mono_ms(), Ordering::Relaxed);
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                     self.dirty = true;
@@ -346,8 +383,17 @@ impl Client {
                     }
                 }
                 HostSessionEvent::Control(ControlMessage::RequestIdr) => {
-                    ctx.sh.idr.store(true, Ordering::Relaxed);
-                    ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    // Wi-Fi clients ask on every loss (backoff on their side); coalesce so a burst of
+                    // requests (or the one right after Established) yields ONE key frame.
+                    let now = mono_ms();
+                    let last = LAST_IDR_GRANT_MS.load(Ordering::Relaxed);
+                    if self.reliable || now.saturating_sub(last) >= IDR_COALESCE_MS {
+                        LAST_IDR_GRANT_MS.store(now, Ordering::Relaxed);
+                        ctx.sh.idr.store(true, Ordering::Relaxed);
+                        ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    } else if self.last_fb_log.elapsed() >= Duration::from_secs(5) {
+                        debug!("client {}: RequestIdr coalesced ({} ms since last key frame request)", self.link, now.saturating_sub(last));
+                    }
                 }
                 HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
                     self.paused = p;
@@ -406,9 +452,30 @@ impl Client {
                     self.peer = Some(name);
                     self.dirty = true;
                 }
-                HostSessionEvent::Control(ControlMessage::FeedbackStats { rtt_us, decode_us, .. }) => {
+                HostSessionEvent::Control(ControlMessage::FeedbackStats { rtt_us, decode_us, loss_permille, recv_kbps }) => {
                     self.rtt_us = Some(rtt_us);
                     self.decode_us = (decode_us > 0).then_some(decode_us);
+                    if !self.reliable {
+                        self.loss_permille = loss_permille;
+                        self.fec.on_feedback(loss_permille);
+                        self.session.set_loss_floor(self.fec.floor());
+                        let before = self.rate.pct();
+                        if let Some(pct) = self.rate.on_feedback(loss_permille, rtt_us, Instant::now()) {
+                            info!(
+                                "LAN rate control: bitrate {before}% -> {pct}% (loss {loss_permille} permille, rtt {} us, recv {recv_kbps} kbps)",
+                                rtt_us
+                            );
+                        }
+                        if loss_permille > 0 && self.last_fb_log.elapsed() >= Duration::from_secs(5) {
+                            self.last_fb_log = Instant::now();
+                            info!(
+                                "LAN feedback: loss {loss_permille} permille, rtt {} us, recv {recv_kbps} kbps, fec floor {:.3}, rate {}%",
+                                rtt_us,
+                                self.fec.floor(),
+                                self.rate.pct()
+                            );
+                        }
+                    }
                 }
                 HostSessionEvent::Control(ControlMessage::LogChunk { name, seq, last, data }) => {
                     if let Some(done) = self.logs.push(&name, seq, last, &data, Instant::now()) {
@@ -635,6 +702,13 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
     let stats_epoch = Instant::now();
     let mut frame_stats = crate::frame_stats::FrameStats::new();
     let mut sync_needed = true;
+    let mut last_key_sent = Instant::now();
+    ctx.sh.lan_open.store(ctx.args.otp.is_none(), Ordering::Relaxed);
+    info!(
+        "both: LAN pairing mode = {} (host build {})",
+        if ctx.args.otp.is_none() { "open / PIN-less (code 000000)" } else { "PIN (--otp)" },
+        crate::sysinfo::GIT_SHA
+    );
     ctx.set_status(State::Waiting, "none", None, "Đang chờ thiết bị: cắm cáp USB hoặc kết nối qua Wi-Fi/LAN");
 
     loop {
@@ -655,9 +729,25 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                 let mut host_id = [0u8; 16];
                 host_id.copy_from_slice(&ctx.kp.public_bytes()[..16]);
                 match open_lan(ctx.args.bind, host_id, ctx.sh.clone()) {
-                    Ok(h) => ctx.lan = Some(h),
+                    Ok(h) => {
+                        ctx.lan = Some(h);
+                        if ctx.sh.lan_error.lock().map(|mut g| g.take().is_some()).unwrap_or(false) {
+                            info!("LAN: cổng {} đã mở lại bình thường", ctx.args.bind.port());
+                            ctx.emit_status();
+                        }
+                    }
                     Err(e) => {
                         warn!("LAN: {e}; USB vẫn hoạt động, thử lại sau 5 s");
+                        let msg = format!(
+                            "Wi-Fi/LAN không dùng được: không mở được cổng UDP {} ({e}). Có thể chương trình khác đang chiếm cổng \
+                             (kiểm tra: netstat -ano -p UDP | findstr {}). Đang thử lại mỗi 5 giây.",
+                            ctx.args.bind.port(),
+                            ctx.args.bind.port()
+                        );
+                        let changed = ctx.sh.lan_error.lock().map(|mut g| g.replace(msg.clone()).as_deref() != Some(msg.as_str())).unwrap_or(false);
+                        if changed {
+                            ctx.emit_status();
+                        }
                         lan_retry = Instant::now() + Duration::from_secs(5);
                     }
                 }
@@ -721,7 +811,12 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             sync_needed = true;
         }
         if lan.as_ref().is_some_and(|c| c.lost || c.done) {
-            if lan.as_ref().is_some_and(|c| c.lost) {
+            if let Some(c) = lan.as_ref().filter(|c| c.lost) {
+                let msg = format!("Wi-Fi/LAN: bộ nhận UDP dừng ({}), đang mở lại cổng {}", c.lost_reason, ctx.args.bind.port());
+                if let Ok(mut g) = ctx.sh.lan_error.lock() {
+                    *g = Some(msg);
+                }
+                ctx.emit_status();
                 ctx.lan = None; // the UDP receiver died: bind a fresh socket
                 lan_retry = Instant::now() + Duration::from_secs(1);
             }
@@ -730,6 +825,23 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             ctx.sh.reliable_link.store(true, Ordering::Relaxed);
             ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
             sync_needed = true;
+        }
+
+        // ---- Wi-Fi congestion control: scale the encoder bitrate (never above the user's setting) ----
+        {
+            let usb_now = usb.as_ref().is_some_and(|c| c.established);
+            let want = match lan.as_ref().filter(|c| c.established && !c.reliable) {
+                Some(c) if !usb_now => c.rate.pct(),
+                _ => 100,
+            };
+            if ctx.sh.lan_rate_pct.swap(want, Ordering::Relaxed) != want {
+                info!("LAN rate control: encoder bitrate scale -> {want}%");
+                ctx.sh.bump();
+            }
+            if lan.as_ref().is_some_and(|c| c.streaming) && last_key_sent.elapsed() >= LAN_SAFETY_IDR {
+                last_key_sent = Instant::now();
+                ctx.sh.idr.store(true, Ordering::Relaxed);
+            }
         }
 
         // ---- shared settings + status ----
@@ -752,6 +864,9 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                             ctx.send_stream_config(&mut c.session);
                         }
                     }
+                    if let Some(c) = lan.as_mut() {
+                        c.set_pace_rate(a.bitrate_bps as u64);
+                    }
                 }
                 Ok(VideoEvent::Bitrate(bps)) => {
                     if let Some(a) = ctx.active.as_mut() {
@@ -761,6 +876,9 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                         if c.established {
                             ctx.send_stream_config_only(&mut c.session);
                         }
+                    }
+                    if let Some(c) = lan.as_mut() {
+                        c.set_pace_rate(bps as u64);
                     }
                 }
                 Ok(VideoEvent::Stats { fps, kbps, encode_ms }) => {
@@ -819,6 +937,9 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                 Ok(v) => {
                     did_work = true;
                     let mut any = false;
+                    if v.key {
+                        last_key_sent = Instant::now();
+                    }
                     for c in usb.iter_mut().chain(lan.iter_mut()) {
                         if c.established && !c.paused && c.send_video(&*ctx, &v) {
                             any = true;

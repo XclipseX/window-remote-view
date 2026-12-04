@@ -797,3 +797,90 @@ fn reliable_host_allows_50ms_msg1_retry_while_lan_keeps_500ms() {
         .handle_datagram_from(1, &lan_m1, t0 + HANDSHAKE_MIN_INTERVAL)
         .unwrap();
 }
+
+fn host_requests_seen(r: &mut Rig) -> usize {
+    let mut n = 0;
+    while let Some(ev) = r.host.poll_event() {
+        if matches!(ev, HostEvent::Control(ControlMessage::RequestIdr)) {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn client_requests_idr_after_eviction_with_backoff() {
+    let mut r = rig("123456", 0.0);
+    r.connect();
+    events_c(&mut r);
+    host_requests_seen(&mut r);
+    // frame 0 (key) complete, frame 1 loses a shard (no FEC) -> evicted -> one RequestIdr.
+    let f = frame_bytes(0, 5_000);
+    r.host.send_video_frame(0, 0, &f, true).unwrap();
+    r.pump();
+    let f = frame_bytes(1, 5_000);
+    r.host.send_video_frame(1, 16_667, &f, false).unwrap();
+    let mut dgs = drain(&r.to_client);
+    dgs.pop();
+    for d in dgs {
+        r.client.handle_datagram_at(&d, r.now).unwrap();
+    }
+    r.advance(Duration::from_millis(300));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1);
+    assert_eq!(r.client.idr_requests(), 1);
+    // A second loss right away is rate limited ...
+    r.client.idr_pending_for_test();
+    r.advance(Duration::from_millis(100));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 0);
+    // ... and goes out once the backoff elapsed.
+    r.advance(Duration::from_millis(1100));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1);
+}
+
+#[test]
+fn client_requests_idr_on_frame_id_gap() {
+    let mut r = rig("123456", 0.0);
+    r.connect();
+    events_c(&mut r);
+    host_requests_seen(&mut r);
+    for (id, key) in [(0u32, true), (1, false), (3, false)] {
+        let f = frame_bytes(id, 3_000);
+        r.host.send_video_frame(id, id * 16_667, &f, key).unwrap();
+        r.pump();
+    }
+    r.advance(Duration::from_millis(100));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1);
+}
+
+#[test]
+fn duplicate_msg3_is_ignored_by_established_host() {
+    let mut r = rig("123456", 0.0);
+    r.client.start().unwrap();
+    r.pump();
+    assert!(r.host.is_established());
+    // client keeps re-sending msg3 until it hears the host; the host must not complain
+    r.advance(Duration::from_millis(400));
+    r.client.tick(r.now);
+    let errs = r.pump();
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(r.host.is_established());
+}
+
+#[test]
+fn host_loss_floor_adds_parity() {
+    let mut r = rig("123456", 0.0);
+    r.connect();
+    let f = frame_bytes(0, 20_000);
+    let plain = r.host.send_video_frame(0, 0, &f, true).unwrap();
+    r.host.set_loss_floor(0.02);
+    let with = r.host.send_video_frame(1, 0, &f, false).unwrap();
+    assert!(with > plain, "{with} vs {plain}");
+}

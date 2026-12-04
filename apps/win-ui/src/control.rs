@@ -26,6 +26,9 @@ pub enum Link {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct StatusEvent {
+    /// Wi-Fi/LAN health reported by the host (additive; absent on older hosts).
+    #[serde(flatten, default)]
+    pub lan: LanInfo,
     pub state: State,
     #[serde(default)]
     pub link: Link,
@@ -35,6 +38,23 @@ pub struct StatusEvent {
     pub otp: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+/// Wi-Fi/LAN info added to `status` events (all optional for backward compatibility).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct LanInfo {
+    /// Bind / receiver error of the UDP 47800 socket, shown in red.
+    #[serde(default)]
+    pub lan_error: Option<String>,
+    /// IPv4 addresses the beacon is sent on (`ip (adapter)`).
+    #[serde(default)]
+    pub lan_ips: Vec<String>,
+    /// `open` (PIN-less) or `pin`.
+    #[serde(default)]
+    pub lan_pairing: Option<String>,
+    /// Git sha of the running host worker (compare with the GUI to spot version skew).
+    #[serde(default)]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]

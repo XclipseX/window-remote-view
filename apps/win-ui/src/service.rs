@@ -1609,29 +1609,77 @@ mod imp {
         }
     }
 
+    /// Decodes a `FirewallRules` registry value: REG_SZ is UTF-16LE (reading it as UTF-8 never matched,
+    /// so the rules used to be deleted and re-added every minute). A UTF-8 fallback keeps odd values working.
+    fn decode_reg_sz(bytes: &[u8]) -> String {
+        if bytes.len() >= 2 && bytes.len() % 2 == 0 && (bytes[1] == 0 || bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count() * 2 > bytes.len() / 2) {
+            let u: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&u).trim_end_matches('\0').to_string()
+        } else {
+            String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string()
+        }
+    }
+
+    /// `v2.31|Action=Allow|Active=TRUE|Dir=In|...|Name=<name>|...`: exact `|`-delimited field match.
+    fn rule_value_matches(value: &str, name: &str) -> bool {
+        let want_name = format!("Name={name}");
+        let (mut n, mut active, mut allow) = (false, false, false);
+        for f in value.split('|') {
+            if f == want_name {
+                n = true;
+            } else if f == "Active=TRUE" {
+                active = true;
+            } else if f == "Action=Allow" {
+                allow = true;
+            }
+        }
+        n && active && allow
+    }
+
     /// Checks Windows Defender Firewall rule registry storage directly (<0.5 ms, locale-independent)
-    /// verifying the rule is both `Active=TRUE` and `Action=Allow`; falls back to `netsh` if needed.
+    /// verifying the rule is both `Active=TRUE` and `Action=Allow`; when the registry has no matching
+    /// entry it asks `netsh` before declaring the rule missing.
     fn firewall_rule_active(name: &str) -> bool {
         use winreg::{enums::*, RegKey};
         const FW_RULES: &str =
             r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
         if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(FW_RULES, KEY_READ) {
-            let needle_name = format!("Name={name}");
-            let mut saw_any_entry = false;
             for item in key.enum_values().flatten() {
-                saw_any_entry = true;
-                let s = String::from_utf8_lossy(&item.1.bytes);
-                if s.contains(&needle_name) && s.contains("Active=TRUE") && s.contains("Action=Allow") {
+                if rule_value_matches(&decode_reg_sz(&item.1.bytes), name) {
                     return true;
                 }
             }
-            if saw_any_entry {
-                return false;
-            }
         }
+        // Not in the registry (or no access): `show rule` exits 0 only when a rule matches. It does
+        // not check Active/Allow, but a rule that exists is far more likely fine than worth deleting.
         let arg = format!("name={name}");
         run_hidden("netsh", &["advfirewall", "firewall", "show", "rule", &arg])
             .is_ok_and(|st| st.success())
+    }
+
+    #[cfg(test)]
+    mod fw_tests {
+        use super::{decode_reg_sz, rule_value_matches};
+
+        #[test]
+        fn utf16_registry_value_matches() {
+            let s = "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=47800|Profile=Public|Name=RemoteView UDP 47800 In|Desc=x|";
+            let mut b: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            b.extend_from_slice(&[0, 0]);
+            let d = decode_reg_sz(&b);
+            assert!(rule_value_matches(&d, "RemoteView UDP 47800 In"));
+            assert!(!rule_value_matches(&d, "RemoteView UDP 47800 Out"));
+            assert!(!rule_value_matches(&d.replace("Active=TRUE", "Active=FALSE"), "RemoteView UDP 47800 In"));
+            assert!(!rule_value_matches(&d.replace("Action=Allow", "Action=Block"), "RemoteView UDP 47800 In"));
+            // prefix of another rule name must not match
+            assert!(!rule_value_matches(&d, "RemoteView UDP 47800"));
+        }
+
+        #[test]
+        fn utf8_fallback_still_works() {
+            let d = decode_reg_sz(b"v2.31|Action=Allow|Active=TRUE|Name=A|");
+            assert!(rule_value_matches(&d, "A"));
+        }
     }
 
     /// True when both inbound and outbound UDP 47800 firewall rules are present and active.

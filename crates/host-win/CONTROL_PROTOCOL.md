@@ -49,6 +49,10 @@ Protocol differences (all additive):
 ```
 
 * `status` is emitted on every state change and again when the OTP changes.
+* `status` also carries (additive, older GUIs ignore them): `lan_error` (string, only present while the
+  UDP 47800 socket is broken, e.g. port busy), `lan_ips` (array of `"ip (adapter)"` the Wi-Fi beacon is
+  sent on), `lan_pairing` (`"open"` = PIN-less code 000000, `"pin"` = `--otp`), `build` (git sha of the
+  worker; the GUI compares it with its own to flag version skew).
   `state=error` with exit code 1 is also emitted on fatal startup failure (`otp` may be "").
   After a client disconnect the host goes back to `waiting` (it never exits by itself).
 * `stats` every 1 s while `streaming`; `rtt_ms` and `decode_ms` are `null` until the client
@@ -162,3 +166,23 @@ Không phải JSON stdout: hai thông điệp điều khiển trên đường tr
 - `0x14 ExternalKeyboard` (host -> client, 1 byte): `present u8`. Laptop có bàn phím rời (USB `HID#VID_` / Bluetooth `BTHENUM`/`{00001124`; bỏ qua ACPI/i8042/I2C và thiết bị ảo `Root#`/RDP/TeamViewer; `GetRawInputDeviceList` poll 3 s, gửi lại mỗi lần poll, log khi đổi). Android nhận qua `STATE_EXTERNAL_KEYBOARD (14)` message `"1"`/`"0"` và không tự bật bàn phím ảo khi cờ bật (hoặc khi Android có bàn phím vật lý), nếu công tắc "Không tự bật khi có bàn phím rời" bật (mặc định).
 - `0x13 ShowWindowsKeyboard` (client -> host, 1 byte): `show u8`. Host mở TabTip.exe (dự phòng osk.exe) hoặc đóng.
 Android nhận `TextInputFocus` qua `NativeBridge.STATE_TEXT_FOCUS (13)` với message `"<active> <x> <y> <w> <h> <password>"`.
+
+
+## Wi-Fi/LAN discovery beacon (UDP 47800, `rv_transport::discovery`)
+`RVD1 | host_id(16) | port(2 BE) | name_len(1) | name` followed by an OPTIONAL extension (receivers that
+predate it ignore trailing bytes, senders that predate it omit it):
+`0xE1 | flags(1) | build(4 BE, first 32 bits of the git sha) | n_ips(1) | ipv4(4) * n_ips`.
+`flags` bit0 = open (PIN-less) pairing. The host sends one beacon per tick on EVERY up IPv4 adapter
+(virtual Hyper-V/WSL/VPN adapters skipped when a real one exists) from a socket bound to that adapter, to
+its subnet-directed broadcast, 255.255.255.255 and 239.255.77.77, listing all host IPs; the client uses
+the beacon source IP when it is on one of its own subnets, else the advertised IP that is.
+
+## Loss recovery (Wi-Fi), no wire change
+* Client sends `RequestIdr` when frames are evicted / a frame-id gap appears (>= 500 ms apart, backoff
+  to 2 s); the host coalesces requests closer than 250 ms into one key frame.
+* Client sends an extra `FeedbackStats` (>= 250 ms apart) as soon as `loss_permille` rises.
+* Host: FEC parity floor 2 % for Wi-Fi (dropped after 10 clean feedbacks), AIMD encoder bitrate scale
+  30..100 % of the user's quality (only while Wi-Fi is the only streaming client), LAN datagrams paced
+  (video token bucket 4x bitrate in 160..600 Mbps, control/audio/handshake unpaced) by `rv-lan-pacer`.
+* Client re-sends the handshake msg3 up to 3x (300 ms apart) until the host answers; the host ignores
+  duplicates silently.

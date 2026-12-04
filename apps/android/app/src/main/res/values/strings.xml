@@ -8,7 +8,7 @@
     <string name="home_id_hint">ID máy tính (ví dụ 123 456 789)</string>
     <string name="home_connect_button">Kết nối</string>
     <string name="home_lan_hosts">Máy trong mạng LAN</string>
-    <string name="home_lan_empty">Chưa tìm thấy máy nào trong mạng LAN</string>
+    <string name="home_lan_empty">Chưa tìm thấy máy nào trong mạng LAN. Kiểm tra cùng Wi-Fi, tường lửa Windows (UDP 47800) và quyền Mạng nội bộ của app, hoặc nhập địa chỉ IP của laptop (ví dụ 192.168.1.5) ở ô Kết nối thủ công phía trên.</string>
     <string name="home_scan_qr">Quét mã QR</string>
     <string name="home_qr_todo">Quét QR: chưa triển khai</string>
     <string name="home_settings">Cài đặt</string>

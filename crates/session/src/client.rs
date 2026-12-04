@@ -17,6 +17,15 @@ const MAX_RTT_SAMPLE_US: u64 = 10_000_000;
 const RTT_EWMA_ALPHA: f64 = 0.25;
 /// Sliding window of recent frame outcomes used for `loss_permille()`.
 const LOSS_WINDOW: usize = 100;
+/// First / maximum delay between loss-driven `RequestIdr`s (<= 2 per second at the start, backing
+/// off to one per 2 s while the loss goes on).
+const IDR_BACKOFF_MIN: Duration = Duration::from_millis(500);
+const IDR_BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// Requests spaced further apart than this start again at `IDR_BACKOFF_MIN`.
+const IDR_BACKOFF_RESET: Duration = Duration::from_secs(4);
+/// msg3 is re-sent (UDP, no ack) this many times, this far apart, until the host answers.
+const MSG3_RESENDS: u8 = 3;
+const MSG3_RESEND_INTERVAL: Duration = Duration::from_millis(300);
 
 /// A fully reassembled video frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +74,16 @@ pub struct ClientSession<I: DatagramIo> {
     rtt_ewma_us: Option<f64>,
     last_evicted: u64,
     frame_outcomes: VecDeque<bool>,
+    /// Highest completed frame id (gap detection).
+    last_frame_id: Option<u32>,
+    /// A frame was lost/evicted and no key frame has arrived since: ask for an IDR.
+    idr_pending: bool,
+    idr_backoff: Duration,
+    last_idr_req: Option<Instant>,
+    idr_requests: u64,
+    /// msg3 datagram kept for re-sending until the host sends something authenticated:
+    /// (datagram, resends done, last send).
+    m3_resend: Option<(Vec<u8>, u8, Instant)>,
 }
 
 impl<I: DatagramIo> ClientSession<I> {
@@ -86,7 +105,43 @@ impl<I: DatagramIo> ClientSession<I> {
             rtt_ewma_us: None,
             last_evicted: 0,
             frame_outcomes: VecDeque::with_capacity(LOSS_WINDOW),
+            last_frame_id: None,
+            idr_pending: false,
+            idr_backoff: IDR_BACKOFF_MIN,
+            last_idr_req: None,
+            idr_requests: 0,
+            m3_resend: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idr_pending_for_test(&mut self) {
+        self.idr_pending = true;
+    }
+
+    /// Number of loss-driven IDR requests sent so far (diagnostics).
+    pub fn idr_requests(&self) -> u64 {
+        self.idr_requests
+    }
+
+    /// Ask the host for a key frame because frames were lost (rate limited with backoff; never on
+    /// reliable links). Called from `tick`.
+    fn maybe_request_idr(&mut self, now: Instant) {
+        if !self.idr_pending || self.reliable || !self.is_established() {
+            return;
+        }
+        if let Some(t) = self.last_idr_req {
+            let since = now.saturating_duration_since(t);
+            if since < self.idr_backoff {
+                return;
+            }
+            self.idr_backoff = if since > IDR_BACKOFF_RESET { IDR_BACKOFF_MIN } else { (self.idr_backoff * 2).min(IDR_BACKOFF_MAX) };
+        }
+        if self.send_control_at(ControlMessage::RequestIdr, now).is_ok() {
+            self.idr_pending = false;
+            self.last_idr_req = Some(now);
+            self.idr_requests += 1;
+        }
     }
 
     /// Mark whether this session runs over a reliable point-to-point link
@@ -161,6 +216,11 @@ impl<I: DatagramIo> ClientSession<I> {
         self.rtt_ewma_us = None;
         self.last_evicted = 0;
         self.frame_outcomes.clear();
+        self.last_frame_id = None;
+        self.idr_pending = false;
+        self.idr_backoff = IDR_BACKOFF_MIN;
+        self.last_idr_req = None;
+        self.m3_resend = None;
         self.events.push_back(ClientEvent::Disconnected);
     }
 
@@ -177,6 +237,9 @@ impl<I: DatagramIo> ClientSession<I> {
         self.last_evicted = evicted;
         for _ in 0..delta.min(LOSS_WINDOW as u64) {
             self.record_frame_outcome(false);
+        }
+        if delta > 0 {
+            self.idr_pending = true;
         }
     }
 
@@ -224,6 +287,14 @@ impl<I: DatagramIo> ClientSession<I> {
         if self.reasm.pending_frames() == 0 {
             self.meta.clear();
         }
+        self.maybe_request_idr(now);
+        if let Some((dg, n, last)) = &mut self.m3_resend {
+            if *n < MSG3_RESENDS && now.saturating_duration_since(*last) >= MSG3_RESEND_INTERVAL {
+                self.io.send(dg);
+                *n += 1;
+                *last = now;
+            }
+        }
     }
 
     pub fn handle_datagram(&mut self, data: &[u8]) -> Result<()> {
@@ -239,6 +310,7 @@ impl<I: DatagramIo> ClientSession<I> {
         };
         let pkt = ch.open(data)?;
         self.last_rx = now;
+        self.m3_resend = None; // the host answered: msg3 arrived
         match pkt {
             Packet::Video(vp) => self.on_video(vp, now),
             Packet::Control(ControlPacket {
@@ -287,13 +359,32 @@ impl<I: DatagramIo> ClientSession<I> {
                 return;
             }
             self.record_frame_outcome(true);
+            let keyframe = flags & codec_flags::FLAG_KEYFRAME != 0;
+            // Frame-id gap (every shard of a frame lost, or the host dropped one) = broken P chain.
+            if let Some(last) = self.last_frame_id {
+                let d = id.wrapping_sub(last);
+                if d == 0 || d >= 0x8000_0000 {
+                    // late / duplicate completion: keep the newest id
+                } else {
+                    if d > 1 && !keyframe {
+                        self.idr_pending = true;
+                    }
+                    self.last_frame_id = Some(id);
+                }
+            } else {
+                self.last_frame_id = Some(id);
+            }
+            if keyframe {
+                // Recovered: older losses are superseded by this key frame.
+                self.idr_pending = false;
+            }
             // Strip the length prefix in place (one memmove, no second allocation + copy).
             buf.truncate(4 + len);
             buf.drain(..4);
             self.events.push_back(ClientEvent::Frame(Frame {
                 frame_id: id,
                 capture_ts_us: ts,
-                keyframe: flags & codec_flags::FLAG_KEYFRAME != 0,
+                keyframe,
                 codec: flags & codec_flags::CODEC_MASK,
                 data: buf,
             }));
@@ -328,7 +419,11 @@ impl<I: DatagramIo> ClientSession<I> {
             return Err(SessionError::SessionId);
         }
         let m3 = i.write_message(&[])?;
-        self.io.send(&hs_packet(3, sid, &m3));
+        let m3_dg = hs_packet(3, sid, &m3);
+        self.io.send(&m3_dg);
+        if !self.reliable {
+            self.m3_resend = Some((m3_dg, 0, now));
+        }
         let session = i.finish()?;
         let host_static = session
             .remote_static()
@@ -340,6 +435,10 @@ impl<I: DatagramIo> ClientSession<I> {
         self.rtt_ewma_us = None;
         self.last_evicted = 0;
         self.frame_outcomes.clear();
+        self.last_frame_id = None;
+        self.idr_pending = false;
+        self.idr_backoff = IDR_BACKOFF_MIN;
+        self.last_idr_req = None;
         self.events
             .push_back(ClientEvent::Established { host_static });
         Ok(())

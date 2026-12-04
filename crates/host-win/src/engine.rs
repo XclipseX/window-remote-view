@@ -78,6 +78,7 @@ enum Mode {
     Both,
 }
 
+mod lanpace;
 mod multi;
 
 struct Args {
@@ -270,6 +271,8 @@ struct LanHandle {
     rx: Arc<Mutex<Receiver<Vec<u8>>>>,
     peer: SharedPeer,
     established: Arc<AtomicBool>,
+    /// Paced sender thread: every outgoing LAN datagram goes through it (see `lanpace`).
+    pace: lanpace::PacedSender,
 }
 
 /// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting a char.
@@ -310,7 +313,7 @@ impl DatagramIo for Transport {
         self.io.bytes_out.fetch_add(buf.len() as u64, Ordering::Relaxed);
         match &mut self.kind {
             TransportKind::Stream(l) => l.send(buf),
-            TransportKind::Lan(h) => h.io.lock().unwrap().send(buf),
+            TransportKind::Lan(h) => h.pace.send(buf),
         }
     }
 }
@@ -472,6 +475,42 @@ fn decide_lan_peer(
     }
 }
 
+/// True for the "peer socket is gone" errors a UDP socket reports for ICMP unreachable replies.
+fn is_conn_reset(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::ConnectionReset
+        || e.kind() == std::io::ErrorKind::ConnectionRefused
+        || matches!(e.raw_os_error(), Some(10054) | Some(10061) | Some(10051) | Some(10065))
+}
+
+/// `WSAIoctl(SIO_UDP_CONNRESET, FALSE)`: stop Windows from turning ICMP port-unreachable replies into
+/// `WSAECONNRESET` errors on later `recv_from` calls.
+#[cfg(windows)]
+fn disable_udp_connreset(sock: &tokio::net::UdpSocket) -> Result<(), String> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
+    let s = SOCKET(sock.as_raw_socket() as usize);
+    let off: u32 = 0; // BOOL FALSE
+    let mut returned: u32 = 0;
+    let r = unsafe {
+        WSAIoctl(
+            s,
+            SIO_UDP_CONNRESET,
+            Some(&off as *const u32 as *const core::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+            None,
+            0,
+            &mut returned,
+            None,
+            None,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("WSAIoctl(SIO_UDP_CONNRESET) failed: {}", std::io::Error::last_os_error()))
+    }
+}
+
 fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanHandle, String> {
     let (tx, rx) = mpsc::sync_channel(512);
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -485,15 +524,30 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                     let _ = ready_tx.send(Err(e.to_string()));
                 }
                 Ok((io, sock)) => {
+                    // Windows: an ICMP "port unreachable" (peer socket closed / app killed) makes the NEXT
+                    // recv_from fail with WSAECONNRESET and used to kill this receiver. Turn that off.
+                    #[cfg(windows)]
+                    {
+                        match disable_udp_connreset(&sock) {
+                            Ok(()) => info!("LAN: SIO_UDP_CONNRESET disabled (ICMP port-unreachable no longer breaks the receiver)"),
+                            Err(e) => warn!("LAN: {e}"),
+                        }
+                    }
+                    let tuned = rv_transport::sockopt::tune_udp(&sock, 2 * 1024 * 1024);
+                    info!("LAN: socket buffers send={} recv={} bytes, DSCP EF set={}", tuned.send_buf, tuned.recv_buf, tuned.tos_ok);
                     let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(bind.port());
                     let peer = io.peer_handle();
                     let _ = ready_tx.send(Ok(io));
 
                     // Broadcast LAN discovery beacons while LAN mode is active.
+                    let sha = crate::sysinfo::GIT_SHA;
                     let announce = rv_transport::discovery::Announce {
                         host_id,
                         name: truncate_utf8(&control::computer_name(), rv_transport::discovery::MAX_NAME_LEN),
                         port: local_port,
+                        flags: if sh.lan_open.load(Ordering::Relaxed) { rv_transport::discovery::FLAG_OPEN_PAIRING } else { 0 },
+                        build: u32::from_str_radix(&sha[..sha.len().min(8)], 16).unwrap_or(0),
+                        ips: Vec::new(), // filled per adapter by the beacon
                     };
                     let beacon_sh = sh.clone();
                     let beacon_task = tokio::spawn(async move {
@@ -525,11 +579,28 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                     let mut logged_first_rx = false;
                     let mut last_rx_log: Option<Instant> = None;
                     let mut last_drop_log: Option<Instant> = None;
+                    let mut last_err_log: Option<Instant> = None;
+                    let mut recv_errs = 0u64;
                     loop {
                         let (n, from) = tokio::select! {
                             r = sock.recv_from(&mut buf) => match r {
                                 Ok(v) => v,
-                                Err(_) => break,
+                                Err(e) => {
+                                    // NEVER leave the receive loop on a socket error: ICMP port unreachable
+                                    // (WSAECONNRESET 10054), buffer/NET-DOWN blips, ... are per-datagram events.
+                                    recv_errs += 1;
+                                    if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                                        last_err_log = Some(Instant::now());
+                                        warn!("LAN: recv_from error ignored ({e}, kind={:?}, total={recv_errs})", e.kind());
+                                    }
+                                    if sh.stop.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if !is_conn_reset(&e) {
+                                        tokio::time::sleep(Duration::from_millis(20)).await; // no hot loop on a persistent error
+                                    }
+                                    continue;
+                                }
                             },
                             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                                 if sh.stop.load(Ordering::Relaxed) {
@@ -585,9 +656,16 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
         });
     });
     let io: UdpIo = ready_rx.recv().map_err(|e| e.to_string())??;
-    info!("LAN: listening on {bind} (discovery beacon on UDP {})", rv_transport::discovery::DISCOVERY_PORT);
+    info!(
+        "LAN: listening on {bind} (discovery beacon on UDP {}), pairing mode: {}, host build {}",
+        rv_transport::discovery::DISCOVERY_PORT,
+        if sh.lan_open.load(Ordering::Relaxed) { "open (PIN-less, code 000000)" } else { "pin" },
+        crate::sysinfo::GIT_SHA
+    );
     let peer = io.peer_handle();
-    Ok(LanHandle { io: Arc::new(Mutex::new(io)), rx: Arc::new(Mutex::new(rx)), peer, established })
+    let io = Arc::new(Mutex::new(io));
+    let pace = lanpace::PacedSender::spawn(io.clone());
+    Ok(LanHandle { io, rx: Arc::new(Mutex::new(rx)), peer, established, pace })
 }
 
 fn open_usb(a: &Args, token: &str) -> Result<(Transport, &'static str), String> {
@@ -668,6 +746,12 @@ struct Shared {
     usb_lost_ms: AtomicU64,
     /// Both mode: (name, address) of the connected Wi-Fi client, shown in the device list.
     lan_peer_name: Mutex<Option<(String, String)>>,
+    /// LAN pairing is PIN-less ("open", fixed code 000000) for this worker; advertised in the beacon.
+    lan_open: AtomicBool,
+    /// Last LAN bind / receiver error (shown in the GUI status); `None` when the Wi-Fi socket is fine.
+    lan_error: Mutex<Option<String>>,
+    /// Encoder bitrate scale in percent (30..=100) driven by the LAN congestion controller; 100 = off.
+    lan_rate_pct: AtomicU32,
     /// Desktop rectangle of the display being captured (follows mode changes).
     cap_rect: Mutex<crate::Rect>,
     /// Updated GDI output name if SudoVDA is renumbered after Winlogon -> Default or sleep/wake.
@@ -1002,11 +1086,18 @@ fn video_thread(
         let (tw, th) = if sw_mode { let c = cap_software(tw, th, fps); (c.0, c.1) } else { (tw, th) };
         let q = sh.quality.load(Ordering::Relaxed) as u8;
         let over = sh.bitrate_override_bps.load(Ordering::Relaxed);
+        // LAN congestion control scales the user's target down (never above it); 100 = unchanged.
+        let rate_pct = sh.lan_rate_pct.load(Ordering::Relaxed).clamp(20, 100) as u64;
         let bitrate_for = |c: rv_session::Codec| -> u32 {
-            if over > 0 {
+            let b = if over > 0 {
                 over
             } else {
                 slider_to_bitrate(q, tw, th, fps, c).clamp(300_000, 400_000_000) as u32
+            };
+            if rate_pct < 100 {
+                ((b as u64 * rate_pct / 100) as u32).max(300_000)
+            } else {
+                b
             }
         };
         let eff_codec = if prefs.codec == CodecPref::Auto && !sh.client_hevc.load(Ordering::Relaxed) {
@@ -1596,6 +1687,16 @@ impl Ctx {
             if !self.clients_json.is_empty() {
                 v["clients"] = serde_json::Value::Array(self.clients_json.clone());
             }
+            // Additive fields (older GUIs ignore them): Wi-Fi health for the status screen.
+            if let Some(e) = self.sh.lan_error.lock().ok().and_then(|g| g.clone()) {
+                v["lan_error"] = serde_json::Value::String(e);
+            }
+            v["lan_ips"] = serde_json::json!(rv_transport::discovery::beacon_ifaces()
+                .iter()
+                .map(|i| format!("{} ({})", i.ip, i.name))
+                .collect::<Vec<_>>());
+            v["lan_pairing"] = serde_json::Value::String(if self.sh.lan_open.load(Ordering::Relaxed) { "open".into() } else { "pin".into() });
+            v["build"] = serde_json::Value::String(crate::sysinfo::GIT_SHA.to_string());
             control::emit(&v);
         }
     }
@@ -1805,6 +1906,9 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
         HostSession::new(transport, ctx.kp.clone(), &session_otp, rv_session::USB_HOST_ID).map_err(|e| e.to_string())?;
     session.set_codec(rv_proto::codec_flags::CODEC_H264);
     session.set_reliable(reliable);
+    if !reliable {
+        session.set_loss_floor(0.02); // Wi-Fi: parity from the first frame
+    }
     ctx.sh.usb_link_open.store(link != "lan", Ordering::Relaxed);
     ctx.sh.reliable_link.store(reliable, Ordering::Relaxed);
     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
@@ -2336,6 +2440,9 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         usb_kick: AtomicBool::new(false),
         usb_lost_ms: AtomicU64::new(0),
         lan_peer_name: Mutex::new(None),
+        lan_open: AtomicBool::new(a.otp.is_none()),
+        lan_error: Mutex::new(None),
+        lan_rate_pct: AtomicU32::new(100),
         cap_rect: Mutex::new(crate::Rect::default()),
         preferred_output: Mutex::new(None),
     });
@@ -2675,6 +2782,9 @@ mod tests {
             usb_kick: AtomicBool::new(false),
             usb_lost_ms: AtomicU64::new(0),
             lan_peer_name: Mutex::new(None),
+            lan_open: AtomicBool::new(true),
+            lan_error: Mutex::new(None),
+            lan_rate_pct: AtomicU32::new(100),
             cap_rect: Mutex::new(crate::Rect::default()),
             preferred_output: Mutex::new(None),
         });
@@ -2692,6 +2802,7 @@ mod tests {
             host_id: [1u8; 16],
             name: "other".into(),
             port: 47800,
+            ..Default::default()
         }
         .encode()
         .unwrap();
