@@ -100,7 +100,13 @@ class MainActivity : ComponentActivity() {
     private var sessionWake: PowerManager.WakeLock? = null
 
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { /* kết quả: bỏ qua, mạng vẫn chạy */ }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            // Ghi lại kết quả (trước đây bị bỏ qua): thiếu quyền mạng nội bộ làm Wi-Fi/LAN im lặng không chạy.
+            RvLog.i("kết quả xin quyền mạng: $result")
+            com.remoteview.client.net.LanNet.logPermissions(this, "sau khi xin")
+            val hint = com.remoteview.client.net.LanNet.permissionHint(this)
+            if (hint != null && screen == Screen.HOME) usbError = hint
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -116,6 +122,7 @@ class MainActivity : ComponentActivity() {
 
         // Không bật hộp thoại xin quyền mạng đè lên màn hình khi app vừa được đánh thức bởi cắm cáp USB.
         val launchedByUsb = intent?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED
+        com.remoteview.client.net.LanNet.logPermissions(this, "onCreate")
         if (!launchedByUsb) {
             requestNetworkPermissions()
         }
@@ -131,7 +138,7 @@ class MainActivity : ComponentActivity() {
         }
 
         NativeBridge.callbacks = object : NativeBridge.Callbacks {
-            override fun onVideoFrame(data: ByteArray, ptsUs: Long, flags: Int) {
+            override fun onVideoFrame(data: java.nio.ByteBuffer, ptsUs: Long, flags: Int) {
                 session?.submitFrame(data, ptsUs, flags)
             }
             override fun onConnectionState(state: Int, message: String?) {
@@ -141,8 +148,11 @@ class MainActivity : ComponentActivity() {
             override fun onHostDiscovered(name: String, address: String) {
                 runOnUiThread {
                     val idx = lanHosts.indexOfFirst { it.address == address }
-                    if (idx < 0) lanHosts.add(LanHost(name, address))
-                    else if (lanHosts[idx].name != name) lanHosts[idx] = LanHost(name, address)
+                    if (idx < 0) {
+                        // Cùng tên máy nhưng đổi IP (đổi Wi-Fi / DHCP): thay địa chỉ cũ thay vì liệt kê trùng.
+                        val byName = lanHosts.indexOfFirst { it.name == name }
+                        if (byName >= 0) lanHosts[byName] = LanHost(name, address) else lanHosts.add(LanHost(name, address))
+                    } else if (lanHosts[idx].name != name) lanHosts[idx] = LanHost(name, address)
                 }
             }
             override fun onStats(rttMs: Float, bitrateKbps: Int, lossPercent: Float) {
@@ -427,6 +437,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             } else {
                                 usbError = msg ?: "kết nối Wi-Fi/LAN thất bại"
+                                RvLog.w("kết nối LAN $target thất bại: $usbError")
                             }
                         }
                     }
@@ -668,7 +679,12 @@ class MainActivity : ComponentActivity() {
         locks.acquire()
         watcher.start()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Đã mở từ cáp USB thì lúc này mới hỏi quyền mạng (chưa hỏi ở onCreate); đồng thời hỏi lại nếu lần trước chưa cấp.
+        if (!netPermAsked && com.remoteview.client.net.LanNet.missingPermissions(this).isNotEmpty() && session == null) {
+            requestNetworkPermissions()
+        }
         if (NativeBridge.available) {
+            RvLog.i("LAN: ${com.remoteview.client.net.LanNet.bindForLan(this, null)}")
             NativeBridge.nativeStartDiscovery()
             session?.let { if (it.nativeHandle != 0L) NativeBridge.nativePauseVideo(it.nativeHandle, false) }
         }
@@ -702,11 +718,15 @@ class MainActivity : ComponentActivity() {
         update.release()
         uiScope.cancel()
         endSession()
+        com.remoteview.client.net.LanNet.unbind(this)
         NativeBridge.callbacks = null
         super.onDestroy()
     }
 
+    private var netPermAsked = false
+
     private fun requestNetworkPermissions() {
+        netPermAsked = true
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED
@@ -720,7 +740,8 @@ class MainActivity : ComponentActivity() {
             perms += "android.permission.ACCESS_LOCAL_NETWORK"
         }
         if (perms.isNotEmpty()) {
-            try { permissionLauncher.launch(perms.toTypedArray()) } catch (_: Exception) {}
+            RvLog.i("xin quyền mạng: ${perms.joinToString()}")
+            try { permissionLauncher.launch(perms.toTypedArray()) } catch (e: Exception) { RvLog.w("không mở được hộp thoại quyền", e) }
         }
     }
 

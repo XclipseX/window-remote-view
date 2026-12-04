@@ -63,7 +63,7 @@ fn init_cache(vm: JavaVM) -> jni::errors::Result<JavaCache> {
     let mut env = vm.get_env()?;
     let class = env.find_class(BRIDGE_CLASS)?;
     let global = env.new_global_ref(&class)?;
-    let on_video = env.get_static_method_id(&class, "onVideoFrameFromNative", "([BJI)V")?;
+    let on_video = env.get_static_method_id(&class, "onVideoFrameDirectFromNative", "(Ljava/nio/ByteBuffer;JI)V")?;
     let on_state = env.get_static_method_id(&class, "onConnectionStateFromNative", "(ILjava/lang/String;)V")?;
     let on_send = env.get_static_method_id(&class, "onSendDatagramFromNative", "([B)V")?;
     let on_audio = env.get_static_method_id(&class, "onAudioFromNative", "([BJI)V")?;
@@ -168,12 +168,17 @@ impl EventSink for JniSink {
     fn video(&mut self, data: &[u8], pts_us: i64, flags: i32) {
         let c = self.0;
         c.call("video", |env, cls| {
-            let arr = env.byte_array_from_slice(data)?;
+            // Zero-copy: wrap the Rust frame in a (read-only by contract) direct ByteBuffer for the
+            // duration of the callback. Kotlin copies straight into the MediaCodec input buffer (or a
+            // pooled slot) before returning and never retains the buffer, so no ~100 KB-1 MB
+            // `ByteArray` is allocated per frame (GC pressure / p99 jitter).
+            #[allow(unused_unsafe)]
+            let buf = unsafe { env.new_direct_byte_buffer(data.as_ptr() as *mut u8, data.len())? };
             JavaCache::void(
                 env,
                 cls,
                 c.on_video,
-                &[JValue::Object(&arr).as_jni(), JValue::Long(pts_us).as_jni(), JValue::Int(flags).as_jni()],
+                &[JValue::Object(&buf).as_jni(), JValue::Long(pts_us).as_jni(), JValue::Int(flags).as_jni()],
             )
         });
     }
@@ -369,6 +374,22 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetLanStats
     env.new_string(&text)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// `[rv-session TID, rv-udp-recv TID]` (0 = absent) for ADPF registration on the Kotlin side.
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetThreadIds<'l>(
+    env: JNIEnv<'l>,
+    _this: JObject<'l>,
+) -> jni::sys::jintArray {
+    let ids = crate::glue::thread_ids();
+    match env.new_int_array(ids.len() as i32) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &ids);
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

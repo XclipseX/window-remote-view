@@ -16,14 +16,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -73,18 +73,32 @@ fun KeyboardBubble(
     val y = (fy * rootH).coerceIn(0f, maxY)
 
     val hot = pulse && !expanded
-    val t = rememberInfiniteTransition(label = "kbPulse")
-    val k by t.animateFloat(0f, 1f, infiniteRepeatable(tween(650), RepeatMode.Reverse), label = "k")
-    val scale = if (hot) 1f + 0.18f * k else 1f
-    val alpha = if (hot) 0.75f + 0.25f * k else if (expanded) 0.6f else 0.45f
+    // Transition vô hạn CHỈ tồn tại khi đang nhấp nháy (hot); ẩn/không hot thì không đánh thức main thread mỗi vsync.
+    // Giá trị được đọc trong graphicsLayer {} (pha vẽ) nên mỗi khung không gây recomposition/relayout.
+    val pulseK: State<Float>? = if (hot) {
+        rememberInfiniteTransition(label = "kbPulse")
+            .animateFloat(0f, 1f, infiniteRepeatable(tween(650), RepeatMode.Reverse), label = "k")
+    } else null
+    val restAlpha = if (expanded) 0.6f else 0.45f
     val fill = if (hot) Color(0xFFFFB74D) else Color(0xFF263238)
 
     Box(
         Modifier
             .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
             .size(sizeDp)
-            .scale(scale)
-            .alpha(alpha)
+            .graphicsLayer {
+                val k = pulseK?.value
+                if (k != null) {
+                    val sc = 1f + 0.18f * k
+                    scaleX = sc
+                    scaleY = sc
+                    alpha = 0.75f + 0.25f * k
+                } else {
+                    scaleX = 1f
+                    scaleY = 1f
+                    alpha = restAlpha
+                }
+            }
             .background(fill, CircleShape)
             .border(1.dp, Color(0x66FFFFFF), CircleShape)
             .pointerInput(rootW, rootH) {

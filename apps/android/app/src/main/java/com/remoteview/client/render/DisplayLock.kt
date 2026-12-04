@@ -9,7 +9,11 @@ import java.lang.ref.WeakReference
 
 // UNBUILT: chưa biên dịch.
 
-/** Khóa tần số quét màn hình theo FPS nguồn và chọn mode refresh cao nhất ở độ phân giải gốc. */
+/**
+ * Khóa tần số quét màn hình theo FPS nguồn và chọn mode refresh cao nhất ở độ phân giải gốc.
+ * Nội dung host có FPS biến thiên (1..120, sàn FPS khi tĩnh) nên KHÔNG khai báo FIXED_SOURCE; ghim mode có thể bỏ
+ * ([unlockRefresh]) khi nội dung chậm để LTPO hạ tần số.
+ */
 object DisplayLock {
     private const val TAG = "RvDisplayLock"
 
@@ -29,12 +33,12 @@ object DisplayLock {
             when {
                 Build.VERSION.SDK_INT >= 31 -> surface.setFrameRate(
                     fps,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                     Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
                 )
                 Build.VERSION.SDK_INT >= 30 -> surface.setFrameRate(
                     fps,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                 )
             }
             lastSurfaceRef = WeakReference(surface)
@@ -64,9 +68,30 @@ object DisplayLock {
             .maxByOrNull { it.refreshRate } ?: return null
 
         val lp: WindowManager.LayoutParams = activity.window.attributes
-        lp.preferredDisplayModeId = best.modeId
-        activity.window.attributes = lp
-        Log.i(TAG, "preferredDisplayModeId=${best.modeId} (${best.refreshRate} Hz)")
+        if (lp.preferredDisplayModeId != best.modeId) {
+            lp.preferredDisplayModeId = best.modeId
+            activity.window.attributes = lp
+        }
+        Log.i(TAG, "preferredDisplayModeId=${best.modeId} (${best.refreshRate} Hz), hiện tại ${cur.modeId} (${cur.refreshRate} Hz)")
         return best.refreshRate
+    }
+
+    /** Bỏ ghim mode (preferredDisplayModeId = 0) để hệ thống/LTPO tự hạ tần số khi nội dung chậm. */
+    fun unlockRefresh(activity: Activity) {
+        if (Build.VERSION.SDK_INT < 23) return
+        val lp = activity.window.attributes
+        if (lp.preferredDisplayModeId != 0) {
+            lp.preferredDisplayModeId = 0
+            activity.window.attributes = lp
+        }
+    }
+
+    /** Mô tả ngắn mode/refresh hiện tại (log để so sánh LTPO có hạ khi tĩnh hay không). */
+    fun describe(activity: Activity): String {
+        @Suppress("DEPRECATION")
+        val d = if (Build.VERSION.SDK_INT >= 30) runCatching { activity.display }.getOrNull()
+        else activity.windowManager.defaultDisplay
+        d ?: return "display=?"
+        return "mode=${d.mode.modeId} ${d.mode.refreshRate}Hz refreshRate=${d.refreshRate} pref=${activity.window.attributes.preferredDisplayModeId}"
     }
 }

@@ -15,7 +15,6 @@ import com.remoteview.client.NativeInputSink
 import com.remoteview.client.RvLog
 import com.remoteview.client.StreamSettings
 import com.remoteview.client.audio.AudioPlayer
-import com.remoteview.client.decoder.AnnexB
 import com.remoteview.client.decoder.DecoderPolicy
 import com.remoteview.client.decoder.EncodedFrame
 import com.remoteview.client.decoder.LowLatencyDecoder
@@ -42,6 +41,7 @@ import com.remoteview.client.usb.DeviceName
 import com.remoteview.client.usb.DisplayCaps
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
 // UNBUILT: chưa biên dịch.
@@ -174,6 +174,10 @@ class SessionController(
         if (on && !released) mainHandler.post(hudTick)
     }
 
+    private val _streaming = MutableStateFlow(false)
+    /** true khi decoder hiện tại đã xuất ít nhất một khung (UI dùng để ngừng tick gỡ lỗi / ẩn bảng chờ hình). */
+    val streaming: StateFlow<Boolean> = _streaming
+
     private val _reconnecting = MutableStateFlow(false)
     /** true khi host im lặng (state 4) cho đến khi khung hình mới sau kết nối lại được giải mã: UI hiện lớp phủ "đang kết nối lại". */
     val reconnecting: StateFlow<Boolean> = _reconnecting
@@ -181,7 +185,7 @@ class SessionController(
     @Volatile private var reconnectFrameBarrier = false
 
     /** Cấu hình luồng do host báo (state 11). */
-    private data class StreamConfig(val mime: String, val width: Int, val height: Int, val fps: Int)
+    private data class StreamConfig(val mime: String, val width: Int, val height: Int, val fps: Int, val colorRange: Int? = null)
     @Volatile private var streamConfig: StreamConfig? = null
     private val videoLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -212,12 +216,22 @@ class SessionController(
             if (released) return
             try {
                 healTick()
+                val now = SystemClock.elapsedRealtime()
+                adpfIdleCheck(now)
+                displayPinCheck(now)
             } catch (t: Throwable) {
                 RvLog.w("videoHeal lỗi", t)
             }
-            if (!released && surface != null) mainHandler.postDelayed(this, HEAL_POLL_MS)
+            if (!released && surface != null) {
+                mainHandler.postDelayed(this, if (decoder?.isWaitingForKey == true) KEY_WAIT_POLL_MS else HEAL_POLL_MS)
+            }
         }
     }
+
+    // Đang chờ keyframe: xin lại IDR với backoff 250/500/1000 ms (không bao giờ return sớm như nhánh "idle" bên dưới).
+    private var keyWaitSinceMs = 0L
+    private var keyWaitLastReqMs = 0L
+    private var keyWaitReqs = 0
 
     private fun armVideoHeal() {
         healRefMs = SystemClock.elapsedRealtime()
@@ -236,9 +250,24 @@ class SessionController(
             RvLog.i("tự phục hồi hình: đã có khung giải mã trở lại sau $healAttempts lần thử")
             healAttempts = 0
         }
+        if (dec != null && videoStarted && dec.isWaitingForKey) {
+            if (keyWaitSinceMs == 0L) { keyWaitSinceMs = now; keyWaitLastReqMs = now; keyWaitReqs = 0 }
+            val gap = minOf(KEY_WAIT_BACKOFF_MIN_MS shl minOf(keyWaitReqs, 2), KEY_WAIT_BACKOFF_MAX_MS)
+            if (now - keyWaitLastReqMs >= gap) {
+                keyWaitLastReqMs = now
+                keyWaitReqs++
+                val h = nativeHandle
+                RvLog.w("chờ keyframe ${now - keyWaitSinceMs}ms (lần xin lại #$keyWaitReqs) -> xin IDR")
+                if (NativeBridge.available && h != 0L) NativeBridge.nativeRequestKeyFrame(h)
+            }
+            // Chờ quá lâu mà vẫn không có IDR: rơi xuống nhánh tự phục hồi bên dưới (dựng lại decoder).
+            if (now - keyWaitSinceMs < HEAL_FIRST_MS * 2) return
+        } else {
+            keyWaitSinceMs = 0L
+        }
         // Khi host đang gửi ít frame (--idle-fps) hoặc video đang pause (không có input mới chờ giải mã),
         // không tự flush/dựng lại decoder.
-        if (dec != null && videoStarted && dec.framesOut.get() > 0L && dec.lastInputMs <= lastOut) {
+        if (dec != null && videoStarted && dec.framesOut.get() > 0L && dec.lastInputMs <= lastOut && dec?.isWaitingForKey != true) {
             return
         }
         val ref = maxOf(lastOut, healRefMs, healLastAttemptMs)
@@ -270,6 +299,8 @@ class SessionController(
     private var presenter: FramePresenter? = null
     private var watchdog: StallWatchdog? = null
     @Volatile private var adpf: AdpfSession? = null
+    @Volatile private var adpfLastFrameMs = 0L
+    private val adpfReopenPending = java.util.concurrent.atomic.AtomicBoolean(false)
     private var surface: Surface? = null
     @Volatile private var effectiveFps = baseFps
     @Volatile private var currentQuality = settings.qualityPercent
@@ -485,6 +516,9 @@ class SessionController(
             return
         }
         dbgHandshake = "đang kết nối LAN ($target)"
+        // Socket UDP phải đi qua Wi-Fi dù mạng mặc định đang là dữ liệu di động (Wi-Fi không có Internet).
+        RvLog.i("LAN: ${com.remoteview.client.net.LanNet.bindForLan(activity, target.substringBeforeLast(':', target).trim('[', ']'))}")
+        com.remoteview.client.net.LanNet.logPermissions(activity, "connectLan")
         val h = try {
             NativeBridge.nativeConnect(target, helloJson)
         } catch (t: Throwable) {
@@ -514,6 +548,20 @@ class SessionController(
         } else {
             dbgHandshake = "đã gửi Hello tới $target"
         }
+    }
+
+    /** Gắn số liệu socket UDP (gói vào/ra, lỗi cuối) và gợi ý quyền vào thông báo lỗi LAN để biết lỗi nằm ở đâu. */
+    private fun withLanDiagnostics(message: String?): String? {
+        if (lanTarget == null) return message
+        val h = nativeHandle
+        val raw = if (NativeBridge.available && h != 0L) runCatching { NativeBridge.nativeGetLanStats(h) }.getOrNull().orEmpty() else ""
+        val bar = raw.indexOf('|')
+        val nums = if (bar > 0) raw.substring(0, bar).split(' ') else emptyList()
+        val sockErr = if (bar >= 0) raw.substring(bar + 1) else ""
+        val sb = StringBuilder(message ?: "kết nối thất bại")
+        if (nums.size >= 4) sb.append(" [gói ra=${nums[3]}, gói vào=${nums[2]}${if (sockErr.isNotEmpty()) ", lỗi socket: $sockErr" else ""}]")
+        com.remoteview.client.net.LanNet.permissionHint(activity)?.let { sb.append(' ').append(it) }
+        return sb.toString()
     }
 
     /** Yêu cầu host đổi chất lượng (1..100) và FPS trực tiếp trong phiên đang chạy (fps <= 0 giữ nguyên). */
@@ -627,17 +675,79 @@ class SessionController(
 
     fun onWindowFocusChanged(hasFocus: Boolean) = capture?.onWindowFocusChanged(hasFocus)
 
-    private fun refreshAdpf(codecTid: Int = 0) {
-        val tid = if (codecTid > 0) codecTid else Process.myTid()
+    // --- Khoá tần số quét động (LTPO) ---
+    // preferredDisplayModeId ghim cứng 120 Hz có thể chặn LTPO hạ tần số khi nội dung chậm/tĩnh. Chỉ ghim khi tốc độ
+    // khung giải mã thật sự cao; bỏ ghim khi thấp kéo dài (host có sàn FPS khi tĩnh). Mọi chuyển đổi đều ghi log.
+    private var refreshPinned = false
+    private var pinOutSeen = 0L
+    private var pinSampleMs = 0L
+    private var pinLastChangeMs = 0L
+    private var pinLowSinceMs = 0L
+
+    private fun displayPinCheck(now: Long) {
+        if (!DYNAMIC_REFRESH_PIN || surface == null) return
+        val dec = decoder ?: return
+        val out = dec.framesOut.get()
+        if (pinSampleMs == 0L || out < pinOutSeen) { pinSampleMs = now; pinOutSeen = out; return }
+        val dt = now - pinSampleMs
+        if (dt < 400) return
+        val rate = (out - pinOutSeen) * 1000f / dt
+        pinSampleMs = now
+        pinOutSeen = out
+        if (rate < PIN_LOW_FPS) {
+            if (pinLowSinceMs == 0L) pinLowSinceMs = now
+        } else {
+            pinLowSinceMs = 0L
+        }
+        if (now - pinLastChangeMs < PIN_MIN_HOLD_MS) return
+        if (refreshPinned && pinLowSinceMs != 0L && now - pinLowSinceMs >= PIN_IDLE_MS) {
+            DisplayLock.unlockRefresh(activity)
+            refreshPinned = false
+            pinLastChangeMs = now
+            RvLog.i("display: bỏ ghim mode (rate=${"%.1f".format(rate)} fps < $PIN_LOW_FPS) -> ${DisplayLock.describe(activity)}")
+            mainHandler.postDelayed({ if (!released) RvLog.i("display: sau 1s ${DisplayLock.describe(activity)}") }, 1000)
+        } else if (!refreshPinned && rate >= PIN_HIGH_FPS) {
+            DisplayLock.lockHighestRefresh(activity)
+            refreshPinned = true
+            pinLastChangeMs = now
+            RvLog.i("display: ghim lại mode (rate=${"%.1f".format(rate)} fps) -> ${DisplayLock.describe(activity)}")
+        }
+    }
+
+    /**
+     * (Tạo lại) phiên ADPF cho các luồng đường video: rv-codec (MediaCodec callback) + rv-session và rv-udp-recv (Rust).
+     * Gọi lại khi decoder/phiên native đổi (TID đổi). Phiên được đóng khi hết khung ([adpfIdleCheck]) và mở lại ở khung kế.
+     */
+    private fun refreshAdpf() {
+        if (released || surface == null) return
+        val tids = LinkedHashSet<Int>()
+        decoder?.codecThreadTid?.takeIf { it > 0 }?.let { tids.add(it) }
+        if (NativeBridge.available && nativeHandle != 0L) {
+            runCatching { NativeBridge.nativeGetThreadIds() }.getOrNull()?.forEach { if (it > 0) tids.add(it) }
+        }
+        if (tids.isEmpty()) tids.add(Process.myTid())
         val prev = adpf
         adpf = null
         prev?.close()
-        adpf = AdpfSession(activity, intArrayOf(tid), effectiveFps)
+        adpf = AdpfSession(activity, tids.toIntArray(), effectiveFps)
+        adpfLastFrameMs = SystemClock.elapsedRealtime()
+        RvLog.i("adpf: đăng ký tids=$tids active=${adpf?.isActive} targetMs=${AdpfSession.targetNs(effectiveFps) / 1_000_000f}")
+    }
+
+    /** Main thread, mỗi nhịp heal: đóng ADPF khi không có khung > [ADPF_IDLE_MS] (màn hình tĩnh) để PowerHAL nhả boost. */
+    private fun adpfIdleCheck(now: Long) {
+        val a = adpf ?: return
+        if (now - adpfLastFrameMs > ADPF_IDLE_MS) {
+            a.close()
+            adpf = null
+            RvLog.i("adpf: đóng (không có khung ${now - adpfLastFrameMs}ms)")
+        }
     }
 
     fun onSurfaceReady(s: Surface) {
         surface = s
         DisplayLock.lockHighestRefresh(activity)
+        refreshPinned = true
         DisplayLock.applyFrameRate(s, effectiveFps.toFloat())
 
         // Chỉ dựng decoder khi đã biết cấu hình luồng; chưa có thì chờ STATE_STREAM_CONFIG (hoặc dự phòng).
@@ -678,6 +788,7 @@ class SessionController(
                     // TODO: báo host hạ về H.264 / báo UI.
                 }
             },
+            colorRange = cfg?.colorRange,
         )
         // Không hạ tần số quét nhân tạo khi tĩnh — để SurfaceFlinger và LTPO/PSR phần cứng tự tối ưu.
         val pres = FramePresenter(
@@ -685,7 +796,9 @@ class SessionController(
             if (settings.directPresent) FramePresenter.Mode.DIRECT else FramePresenter.Mode.CHOREOGRAPHER,
             onIdleChanged = null,
         )
+        _streaming.value = false
         dec.onOutput = { index, ptsUs ->
+            if (!_streaming.value) _streaming.value = true
             if (established && _reconnecting.value && !reconnectFrameBarrier) {
                 _reconnecting.value = false
             }
@@ -696,7 +809,6 @@ class SessionController(
             if (NativeBridge.available && handle != 0L) {
                 NativeBridge.nativeReportDecodeUs(handle, decodeUs)
             }
-            adpf?.report(decodeUs * 1000L)
         }
         decoder = dec
         presenter = pres
@@ -709,8 +821,8 @@ class SessionController(
         healRefMs = SystemClock.elapsedRealtime()
         if (!started) dbgLastError = "decoder không khởi động được"
         if (started) {
-            // Đăng ký luồng giải mã MediaCodec thực tế vào ADPF để governor tăng xung đúng thread.
-            refreshAdpf(dec.codecThreadTid)
+            // Đăng ký các luồng thực sự tốn CPU (rv-session, rv-udp-recv, rv-codec) vào ADPF.
+            refreshAdpf()
             // Frame tới trước khi decoder sẵn sàng đã bị bỏ: xin keyframe để không bị đen.
             keyFrame()
             watchdog = StallWatchdog(object : StallWatchdog.Host {
@@ -727,6 +839,7 @@ class SessionController(
     private fun stopVideo() {
       synchronized(videoLock) {
         videoStarted = false
+        _streaming.value = false
         watchdog?.stop(); watchdog = null
         presenter?.stop(); presenter = null
         decoder?.stop(); decoder = null
@@ -734,7 +847,8 @@ class SessionController(
     }
 
     private fun parseStreamConfig(msg: String?): StreamConfig? {
-        val m = Regex("""^\s*(\w+)\s+(\d+)x(\d+)@(\d+)""").find(msg ?: return null) ?: return null
+        if (msg == null) return null
+        val m = Regex("""^\s*(\w+)\s+(\d+)x(\d+)@(\d+)""").find(msg) ?: return null
         val mime = when (m.groupValues[1].lowercase()) {
             "h264" -> MimeTypes.AVC
             "hevc" -> MimeTypes.HEVC
@@ -745,7 +859,11 @@ class SessionController(
         val h = m.groupValues[3].toIntOrNull() ?: return null
         val fps = m.groupValues[4].toIntOrNull() ?: return null
         if (w <= 0 || h <= 0 || fps <= 0) return null
-        return StreamConfig(mime, w, h, fps)
+        // Tuỳ chọn (host mới): "... range=full|limited". Host cũ không gửi -> null (decoder theo VUI trong bitstream).
+        val range = Regex("""\brange=(full|limited)\b""").find(msg)?.groupValues?.get(1)?.let {
+            if (it == "full") android.media.MediaFormat.COLOR_RANGE_FULL else android.media.MediaFormat.COLOR_RANGE_LIMITED
+        }
+        return StreamConfig(mime, w, h, fps, range)
     }
 
     /**
@@ -783,7 +901,7 @@ class SessionController(
             }
         }
         when (state) {
-            NativeBridge.STATE_FAILED -> onNativeFailed?.invoke(message)
+            NativeBridge.STATE_FAILED -> onNativeFailed?.invoke(withLanDiagnostics(message))
             NativeBridge.STATE_DISCONNECTED -> {
                 link?.clearWriteQueue()
                 reconnectFrameBarrier = true
@@ -793,6 +911,7 @@ class SessionController(
                 val h = nativeHandle
                 if (NativeBridge.available && h != 0L) NativeBridge.nativeRequestKeyFrame(h)
                 armConfigFallback()
+                if (surface != null && videoStarted) refreshAdpf() // TID luồng Rust đã có sau nativeConnect
                 onEstablished?.invoke()
             }
             NativeBridge.STATE_DISPLAY_CONFIG -> {
@@ -812,7 +931,7 @@ class SessionController(
                 val s = surface ?: return
                 mainHandler.removeCallbacks(configFallback)
                 val same = old != null && videoStarted && old.mime == cfg.mime &&
-                    old.width == cfg.width && old.height == cfg.height && old.fps == cfg.fps
+                    old.width == cfg.width && old.height == cfg.height && old.fps == cfg.fps && old.colorRange == cfg.colorRange
                 if (!same) startVideo(s) // mime/kích thước/fps đổi (hoặc decoder chưa đúng cấu hình): dựng lại
             }
             NativeBridge.STATE_EXTERNAL_KEYBOARD -> onHostExternalKeyboard(message?.trim() == "1")
@@ -835,15 +954,35 @@ class SessionController(
         }
     }
 
-    fun submitFrame(data: ByteArray, ptsUs: Long, flags: Int) {
+    /**
+     * Gọi từ thread `rv-session` của Rust. [data] là direct ByteBuffer bọc thẳng bộ nhớ Rust, CHỈ hợp lệ trong hàm này
+     * (decoder copy ngay vào input buffer của MediaCodec). Cờ keyframe lấy từ Rust (không quét Annex-B từng khung).
+     */
+    fun submitFrame(data: ByteBuffer, ptsUs: Long, flags: Int) {
         dbgFramesSubmitted.incrementAndGet()
         val dec = decoder ?: return
         if (established && reconnectFrameBarrier) {
             reconnectFrameBarrier = false
         }
-        val mime = dec.info?.mime ?: "video/hevc"
-        val key = (flags and NativeBridge.FLAG_KEYFRAME) != 0 || AnnexB.containsKeyFrame(data, mime)
-        dec.submit(EncodedFrame(data, ptsUs, key, (flags and NativeBridge.FLAG_CONFIG) != 0))
+        val t0 = System.nanoTime()
+        dec.submit(
+            data, ptsUs,
+            isKeyFrame = (flags and NativeBridge.FLAG_KEYFRAME) != 0,
+            isCodecConfig = (flags and NativeBridge.FLAG_CONFIG) != 0,
+        )
+        // ADPF: báo thời gian CPU thật xử lý một khung (copy vào codec + queue), không phải độ trễ pipeline giải mã.
+        val a = adpf
+        val nowMs = SystemClock.elapsedRealtime()
+        adpfLastFrameMs = nowMs
+        if (a != null) {
+            a.report(System.nanoTime() - t0)
+        } else if (videoStarted && !released && adpfReopenPending.compareAndSet(false, true)) {
+            // Đã đóng vì tĩnh: mở lại khi khung mới tới (trên main thread; tid không đổi).
+            mainHandler.post {
+                adpfReopenPending.set(false)
+                if (!released && adpf == null && videoStarted) refreshAdpf()
+            }
+        }
     }
 
     /** Activity ra nền (onStop): dừng âm thanh (surface bị hủy -> video cũng dừng). */
@@ -898,9 +1037,19 @@ class SessionController(
     private companion object {
         const val CONFIG_WAIT_MS = 1500L
         const val HEAL_POLL_MS = 500L
+        const val KEY_WAIT_POLL_MS = 250L
+        const val KEY_WAIT_BACKOFF_MIN_MS = 250L
+        const val KEY_WAIT_BACKOFF_MAX_MS = 1000L
         const val HEAL_FIRST_MS = 2000L
         const val HEAL_MAX_MS = 16000L
         const val HUD_INTERVAL_MS = 500L
+        const val ADPF_IDLE_MS = 1500L
+        /** false = luôn ghim 120 Hz như trước (dùng để A/B đo LTPO). */
+        const val DYNAMIC_REFRESH_PIN = true
+        const val PIN_LOW_FPS = 45f
+        const val PIN_HIGH_FPS = 70f
+        const val PIN_IDLE_MS = 3000L
+        const val PIN_MIN_HOLD_MS = 3000L
         const val LOG_UPLOAD_MIN_INTERVAL_MS = 3000L
     }
 }

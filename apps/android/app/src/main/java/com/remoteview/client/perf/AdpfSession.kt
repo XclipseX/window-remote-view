@@ -9,12 +9,14 @@ import java.io.Closeable
 // UNBUILT: chưa biên dịch.
 
 /**
- * ADPF PerformanceHintManager session (API 31+). Các thread truyền vào nên là thread giải mã/trình chiếu
- * (vd Process.myTid() của HandlerThread codec). Không làm gì trên API < 31.
+ * ADPF PerformanceHintManager session (API 31+). Đăng ký các thread thực sự tốn CPU trên đường video:
+ * `rv-udp-recv` + `rv-session` (Rust: giải mã AEAD, ghép FEC, JNI) và `rv-codec` (callback MediaCodec).
+ * Chỉ nên [report] thời gian XỬ LÝ CPU thật của một khung (không phải độ trễ pipeline HW decode), và [close] khi
+ * không còn khung (màn hình tĩnh) để PowerHAL không giữ boost. Không làm gì trên API < 31.
  */
 class AdpfSession(context: Context, tids: IntArray, fps: Int) : Closeable {
 
-    private var session: PerformanceHintManager.Session? = null
+    @Volatile private var session: PerformanceHintManager.Session? = null
 
     init {
         if (Build.VERSION.SDK_INT >= 31) {
@@ -29,7 +31,7 @@ class AdpfSession(context: Context, tids: IntArray, fps: Int) : Closeable {
 
     val isActive: Boolean get() = session != null
 
-    /** Báo thời gian xử lý thực tế của một khung (giải mã -> trình chiếu). */
+    /** Báo thời gian CPU thực tế xử lý một khung trên các thread đã đăng ký (nanosecond). */
     fun report(actualWorkNs: Long) {
         try { session?.reportActualWorkDuration(actualWorkNs) } catch (_: Exception) {}
     }
@@ -46,12 +48,7 @@ class AdpfSession(context: Context, tids: IntArray, fps: Int) : Closeable {
     companion object {
         private const val TAG = "RvAdpf"
 
-        /** 6.5 ms @120, 12 ms @60 (research-2); 90 và 30 nội suy theo chu kỳ khung. */
-        fun targetNs(fps: Int): Long = when {
-            fps >= 120 -> 6_500_000L
-            fps >= 90 -> 9_000_000L
-            fps >= 60 -> 12_000_000L
-            else -> 25_000_000L
-        }
+        /** Mục tiêu = ~50% chu kỳ khung (CPU chỉ nên bận một nửa chu kỳ), tối thiểu 3 ms, tối đa 12 ms. */
+        fun targetNs(fps: Int): Long = (500_000_000L / fps.coerceAtLeast(1)).coerceIn(3_000_000L, 12_000_000L)
     }
 }

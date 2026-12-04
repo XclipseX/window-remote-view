@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.remoteview.client.RvLog
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
 // UNBUILT: chưa biên dịch. Theo docs/research-2-ket-qua-gemini.md (mục A) và research-1 (Agent 4).
@@ -52,12 +53,18 @@ data class DecoderPolicy(
 
 data class CodecPick(val name: String, val mime: String, val vendor: Vendor, val hardware: Boolean)
 
-/** Một frame Annex-B (H.264/HEVC) hoặc OBU (AV1) đã ghép đủ, sẵn sàng nạp vào MediaCodec. */
+/**
+ * Một frame Annex-B (H.264/HEVC) hoặc OBU (AV1) đã ghép đủ. Đối tượng được TÁI DÙNG (pool trong [LowLatencyDecoder])
+ * để không cấp phát ByteArray lớn mỗi khung; chỉ [size] byte đầu của [data] hợp lệ.
+ */
 class EncodedFrame(
-    val data: ByteArray,
-    val ptsUs: Long,
-    val isKeyFrame: Boolean,
-    val isCodecConfig: Boolean = false,
+    var data: ByteArray = ByteArray(0),
+    var size: Int = 0,
+    var ptsUs: Long = 0L,
+    var isKeyFrame: Boolean = false,
+    var isCodecConfig: Boolean = false,
+    /** System.nanoTime() lúc vào hàng đợi (đo tuổi backlog). */
+    var enqueuedNs: Long = 0L,
 )
 
 /** Cho phép presenter trả buffer đầu ra mà không cần biết về MediaCodec. */
@@ -159,6 +166,8 @@ class LowLatencyDecoder(
     private val fps: Int,
     private val policy: DecoderPolicy,
     private val listener: Listener,
+    /** [MediaFormat.COLOR_RANGE_FULL]/[MediaFormat.COLOR_RANGE_LIMITED] nếu host báo; null = để decoder theo VUI trong bitstream. */
+    private val colorRange: Int? = null,
 ) : FrameReleaser {
 
     interface Listener {
@@ -199,8 +208,11 @@ class LowLatencyDecoder(
     private val lifecycleLock = Any()
     private val lock = Any() // bảo vệ hàng đợi
     private val frames = ArrayDeque<EncodedFrame>()
+    private val framePool = ArrayDeque<EncodedFrame>() // slot tái dùng, bảo vệ bởi lock
     private val pendingInputs = ArrayDeque<Int>()
     private var waitingForKey = true
+    /** Đang chờ keyframe (mọi khung P bị bỏ): SessionController xin lại IDR với backoff. */
+    val isWaitingForKey: Boolean get() = synchronized(lock) { waitingForKey }
 
     // Vòng đệm 64 khe không cấp phát (ptsUs -> System.nanoTime() lúc queueInputBuffer) để đo decode latency thật.
     private val timingLock = Any()
@@ -274,9 +286,10 @@ class LowLatencyDecoder(
                 lastInputMs = now
                 lastOutputMs = now
                 synchronized(lock) {
-                    pendingInputs.clear(); frames.clear(); waitingForKey = true
+                    pendingInputs.clear(); clearFramesLocked(); waitingForKey = true
                 }
                 Log.i(TAG, "Decoder started: $di")
+                logAchievableRates(pick)
                 if (!pick.hardware && policy.preferHardware) {
                     RvLog.w("decoder: CẢNH BÁO đã rơi về giải mã phần mềm CPU (${pick.name}) dù ưu tiên phần cứng")
                 }
@@ -290,6 +303,16 @@ class LowLatencyDecoder(
         }
         listener.onFatal("Mọi bộ giải mã đều thất bại")
         return false
+    }
+
+    private fun logAchievableRates(pick: CodecPick) {
+        runCatching {
+            val vc = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.first { it.name == pick.name }
+                .getCapabilitiesForType(pick.mime).videoCapabilities
+            val ach = vc?.getAchievableFrameRatesFor(width, height)
+            val sup = vc?.getSupportedFrameRatesFor(width, height)
+            RvLog.i("decoder caps: ${pick.name} ${width}x$height achievable fps=$ach supported fps=$sup (yêu cầu $fps)")
+        }
     }
 
     private fun tryTier(pick: CodecPick, tier: Tier, surf: Surface, logVendorCaps: Boolean): MediaCodec? {
@@ -315,7 +338,7 @@ class LowLatencyDecoder(
                 RvLog.i("decoder caps: ${pick.name} main10=$main10 vendor=[$interestingKeys]")
             }
             val appliedKeys = ArrayList<String>()
-            val format = tier.buildFormat(pick.mime, width, height, fps, supported, appliedKeys)
+            val format = tier.buildFormat(pick.mime, width, height, fps, supported, colorRange, appliedKeys)
             val cb = Callback(c)
             c.setCallback(cb, handler)
             c.configure(format, surf, null, 0)
@@ -353,7 +376,7 @@ class LowLatencyDecoder(
             runCatching { c.stop() }
             runCatching { c.release() }
         }
-        synchronized(lock) { pendingInputs.clear(); frames.clear() }
+        synchronized(lock) { pendingInputs.clear(); clearFramesLocked() }
         clearTimingRing(resetStats = true)
     }
 
@@ -363,7 +386,7 @@ class LowLatencyDecoder(
             val c = codec ?: return
             try {
                 c.flush()
-                synchronized(lock) { pendingInputs.clear(); frames.clear(); waitingForKey = true }
+                synchronized(lock) { pendingInputs.clear(); clearFramesLocked(); waitingForKey = true }
                 clearTimingRing(resetStats = false)
                 c.start()
                 listener.onKeyFrameNeeded()
@@ -437,18 +460,86 @@ class LowLatencyDecoder(
 
     // ---------------------------------------------------------------- đầu vào
 
-    fun submit(frame: EncodedFrame) {
+    /**
+     * Nạp một khung từ [src] (direct ByteBuffer do Rust bọc trực tiếp bộ nhớ khung, chỉ hợp lệ trong lúc gọi hàm này:
+     * KHÔNG giữ lại). Đường nhanh: có sẵn input buffer của codec -> copy thẳng vào đó (1 lần copy, không cấp phát).
+     * Đường chậm: sao chép vào slot tái dùng trong hàng đợi.
+     */
+    fun submit(src: ByteBuffer, ptsUs: Long, isKeyFrame: Boolean, isCodecConfig: Boolean) {
+        val len = src.remaining()
+        if (len <= 0) return
         synchronized(lock) {
-            if (frames.size >= MAX_QUEUE) {
-                // Backlog: bỏ hết, đợi IDR (độ trễ quan trọng hơn liền mạch).
-                framesDropped.addAndGet(frames.size.toLong())
-                frames.clear()
-                waitingForKey = true
-                listener.onKeyFrameNeeded()
+            trimBacklogLocked(System.nanoTime())
+            if (frames.isEmpty()) {
+                if (waitingForKey && !isKeyFrame && !isCodecConfig) {
+                    framesDropped.incrementAndGet()
+                    return
+                }
+                val c = codec
+                if (c != null && pendingInputs.isNotEmpty()) {
+                    feedLocked(c, pendingInputs.removeFirst(), null, src, len, ptsUs, isKeyFrame, isCodecConfig)
+                    return
+                }
             }
-            frames.addLast(frame)
+            val slot = acquireSlotLocked(len)
+            src.get(slot.data, 0, len)
+            slot.size = len
+            slot.ptsUs = ptsUs
+            slot.isKeyFrame = isKeyFrame
+            slot.isCodecConfig = isCodecConfig
+            slot.enqueuedNs = System.nanoTime()
+            frames.addLast(slot)
             drainInputLocked()
         }
+    }
+
+    /**
+     * Chính sách backlog mềm: chỉ hành động khi hàng đợi >= [MAX_QUEUE] VÀ khung cũ nhất đã chờ > [BACKLOG_STALE_MS]
+     * (hoặc chạm [HARD_MAX_QUEUE]). Ưu tiên bỏ các khung TRƯỚC khung keyframe mới nhất trong hàng đợi (decoder tiếp tục
+     * từ IDR đó, không cần xin IDR mới); chỉ khi không có keyframe nào mới bỏ hết + chờ IDR.
+     */
+    private fun trimBacklogLocked(nowNs: Long) {
+        val n = frames.size
+        if (n < MAX_QUEUE) return
+        val ageMs = (nowNs - frames.first().enqueuedNs) / 1_000_000L
+        if (n < HARD_MAX_QUEUE && ageMs < BACKLOG_STALE_MS) return // đợt khung dồn: decoder tự tiêu hoá
+        var lastKey = -1
+        for (i in n - 1 downTo 0) {
+            if (frames[i].isKeyFrame) { lastKey = i; break }
+        }
+        if (lastKey > 0) {
+            repeat(lastKey) { releaseSlotLocked(frames.removeFirst()) }
+            framesDropped.addAndGet(lastKey.toLong())
+            RvLog.w("decoder: backlog $n khung (cũ nhất ${ageMs}ms) -> bỏ $lastKey khung trước IDR gần nhất, giữ ${frames.size}")
+        } else if (n >= HARD_MAX_QUEUE) {
+            framesDropped.addAndGet(n.toLong())
+            clearFramesLocked()
+            waitingForKey = true
+            RvLog.w("decoder: backlog $n khung không có IDR -> bỏ hết, chờ IDR")
+            listener.onKeyFrameNeeded()
+        } else if (lastKey < 0) {
+            // Đã quá cũ nhưng chưa tới trần cứng và không có điểm cắt an toàn: bỏ hết + xin IDR (độ trễ quan trọng hơn).
+            framesDropped.addAndGet(n.toLong())
+            clearFramesLocked()
+            waitingForKey = true
+            RvLog.w("decoder: backlog $n khung (cũ nhất ${ageMs}ms) không có IDR -> bỏ hết, chờ IDR")
+            listener.onKeyFrameNeeded()
+        }
+        // lastKey == 0 và chưa chạm trần: IDR đã là khung cũ nhất, không có gì an toàn để bỏ -> đợi decoder.
+    }
+
+    private fun acquireSlotLocked(len: Int): EncodedFrame {
+        val slot = framePool.removeLastOrNull() ?: EncodedFrame(ByteArray(maxOf(len, SLOT_MIN_BYTES)))
+        if (slot.data.size < len) slot.data = ByteArray(len + len / 4)
+        return slot
+    }
+
+    private fun releaseSlotLocked(f: EncodedFrame) {
+        if (framePool.size < FRAME_POOL_MAX) framePool.addLast(f)
+    }
+
+    private fun clearFramesLocked() {
+        while (frames.isNotEmpty()) releaseSlotLocked(frames.removeFirst())
     }
 
     private fun drainInputLocked() {
@@ -457,37 +548,48 @@ class LowLatencyDecoder(
             val f = frames.removeFirst()
             if (waitingForKey && !f.isKeyFrame && !f.isCodecConfig) {
                 framesDropped.incrementAndGet()
+                releaseSlotLocked(f)
                 continue
             }
-            val idx = pendingInputs.removeFirst()
-            try {
-                val buf = c.getInputBuffer(idx) ?: continue
-                if (f.data.size > buf.capacity()) {
-                    Log.w(TAG, "Frame ${f.data.size}B > input buffer ${buf.capacity()}B, bỏ")
-                    pendingInputs.addFirst(idx)
-                    waitingForKey = true
-                    listener.onKeyFrameNeeded()
-                    continue
-                }
-                buf.clear()
-                buf.put(f.data)
-                var flags = 0
-                if (f.isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                if (f.isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
-                c.queueInputBuffer(idx, 0, f.data.size, f.ptsUs, flags)
-                if ((flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    recordEnqueueTime(f.ptsUs, System.nanoTime())
-                }
-                if (f.isKeyFrame) waitingForKey = false
-                lastInputMs = SystemClock.elapsedRealtime()
-                framesIn.incrementAndGet()
-            } catch (e: IllegalStateException) {
-                Log.w(TAG, "queueInputBuffer: $e")
-                return
-            } catch (e: MediaCodec.CodecException) {
-                Log.w(TAG, "queueInputBuffer codec exception: $e")
-                return
+            val ok = feedLocked(c, pendingInputs.removeFirst(), f.data, null, f.size, f.ptsUs, f.isKeyFrame, f.isCodecConfig)
+            releaseSlotLocked(f)
+            if (!ok) return
+        }
+    }
+
+    /** Copy một khung (từ [arr] hoặc [src]) vào input buffer [idx] rồi queue. Trả false nếu codec ném lỗi (dừng drain). */
+    private fun feedLocked(
+        c: MediaCodec, idx: Int, arr: ByteArray?, src: ByteBuffer?, len: Int,
+        ptsUs: Long, isKeyFrame: Boolean, isCodecConfig: Boolean,
+    ): Boolean {
+        try {
+            val buf = c.getInputBuffer(idx) ?: return true
+            if (len > buf.capacity()) {
+                Log.w(TAG, "Frame ${len}B > input buffer ${buf.capacity()}B, bỏ")
+                pendingInputs.addFirst(idx)
+                waitingForKey = true
+                listener.onKeyFrameNeeded()
+                return true
             }
+            buf.clear()
+            if (src != null) buf.put(src) else buf.put(arr!!, 0, len)
+            var flags = 0
+            if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+            if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+            c.queueInputBuffer(idx, 0, len, ptsUs, flags)
+            if ((flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                recordEnqueueTime(ptsUs, System.nanoTime())
+            }
+            if (isKeyFrame) waitingForKey = false
+            lastInputMs = SystemClock.elapsedRealtime()
+            framesIn.incrementAndGet()
+            return true
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "queueInputBuffer: $e")
+            return false
+        } catch (e: MediaCodec.CodecException) {
+            Log.w(TAG, "queueInputBuffer codec exception: $e")
+            return false
         }
     }
 
@@ -532,6 +634,7 @@ class LowLatencyDecoder(
 
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
             Log.i(TAG, "Output format: $format")
+            RvLog.i("decoder output format: ${describeFormat(format)}")
         }
 
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
@@ -556,6 +659,8 @@ class LowLatencyDecoder(
         val standardLowLatency: Boolean,
         val operatingRate: Int?,
         val intKeys: List<Pair<String, Int>>,
+        /** Đặt MediaFormat.KEY_LATENCY=1 (API 30); chỉ ở bậc đầu của mỗi hãng để bậc sau loại trừ nếu bị từ chối. */
+        val latencyHint: Boolean = false,
     ) {
         /** Luôn tạo MediaFormat mới cho mỗi bậc. */
         fun buildFormat(
@@ -564,6 +669,7 @@ class LowLatencyDecoder(
             h: Int,
             fps: Int,
             supported: Set<String>?,
+            colorRange: Int? = null,
             appliedKeys: MutableList<String>? = null,
         ): MediaFormat {
             val f = MediaFormat.createVideoFormat(mime, w, h)
@@ -572,6 +678,20 @@ class LowLatencyDecoder(
             if (Build.VERSION.SDK_INT >= 23) f.setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
             if (standardLowLatency && Build.VERSION.SDK_INT >= 30) {
                 f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            if (latencyHint && Build.VERSION.SDK_INT >= 30) {
+                f.setInteger(MediaFormat.KEY_LATENCY, 1)
+                appliedKeys?.add("latency=1")
+            }
+            if (Build.VERSION.SDK_INT >= 24) {
+                // Host mã hoá BT.709 SDR 8-bit. Chỉ là gợi ý mặc định: VUI trong bitstream (nếu có) vẫn được ưu tiên.
+                f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                appliedKeys?.add("color=709/sdr")
+                if (colorRange != null) {
+                    f.setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
+                    appliedKeys?.add("range=$colorRange")
+                }
             }
             if (operatingRate != null && Build.VERSION.SDK_INT >= 23) {
                 f.setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
@@ -589,12 +709,28 @@ class LowLatencyDecoder(
     }
 
     companion object {
+        /** Ngưỡng mềm của hàng đợi (xem [trimBacklogLocked]); trần cứng [HARD_MAX_QUEUE]. */
         private const val MAX_QUEUE = 8
-        private const val MAX_INPUT_SIZE = 4 * 1024 * 1024
+        private const val HARD_MAX_QUEUE = 16
+        private const val BACKLOG_STALE_MS = 100L
+        private const val FRAME_POOL_MAX = 16
+        private const val SLOT_MIN_BYTES = 256 * 1024
+        // IDR của host <= vài trăm KB (max AU ~1.5-6x khung TB); 2 MB là dư, tiết kiệm RAM so với 4 MB x nhiều buffer.
+        private const val MAX_INPUT_SIZE = 2 * 1024 * 1024
         private const val TIMING_RING_SIZE = 64
         private const val TIMING_RING_MASK = TIMING_RING_SIZE - 1
         private const val MAX_DECODE_US = 500_000L
         private const val DECODE_EWMA_ALPHA = 0.2f
+
+        /** Tóm tắt MediaFormat đầu ra (chủ yếu để xác minh color-range/standard/transfer của luồng). */
+        fun describeFormat(f: MediaFormat): String {
+            fun i(k: String) = runCatching { if (f.containsKey(k)) f.getInteger(k).toString() else "-" }.getOrDefault("?")
+            val range = when (i("color-range")) { "1" -> "full"; "2" -> "limited"; "-" -> "unset"; else -> "?" }
+            return "mime=${runCatching { f.getString(MediaFormat.KEY_MIME) }.getOrNull()} " +
+                "${i("width")}x${i("height")} color-format=${i("color-format")} color-range=${i("color-range")}($range) " +
+                "color-standard=${i("color-standard")} color-transfer=${i("color-transfer")} " +
+                "crop=${i("crop-left")},${i("crop-top")},${i("crop-right")},${i("crop-bottom")}"
+        }
 
         private val PLAIN = Tier("plain", standardLowLatency = false, operatingRate = null, intKeys = emptyList())
 
@@ -609,6 +745,7 @@ class LowLatencyDecoder(
                         "vendor.rtc-ext-dec-output-queue-depth.value" to 2,
                         "vendor.sec-dec-output.delay" to 0,
                     ),
+                    latencyHint = true,
                 ),
                 Tier("exynos-1", true, null, listOf("vendor.rtc-ext-dec-low-latency.enable" to 1)),
                 Tier("exynos-2", false, null, listOf("vendor.rtc-ext-dec-low-latency.enable" to 1)),
@@ -629,6 +766,7 @@ class LowLatencyDecoder(
                         "vendor.mtk.ext.vdec.vpp.resolution.scaler.disabled.value" to 1,
                         "vendor.low-latency.enable" to 1,
                     ),
+                    latencyHint = true,
                 ),
                 // bậc 1: chuẩn AOSP KEY_LOW_LATENCY + operating-rate, không đụng vendor.*
                 Tier("mtk-1", true, fps, emptyList()),
@@ -643,44 +781,15 @@ class LowLatencyDecoder(
                         "vendor.qti-ext-dec-low-latency.enable" to 1,
                         "vendor.qti-ext-dec-picture-order.enable" to 1,
                     ),
+                    latencyHint = true,
                 ),
                 Tier("qti-1", true, null, emptyList()),
                 PLAIN,
             )
             Vendor.GENERIC -> listOf(
-                Tier("std-low-latency", true, null, emptyList()),
+                Tier("std-low-latency", true, null, emptyList(), latencyHint = true),
                 PLAIN,
             )
         }
-    }
-}
-
-/** Tiện ích nhận dạng khung Annex-B (H.264/HEVC) nếu lõi mạng không báo cờ keyframe. */
-object AnnexB {
-    /** @return true nếu buffer chứa IDR/CRA/BLA (HEVC) hoặc IDR (H.264). */
-    fun containsKeyFrame(data: ByteArray, mime: String): Boolean {
-        var i = 0
-        val n = data.size
-        while (i + 3 < n) {
-            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
-                val sc3 = data[i + 2].toInt() == 1
-                val sc4 = data[i + 2].toInt() == 0 && i + 4 < n && data[i + 3].toInt() == 1
-                if (sc3 || sc4) {
-                    val h = i + if (sc3) 3 else 4
-                    if (h >= n) return false
-                    val b = data[h].toInt() and 0xFF
-                    if (mime == MimeTypes.HEVC) {
-                        val type = (b shr 1) and 0x3F
-                        if (type in 16..21) return true // BLA/IDR/CRA
-                    } else {
-                        if ((b and 0x1F) == 5) return true // IDR
-                    }
-                    i = h
-                    continue
-                }
-            }
-            i++
-        }
-        return false
     }
 }

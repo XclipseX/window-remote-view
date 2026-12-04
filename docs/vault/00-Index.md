@@ -28,6 +28,7 @@ updated: 2026-12-03
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
 ## Recent sessions
+- [[sessions/2026-12-04]] (review tối ưu: Android CPU/GC/ADPF/LTPO/decoder, Wi-Fi/LAN, host perf)
 - [[sessions/2026-12-03]] (AMF Direct BGRA + WASAPI + LTPO; fix LAN/Firewall/Watchdog kép; cải tiến idle_fps -> FPS sàn tối thiểu)
 - [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)
 - [[sessions/2026-11-30]] (service treo, Dừng tắt boot daemon, Android tự phục hồi hình, touch flood)

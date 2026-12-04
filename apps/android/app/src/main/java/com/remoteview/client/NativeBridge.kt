@@ -5,6 +5,7 @@ import androidx.annotation.Keep
 import com.remoteview.client.input.InputSink
 import com.remoteview.client.input.MouseButtonId
 import com.remoteview.client.input.RemoteInput
+import java.nio.ByteBuffer
 
 /**
  * Giao diện JNI tới lõi Rust (`librv_core.so`, crate `crates/android-core`): phiên Noise/E2EE, ghép gói video (FEC),
@@ -12,7 +13,7 @@ import com.remoteview.client.input.RemoteInput
  * CI build bằng cargo-ndk -> app/src/main/jniLibs/arm64-v8a/librv_core.so.
  * Hỗ trợ cả đường USB ([nativeConnectLink]) và đường LAN UDP ([nativeConnect]).
  * Opus được giải mã trong Kotlin (AudioPlayer, MediaCodec), lõi Rust chỉ chuyển nguyên gói.
- * TODO: đổi frame video sang direct ByteBuffer để tránh sao chép ByteArray.
+ * Frame video đi qua direct ByteBuffer bọc thẳng bộ nhớ Rust (không cấp phát ByteArray mỗi khung).
  */
 @Keep
 object NativeBridge {
@@ -22,8 +23,12 @@ object NativeBridge {
     /** Rust gọi ngược vào đây (từ thread của nó). */
     @Keep
     interface Callbacks {
-        /** Frame Annex-B đã ghép đủ. flags: bit0 = keyframe, bit1 = codec config. */
-        fun onVideoFrame(data: ByteArray, ptsUs: Long, flags: Int)
+        /**
+         * Frame Annex-B đã ghép đủ. flags: bit0 = keyframe, bit1 = codec config.
+         * [data] là direct ByteBuffer bọc bộ nhớ Rust: CHỈ hợp lệ trong lúc hàm này chạy, phải copy xong trước khi trả về
+         * và không được giữ tham chiếu.
+         */
+        fun onVideoFrame(data: ByteBuffer, ptsUs: Long, flags: Int)
         fun onConnectionState(state: Int, message: String?)
         fun onHostDiscovered(name: String, address: String)
         fun onStats(rttMs: Float, bitrateKbps: Int, lossPercent: Float)
@@ -74,6 +79,8 @@ object NativeBridge {
     external fun nativeDisconnect(handle: Long)
     /** Trả `"<bytesIn> <bytesOut> <dgramsIn> <dgramsOut>|<lastError>"` cho phiên LAN UDP (rỗng nếu không phải LAN). */
     external fun nativeGetLanStats(handle: Long): String
+    /** Linux TID `[rv-session, rv-udp-recv]` của lõi Rust (0 = không có) để đăng ký ADPF. */
+    external fun nativeGetThreadIds(): IntArray
     external fun nativePauseVideo(handle: Long, paused: Boolean)
     external fun nativeRequestKeyFrame(handle: Long)
     external fun nativeSetBitrate(handle: Long, kbps: Int)
@@ -151,7 +158,7 @@ object NativeBridge {
 
     // --- Hàm Rust gọi ngược (qua JNI) để đẩy dữ liệu lên Kotlin ---
     @JvmStatic @Keep
-    fun onVideoFrameFromNative(data: ByteArray, ptsUs: Long, flags: Int) {
+    fun onVideoFrameDirectFromNative(data: ByteBuffer, ptsUs: Long, flags: Int) {
         callbacks?.onVideoFrame(data, ptsUs, flags)
     }
 

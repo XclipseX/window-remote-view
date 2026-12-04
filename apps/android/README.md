@@ -55,8 +55,7 @@ Máy đích: Galaxy S26+ (Exynos 2600, `c2.exynos.*`) và Galaxy Tab S10+ (Dimen
 | `decoder/StallWatchdog.kt` | Input chảy mà 1 s không có output → flush + xin IDR; 5 s → tạo lại codec (leo bậc ladder). |
 | `render/FramePresenter.kt` | Choreographer + "latest frame": bỏ khung cũ `releaseOutputBuffer(idx,false)`, render khung mới nhất; chế độ Direct Present; báo idle (>500 ms). |
 | `render/DisplayLock.kt` | `Surface.setFrameRate(fps, FIXED_SOURCE, CHANGE_FRAME_RATE_ALWAYS)` + `preferredDisplayModeId` (refresh cao nhất ở độ phân giải gốc); hạ 10 Hz khi hình đứng yên. |
-| `perf/AdpfSession.kt` | PerformanceHintManager: target 6,5 ms @120, 12 ms @60. |
-| `perf/ThermalGovernor.kt` | Headroom < 0,75 đầy đủ; 0,75–0,9 bitrate 70%; ≥ 0,9 hạ 60 fps (có hysteresis). |
+| `perf/AdpfSession.kt` | PerformanceHintManager: target = 50% chu kỳ khung; đăng ký rv-session + rv-udp-recv + rv-codec; đóng khi tĩnh. |
 | `input/` | `TouchGestureMapper` (chạm=nhấp trái, giữ 400 ms/2 ngón chạm=nhấp phải, 2 ngón cuộn, chụm=zoom cục bộ, Trackpad/Direct), `StylusMapper` (áp lực 0..1024, nghiêng, hover, nút bên, tẩy), `PointerCaptureController` (chuột BT/OTG), `KeyboardBridge` (phím vật lý → scancode Set 1 từ `getScanCode()`; IME ảo → `BaseInputConnection` gửi Unicode theo diff, kể cả Telex đang composing; chế độ Raw typing), `ScanCodeMap`, `RemoteInput`. |
 | `net/` | `NetworkWatcher` (NetworkCallback; Wi-Fi RSSI < -75 dBm → `requestNetwork` pre-warm di động), `LanLocks` (MulticastLock + WifiLock `FULL_LOW_LATENCY`), `UsbTetherDetector` (`rndis*/usb*/ncm*` qua `NetworkInterface`; USB tether = đường ưu tiên cao nhất). |
 | `session/SessionController.kt` | Nối decoder, presenter, watchdog, ADPF, thermal, input cho một phiên. |

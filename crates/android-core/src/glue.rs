@@ -34,6 +34,65 @@ pub mod state {
     pub const DISCONNECTED: i32 = 4;
 }
 
+/// Long-lived native threads that matter for latency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadRole {
+    /// `rv-session`: AEAD decrypt, FEC reassembly, JNI callbacks.
+    Session,
+    /// `rv-udp-recv`: blocking UDP read.
+    UdpRecv,
+}
+
+static SESSION_TID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static UDP_RECV_TID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Linux TIDs `[rv-session, rv-udp-recv]` of the most recent session (0 = not running / not
+/// applicable). Kotlin registers them with ADPF (`PerformanceHintManager`).
+pub fn thread_ids() -> [i32; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [SESSION_TID.load(Relaxed), UDP_RECV_TID.load(Relaxed)]
+}
+
+/// Clear the published TID of `role` (thread exiting).
+pub fn forget_current_thread(role: ThreadRole) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match role {
+        ThreadRole::Session => SESSION_TID.store(0, Relaxed),
+        ThreadRole::UdpRecv => UDP_RECV_TID.store(0, Relaxed),
+    }
+}
+
+/// Publish this thread's TID and raise its scheduling priority (nice) on Android, like the
+/// Kotlin `DatagramLink.readLoop` does with `THREAD_PRIORITY_URGENT_DISPLAY` for the USB path.
+/// Best effort: failure (e.g. RLIMIT_NICE) is ignored. No-op priority change off Android.
+pub fn tune_current_thread(role: ThreadRole) {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        extern "C" {
+            fn gettid() -> i32;
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: plain libc calls on the current thread.
+        let tid = unsafe { gettid() };
+        let nice = match role {
+            ThreadRole::UdpRecv => -8,
+            ThreadRole::Session => -6,
+        };
+        // PRIO_PROCESS (0) with a TID targets just that thread on Linux.
+        let rc = unsafe { setpriority(0, tid as u32, nice) };
+        log::info!("thread {role:?} tid={tid} nice={nice} rc={rc}");
+        match role {
+            ThreadRole::Session => SESSION_TID.store(tid, Relaxed),
+            ThreadRole::UdpRecv => UDP_RECV_TID.store(tid, Relaxed),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = role;
+    }
+}
+
 /// Maps a target bitrate in kbps (clamped to `>= 500`) to a quality slider
 /// value `1..=100`, matching the inverse of `StreamSettings.targetBitrateKbps()`
 /// (`5_000..=120_000` kbps linearly mapped across `1..=100`).

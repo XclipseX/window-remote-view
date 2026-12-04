@@ -274,7 +274,7 @@ impl<I: DatagramIo> ClientSession<I> {
         };
         let frame = self.reasm.push(shard, now);
         self.sync_evicted();
-        if let Some(buf) = frame {
+        if let Some(mut buf) = frame {
             let (ts, flags) = self.meta.remove(&id).unwrap_or((ts, flags));
             if self.meta.len() > 512 {
                 self.meta.clear();
@@ -287,12 +287,15 @@ impl<I: DatagramIo> ClientSession<I> {
                 return;
             }
             self.record_frame_outcome(true);
+            // Strip the length prefix in place (one memmove, no second allocation + copy).
+            buf.truncate(4 + len);
+            buf.drain(..4);
             self.events.push_back(ClientEvent::Frame(Frame {
                 frame_id: id,
                 capture_ts_us: ts,
                 keyframe: flags & codec_flags::FLAG_KEYFRAME != 0,
                 codec: flags & codec_flags::CODEC_MASK,
-                data: buf[4..4 + len].to_vec(),
+                data: buf,
             }));
         }
     }

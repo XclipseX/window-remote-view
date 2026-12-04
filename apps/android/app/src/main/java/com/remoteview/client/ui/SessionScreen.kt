@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -209,14 +211,17 @@ fun SessionScreen(
             )
         }
         // --- Gỡ lỗi + chờ hình ---
-        var tick by remember(controller) { mutableStateOf(0) }
-        LaunchedEffect(controller) { while (true) { tick++; delay(500) } }
-        val snap = remember(controller, tick) { controller.debugSnapshot() }
-        val now = SystemClock.elapsedRealtime()
-        val streaming = snap.framesDecoded > 0
-        val waitingFrame = snap.establishedAtMs > 0 && !streaming && now - snap.establishedAtMs > 3000
+        // Chỉ "nhịp" 500 ms khi thật sự cần cập nhật chữ (đang chờ khung đầu / bảng gỡ lỗi đang mở). Khi đã có hình và
+        // bảng đóng thì không tick, không gọi JNI debugSnapshot, không recompose định kỳ.
+        val streaming by controller.streaming.collectAsState()
         var manual by remember { mutableStateOf<Boolean?>(null) }
         val overlayVisible = manual ?: (debugEnabled && !streaming)
+        val needTick = overlayVisible || !streaming
+        var tick by remember(controller) { mutableStateOf(0) }
+        LaunchedEffect(controller, needTick) { if (needTick) while (true) { tick++; delay(500) } }
+        val snap = if (needTick) remember(controller, tick) { controller.debugSnapshot() } else null
+        val now = SystemClock.elapsedRealtime()
+        val waitingFrame = snap != null && snap.establishedAtMs > 0 && !streaming && now - snap.establishedAtMs > 3000
         if (waitingFrame) {
             Text(
                 stringResource(R.string.session_waiting_frame),
@@ -229,7 +234,7 @@ fun SessionScreen(
                     .padding(horizontal = 24.dp, vertical = 16.dp),
             )
         }
-        if (overlayVisible) {
+        if (overlayVisible && snap != null) {
             val ctx = LocalContext.current
             val okMsg = stringResource(R.string.log_upload_ok)
             val failMsg = stringResource(R.string.log_upload_fail)
@@ -396,12 +401,30 @@ private fun debugText(d: com.remoteview.client.session.DebugSnapshot, now: Long)
     }
 }
 
-/** Con trỏ chuột của host vẽ phủ lên video: vị trí 0..65535 trên khung hình, trừ điểm nóng, nhân tỉ lệ content rect. */
+/**
+ * Con trỏ chuột của host vẽ phủ lên video: vị trí 0..65535 trên khung hình, trừ điểm nóng, nhân tỉ lệ content rect.
+ * Vị trí/hiển thị chỉ được đọc trong pha VẼ (lambda của Canvas) nên mỗi cập nhật con trỏ (<=120/s) chỉ invalidate draw,
+ * không recomposition; composition chỉ phụ thuộc hình con trỏ (bitmap) và kích thước luồng - hiếm khi đổi.
+ */
 @Composable
 private fun CursorOverlay(controller: SessionController, zoom: Triple<Float, Float, Float>, modifier: Modifier) {
-    val c by controller.cursor.collectAsState()
+    val cursorState = controller.cursor.collectAsState()
+    val bitmap by remember(controller) { derivedStateOf { cursorState.value.bitmap } }
     val streamSize by controller.streamSize.collectAsState()
-    val img = remember(c.bitmap) { c.bitmap?.asImageBitmap() }
+    val img = remember(bitmap) { bitmap?.asImageBitmap() }
+    // Mũi tên mặc định theo đơn vị pixel host (điểm nóng ở gốc), dựng một lần, vẽ qua withTransform.
+    val arrow = remember {
+        Path().apply {
+            moveTo(0f, 0f)
+            lineTo(0f, 17f)
+            lineTo(4f, 13f)
+            lineTo(7f, 19f)
+            lineTo(9.5f, 18f)
+            lineTo(6.5f, 12f)
+            lineTo(12f, 12f)
+            close()
+        }
+    }
     Canvas(
         modifier.graphicsLayer {
             scaleX = zoom.first
@@ -411,6 +434,7 @@ private fun CursorOverlay(controller: SessionController, zoom: Triple<Float, Flo
             } else TransformOrigin.Center
         },
     ) {
+        val c = cursorState.value
         if (!c.visible || size.width <= 0f || size.height <= 0f) return@Canvas
         val sw = streamSize.first.coerceAtLeast(1)
         val scale = size.width / sw
@@ -425,20 +449,13 @@ private fun CursorOverlay(controller: SessionController, zoom: Triple<Float, Flo
                 dstSize = IntSize((img.width * scale).roundToInt().coerceAtLeast(1), (img.height * scale).roundToInt().coerceAtLeast(1)),
             )
         } else {
-            // Mũi tên mặc định (điểm nóng ở đỉnh), cao ~20 pixel host.
-            val k = scale
-            val path = Path().apply {
-                moveTo(px, py)
-                lineTo(px, py + 17f * k)
-                lineTo(px + 4f * k, py + 13f * k)
-                lineTo(px + 7f * k, py + 19f * k)
-                lineTo(px + 9.5f * k, py + 18f * k)
-                lineTo(px + 6.5f * k, py + 12f * k)
-                lineTo(px + 12f * k, py + 12f * k)
-                close()
+            withTransform({
+                translate(px, py)
+                scale(scale, scale, Offset.Zero)
+            }) {
+                drawPath(arrow, Color.White)
+                drawPath(arrow, Color.Black, style = Stroke(width = (1.2f).coerceAtLeast(1f / scale.coerceAtLeast(0.01f))))
             }
-            drawPath(path, Color.White)
-            drawPath(path, Color.Black, style = Stroke(width = (1.2f * k).coerceAtLeast(1f)))
         }
     }
 }

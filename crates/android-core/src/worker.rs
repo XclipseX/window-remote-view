@@ -33,14 +33,28 @@ pub enum Command {
 const DEFAULT_QUALITY: u8 = 85;
 /// Maximum number of additional queued commands drained per loop pass after `recv_timeout`.
 const MAX_CMD_BATCH: usize = 64;
-/// Re-send handshake msg1 if msg2 has not arrived.
-const HANDSHAKE_RETRY: Duration = Duration::from_secs(2);
+/// Re-send handshake msg1 if msg2 has not arrived: fast at first (a lost first packet must not cost
+/// 2 s), then every 2 s. The host accepts one msg1 per 500 ms.
+fn handshake_retry_after(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(600),
+        1 => Duration::from_millis(1200),
+        _ => Duration::from_secs(2),
+    }
+}
+/// LAN only: no datagram at all / no completed handshake this long after connecting -> FAILED with
+/// a diagnosis (firewall, other network, AP isolation, local-network permission).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extra `FeedbackStats` is sent at most this often when the loss estimate rises (host reacts
+/// with FEC / bitrate within ~RTT instead of waiting for the 1 s cadence).
+const FEEDBACK_FAST_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// Log chunks sent per worker loop pass (~2 ms): paces an upload to a few MB/s.
 const LOG_CHUNKS_PER_PASS: usize = 8;
 /// After the handshake the host immediately sends DisplayConfigChange; silence
 /// means the host rejected msg3 (wrong PIN) or went away.
 const POST_HANDSHAKE_SILENCE: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_millis(100);
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper bound on flushing queued log chunks when the session is shutting down.
 const LOG_FLUSH_ON_SHUTDOWN: Duration = Duration::from_millis(2500);
 
@@ -111,6 +125,10 @@ where
     I: DatagramIo + Send + 'static,
     S: EventSink + Send + 'static,
 {
+    if reliable {
+        // USB link: no native UDP reader thread; drop a stale TID from an earlier LAN session.
+        crate::glue::forget_current_thread(crate::glue::ThreadRole::UdpRecv);
+    }
     let kp = Keypair::generate().map_err(|e| e.to_string())?;
     let mut client =
         ClientSession::new(io, kp, &cfg.otp, USB_HOST_ID).map_err(|e| format!("invalid PIN: {e}"))?;
@@ -123,7 +141,9 @@ where
     let join = std::thread::Builder::new()
         .name("rv-session".into())
         .spawn(move || {
-            run(client, &mut sink, &cfg, rx, decode_us_worker);
+            crate::glue::tune_current_thread(crate::glue::ThreadRole::Session);
+            run(client, &mut sink, &cfg, rx, decode_us_worker, reliable);
+            crate::glue::forget_current_thread(crate::glue::ThreadRole::Session);
             sink.state(state::CLOSED, None);
         })
         .map_err(|e| e.to_string())?;
@@ -136,6 +156,12 @@ struct LoopState {
     heard_since_established: bool,
     current_quality: u8,
     upload: VecDeque<ControlMessage>,
+    /// Datagrams received since the worker started (0 after 10 s = nothing reaches us).
+    total_dg: u64,
+    last_kbps: u32,
+    last_fb: Instant,
+    last_fb_loss: u16,
+    idr_logged: u64,
 }
 
 /// Process a single command; returns `true` when the worker should shut down.
@@ -148,6 +174,7 @@ fn handle_cmd<I: DatagramIo>(
     match cmd {
         Command::Datagram(d) => {
             st.rx_bytes += d.len() as u64;
+            st.total_dg += 1;
             let was_established = client.is_established();
             let is_hs = d.first() == Some(&rv_session::HS_MAGIC);
             if let Err(e) = client.handle_datagram(&d) {
@@ -200,12 +227,35 @@ fn handle_cmd<I: DatagramIo>(
     false
 }
 
+/// Sends `FeedbackStats`; returns `(rtt_us, loss_permille)`.
+fn send_feedback<I: DatagramIo>(
+    client: &mut ClientSession<I>,
+    decode_us: &AtomicU32,
+    st: &mut LoopState,
+    now: Instant,
+) -> (u32, u16) {
+    let rtt_us = client.rtt_us().unwrap_or(0);
+    let loss_permille = client.loss_permille();
+    if let Err(e) = client.send_control(ControlMessage::FeedbackStats {
+        rtt_us,
+        loss_permille,
+        recv_kbps: st.last_kbps,
+        decode_us: decode_us.load(Ordering::Relaxed),
+    }) {
+        log::debug!("feedback stats dropped: {e}");
+    }
+    st.last_fb = now;
+    st.last_fb_loss = loss_permille;
+    (rtt_us, loss_permille)
+}
+
 fn run<I: DatagramIo, S: EventSink>(
     mut client: ClientSession<I>,
     sink: &mut S,
     cfg: &HelloConfig,
     rx: Receiver<Command>,
     decode_us: Arc<AtomicU32>,
+    reliable: bool,
 ) {
     sink.state(state::CONNECTING, None);
     if let Err(e) = client.start() {
@@ -213,6 +263,9 @@ fn run<I: DatagramIo, S: EventSink>(
         return;
     }
     let mut last_start = Instant::now();
+    let connect_started = Instant::now();
+    let mut attempt: u32 = 0;
+    let mut timeout_reported = false;
     let mut established_at: Option<Instant> = None;
     let mut failed = false;
     let mut last_tick = Instant::now();
@@ -223,11 +276,27 @@ fn run<I: DatagramIo, S: EventSink>(
         heard_since_established: false,
         current_quality: DEFAULT_QUALITY,
         upload: VecDeque::new(),
+        total_dg: 0,
+        last_kbps: 0,
+        last_fb: Instant::now(),
+        last_fb_loss: 0,
+        idr_logged: 0,
     };
 
     loop {
         let mut shutdown = false;
-        match rx.recv_timeout(Duration::from_millis(2)) {
+        // Event-driven: sleep until a command/datagram arrives or the next periodic deadline (tick /
+        // stats). Only an active log upload needs the short pacing timeout.
+        let wait = if st.upload.is_empty() {
+            let now = Instant::now();
+            (last_tick + TICK)
+                .saturating_duration_since(now)
+                .min((last_stats + STATS_INTERVAL).saturating_duration_since(now))
+                .max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(2)
+        };
+        match rx.recv_timeout(wait) {
             Ok(cmd) => {
                 if handle_cmd(cmd, &mut client, &mut st, &decode_us) {
                     shutdown = true;
@@ -284,6 +353,7 @@ fn run<I: DatagramIo, S: EventSink>(
                     st.upload.clear();
                     failed = false;
                     last_start = Instant::now();
+                    attempt = 0;
                     let _ = client.start();
                 }
                 rv_session::ClientEvent::Frame(_)
@@ -303,35 +373,63 @@ fn run<I: DatagramIo, S: EventSink>(
         if now.duration_since(last_tick) >= TICK {
             last_tick = now;
             client.tick(now);
-            if established_at.is_none() && now.duration_since(last_start) >= HANDSHAKE_RETRY {
+            if established_at.is_none() && now.duration_since(last_start) >= handshake_retry_after(attempt) {
                 last_start = now;
+                attempt = attempt.saturating_add(1);
                 let _ = client.start();
+            }
+            if established_at.is_none()
+                && !reliable
+                && !timeout_reported
+                && now.duration_since(connect_started) >= CONNECT_TIMEOUT
+            {
+                timeout_reported = true;
+                let secs = CONNECT_TIMEOUT.as_secs();
+                let msg = if st.total_dg == 0 {
+                    format!(
+                        "Không nhận phản hồi từ laptop sau {secs} s — kiểm tra điện thoại/tablet và laptop cùng Wi-Fi, \
+                         tường lửa Windows (UDP 47800), Wi-Fi có bật cách ly thiết bị (AP isolation) và quyền Mạng nội bộ của app"
+                    )
+                } else {
+                    format!(
+                        "Laptop có phản hồi ({} gói) nhưng bắt tay không hoàn tất sau {secs} s — thử lại; nếu lặp lại, cập nhật cả \
+                         app Android và host Windows lên cùng phiên bản",
+                        st.total_dg
+                    )
+                };
+                log::warn!("lan connect timeout: {msg}");
+                sink.state(state::FAILED, Some(&msg));
             }
             if let Some(t) = established_at {
                 if !st.heard_since_established && !failed && now.duration_since(t) >= POST_HANDSHAKE_SILENCE {
                     failed = true;
-                    sink.state(state::FAILED, Some("no data from host after handshake: wrong PIN?"));
+                    sink.state(
+                        state::FAILED,
+                        Some("Chưa nhận dữ liệu từ host sau khi bắt tay (mất gói bắt tay hoặc host khác phiên bản/mã) — thử kết nối lại"),
+                    );
                 }
             }
+            // Loss just went up: tell the host now (FEC floor / bitrate) instead of at the next 1 s tick.
+            if client.is_established()
+                && now.duration_since(st.last_fb) >= FEEDBACK_FAST_MIN_INTERVAL
+                && client.loss_permille() > st.last_fb_loss
+            {
+                send_feedback(&mut client, &decode_us, &mut st, now);
+            }
+            let idr = client.idr_requests();
+            if idr != st.idr_logged {
+                log::info!("loss: sent RequestIdr #{idr} (loss {} permille)", client.loss_permille());
+                st.idr_logged = idr;
+            }
         }
-        if now.duration_since(last_stats) >= Duration::from_secs(1) {
+        if now.duration_since(last_stats) >= STATS_INTERVAL {
             let secs = now.duration_since(last_stats).as_secs_f32();
             last_stats = now;
             let kbps = (st.rx_bytes as f32 * 8.0 / 1000.0 / secs) as i32;
             st.rx_bytes = 0;
+            st.last_kbps = kbps.max(0) as u32;
             if client.is_established() {
-                let rtt_us = client.rtt_us().unwrap_or(0);
-                let loss_permille = client.loss_permille();
-                let latest_decode_us = decode_us.load(Ordering::Relaxed);
-                let recv_kbps = kbps.max(0) as u32;
-                if let Err(e) = client.send_control(ControlMessage::FeedbackStats {
-                    rtt_us,
-                    loss_permille,
-                    recv_kbps,
-                    decode_us: latest_decode_us,
-                }) {
-                    log::debug!("feedback stats dropped: {e}");
-                }
+                let (rtt_us, loss_permille) = send_feedback(&mut client, &decode_us, &mut st, now);
                 sink.stats(rtt_us as f32 / 1000.0, kbps, loss_permille as f32 / 10.0);
             } else {
                 sink.stats(0.0, kbps, 0.0);

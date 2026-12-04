@@ -195,6 +195,7 @@ where
     let join = std::thread::Builder::new()
         .name("rv-udp-recv".into())
         .spawn(move || {
+            crate::glue::tune_current_thread(crate::glue::ThreadRole::UdpRecv);
             let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
             while !stop_flag.load(Ordering::Relaxed) {
                 match recv_sock.recv(&mut buf) {
@@ -233,6 +234,7 @@ where
                     }
                 }
             }
+            crate::glue::forget_current_thread(crate::glue::ThreadRole::UdpRecv);
         })
         .map_err(|e| format!("spawn rv-udp-recv: {e}"))?;
 
@@ -286,17 +288,32 @@ impl DiscoveryHandle {
             .name("rv-lan-disc".into())
             .spawn(move || {
                 let mut seen: HashMap<[u8; 16], (String, String)> = HashMap::new();
+                let mut local = rv_transport::discovery::local_v4_nets();
+                let mut local_at = std::time::Instant::now();
                 let mut buf = [0u8; 512];
                 while !stop_flag.load(Ordering::Relaxed) {
                     match sock.recv_from(&mut buf) {
                         Ok((n, from)) => {
                             if let Ok(announce) = Announce::decode(&buf[..n]) {
-                                let addr = SocketAddr::new(from.ip(), announce.port).to_string();
+                                // Wi-Fi may change while the app runs: refresh our own subnets.
+                                if local_at.elapsed() >= Duration::from_secs(5) {
+                                    local = rv_transport::discovery::local_v4_nets();
+                                    local_at = std::time::Instant::now();
+                                }
+                                let ip = rv_transport::discovery::pick_host_ip(from.ip(), &announce.ips, &local);
+                                let addr = SocketAddr::new(ip, announce.port).to_string();
                                 let changed = seen
                                     .get(&announce.host_id)
                                     .map(|(n, a)| n != &announce.name || a != &addr)
                                     .unwrap_or(true);
                                 if changed {
+                                    log::info!(
+                                        "lan discovery: host {:?} -> {addr} (beacon from {from}, host ips {:?}, build {:08x}, open_pairing={})",
+                                        announce.name,
+                                        announce.ips,
+                                        announce.build,
+                                        announce.flags & rv_transport::discovery::FLAG_OPEN_PAIRING != 0
+                                    );
                                     on_discovered(&announce.name, &addr);
                                     seen.insert(announce.host_id, (announce.name, addr));
                                 }
@@ -483,9 +500,9 @@ mod tests {
         let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), disc.local_addr().port());
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 
-        let b1 = Announce { host_id: [1; 16], name: "WORKSTATION".into(), port: 47800 }.encode().unwrap();
-        let b1_updated = Announce { host_id: [1; 16], name: "WORKSTATION".into(), port: 47801 }.encode().unwrap();
-        let b2 = Announce { host_id: [2; 16], name: "LAPTOP".into(), port: 47900 }.encode().unwrap();
+        let b1 = Announce { host_id: [1; 16], name: "WORKSTATION".into(), port: 47800, ..Default::default() }.encode().unwrap();
+        let b1_updated = Announce { host_id: [1; 16], name: "WORKSTATION".into(), port: 47801, ..Default::default() }.encode().unwrap();
+        let b2 = Announce { host_id: [2; 16], name: "LAPTOP".into(), port: 47900, ..Default::default() }.encode().unwrap();
 
         // Send duplicate b1, garbage, updated b1, and distinct b2.
         sender.send_to(&b1, target).unwrap();
