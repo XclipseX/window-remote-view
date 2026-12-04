@@ -43,6 +43,16 @@ const MAX_CONTACTS: u32 = 10;
 /// A contact is injected at most once per this interval (~330 Hz): a 240 Hz panel plus per-finger
 /// packets must not turn into thousands of `WM_POINTER*` messages per second for every app.
 const MIN_MOVE_INTERVAL: Duration = Duration::from_millis(3);
+/// While a touch/pen contact is held, the `rv-input` thread re-injects it (UPDATE at the last
+/// position) when no other frame arrived for this long. Android sends nothing while a finger is
+/// perfectly still, and Windows' gesture recogniser (press-and-hold -> right-click, long-press in
+/// apps, drag-after-hold) needs a continuous stream of pointer updates, otherwise the contact
+/// may look stale / is never promoted to a hold.
+const HOLD_HEARTBEAT: Duration = Duration::from_millis(16);
+/// Mouse-fallback only: a finger held this long without moving becomes a right click.
+const FALLBACK_LONG_PRESS: Duration = Duration::from_millis(500);
+/// Mouse-fallback long-press tolerance in pixels.
+const FALLBACK_LONG_PRESS_SLOP_PX: i32 = 10;
 /// After repeated `InjectSyntheticPointerInput` failures, wait this long before trying to create
 /// a new synthetic device (no create/destroy storm).
 const DEVICE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
@@ -56,6 +66,13 @@ struct RawInjector {
     /// Active touch contacts: id -> last pixel position.
     contacts: BTreeMap<u8, (i32, i32)>,
     pen_down: bool,
+    /// Last pen pressure/tilt/buttons, replayed by the hold heartbeat.
+    pen_last: (u16, i8, i8, u8),
+    pen_last_inject: Option<Instant>,
+    /// A heartbeat line was already logged for the current hold (reset when nothing is held).
+    hb_logged: bool,
+    /// Mouse-fallback finger: (start time, start normalised pos, 0 pending / 1 right-click fired / 2 moved too far).
+    fallback_hold: Option<(Instant, (u16, u16), u8)>,
     /// Active finger id when touch falls back to mouse events via `SendInput`.
     fallback_touch_id: Option<u8>,
     /// Last injection time per touch contact (move rate cap).
@@ -127,6 +144,10 @@ impl RawInjector {
             pen_dev,
             contacts: BTreeMap::new(),
             pen_down: false,
+            pen_last: (0, 0, 0, 0),
+            pen_last_inject: None,
+            hb_logged: false,
+            fallback_hold: None,
             fallback_touch_id: None,
             last_touch_inject: BTreeMap::new(),
             touch_fail: 0,
@@ -149,6 +170,19 @@ impl RawInjector {
     /// believes a finger is held after the client left / the desktop changed / the app closed.
     /// Errors are ignored: the device may already belong to a gone desktop.
     fn release_all_raw(&mut self) {
+        if !self.contacts.is_empty() || self.pen_down || self.fallback_touch_id.is_some() {
+            crate::control::log(
+                crate::control::Level::Info,
+                &format!(
+                    "input: releasing held contacts (touch={}, pen={}, mouse-fallback={}) - cause: release_all (client left / pause / desktop change)",
+                    self.contacts.len(),
+                    self.pen_down,
+                    self.fallback_touch_id.is_some()
+                ),
+            );
+        }
+        self.hb_logged = false;
+        self.fallback_hold = None;
         if let Some(dev) = self.touch_dev {
             if !self.contacts.is_empty() {
                 let infos: Vec<POINTER_TYPE_INFO> = self
@@ -352,20 +386,40 @@ impl RawInjector {
         match p.phase {
             phase::DOWN => {
                 self.fallback_touch_id = Some(p.id);
+                self.fallback_hold = Some((Instant::now(), (p.x, p.y), 0u8));
                 let move_in = self.mouse_abs(p.x, p.y, MOUSE_EVENT_FLAGS(0));
                 let down_in = self.mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
                 self.send_inputs(&[move_in, down_in])
             }
             phase::MOVE => {
+                if let Some((t0, (sx, sy), 0)) = self.fallback_hold {
+                    let w = i64::from((self.display.right - self.display.left).max(1));
+                    let h = i64::from((self.display.bottom - self.display.top).max(1));
+                    let dx = (i64::from(p.x) - i64::from(sx)) * w / 65535;
+                    let dy = (i64::from(p.y) - i64::from(sy)) * h / 65535;
+                    let slop = i64::from(FALLBACK_LONG_PRESS_SLOP_PX);
+                    if dx * dx + dy * dy > slop * slop {
+                        self.fallback_hold = Some((t0, (sx, sy), 2));
+                    }
+                }
                 let move_in = self.mouse_abs(p.x, p.y, MOUSE_EVENT_FLAGS(0));
                 self.send_inputs(&[move_in])
             }
             phase::UP | phase::CANCEL => {
+                if p.phase == phase::CANCEL {
+                    self.touch_warn(&format!("touch id{} CANCEL from client (mouse fallback)", p.id));
+                }
                 if self.fallback_touch_id == Some(p.id) {
                     self.fallback_touch_id = None;
+                    // After a long-press right click the left button was already released.
+                    let long_fired = self.fallback_hold.take().is_some_and(|h| h.2 == 1);
                     let move_in = self.mouse_abs(p.x, p.y, MOUSE_EVENT_FLAGS(0));
-                    let up_in = self.mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
-                    self.send_inputs(&[move_in, up_in])
+                    if long_fired {
+                        self.send_inputs(&[move_in])
+                    } else {
+                        let up_in = self.mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                        self.send_inputs(&[move_in, up_in])
+                    }
                 } else {
                     Ok(())
                 }
@@ -442,6 +496,9 @@ impl RawInjector {
                 phase::CANCEL => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
                 _ => POINTER_FLAG_UP,
             };
+            if p.phase == phase::CANCEL {
+                self.touch_warn(&format!("touch id{} CANCEL from client -> POINTER_FLAG_CANCELED", p.id));
+            }
             infos.push(touch_info(p.id, flags, x, y, pressure));
             staged.push((p.id, p.phase, (x, y)));
         }
@@ -482,6 +539,104 @@ impl RawInjector {
         Ok(())
     }
 
+    /// True while any touch/pen/mouse-fallback contact is held down (heartbeat needed).
+    fn has_held(&self) -> bool {
+        !self.contacts.is_empty() || self.pen_down || self.fallback_touch_id.is_some()
+    }
+
+    /// Hold heartbeat: called by the `rv-input` thread after >= [`HOLD_HEARTBEAT`] without events.
+    /// Re-injects held touch/pen contacts at their last position (UPDATE) so Windows sees a
+    /// continuous hold; in mouse-fallback mode turns a long still press into a right click.
+    fn heartbeat(&mut self) {
+        let now = Instant::now();
+        if !self.has_held() {
+            self.hb_logged = false;
+            return;
+        }
+        if !self.hb_logged {
+            self.hb_logged = true;
+            crate::control::log(
+                crate::control::Level::Info,
+                &format!(
+                    "input: touch hold heartbeat ({} contacts{})",
+                    self.contacts.len() + usize::from(self.fallback_touch_id.is_some()),
+                    if self.pen_down { " + pen" } else { "" }
+                ),
+            );
+        }
+        // Touch contacts via the synthetic device.
+        if let (Some(dev), false) = (self.touch_dev, self.contacts.is_empty()) {
+            let stale = self
+                .contacts
+                .keys()
+                .any(|id| self.last_touch_inject.get(id).is_none_or(|t| now.duration_since(*t) >= HOLD_HEARTBEAT));
+            if stale {
+                let infos: Vec<POINTER_TYPE_INFO> = self
+                    .contacts
+                    .iter()
+                    .take(MAX_CONTACTS as usize)
+                    .map(|(id, (x, y))| touch_info(*id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, *x, *y, 512))
+                    .collect();
+                // SAFETY: valid device handle + initialised POINTER_TYPE_INFO array.
+                if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &infos) } {
+                    if e.code() == E_ACCESSDENIED {
+                        self.access_denied_detected = true;
+                    }
+                    self.touch_warn(&format!("hold heartbeat inject failed ({e}); dropping {} contacts", self.contacts.len()));
+                    self.contacts.clear();
+                    self.last_touch_inject.clear();
+                } else {
+                    let ids: Vec<u8> = self.contacts.keys().copied().collect();
+                    for id in ids {
+                        self.last_touch_inject.insert(id, now);
+                    }
+                }
+            }
+        }
+        // Pen held.
+        if self.pen_down && self.pen_last_inject.is_none_or(|t| now.duration_since(t) >= HOLD_HEARTBEAT) {
+            if let Some(dev) = self.pen_dev {
+                let (pressure, tx, ty, buttons) = self.pen_last;
+                let (px, py) = self.pen_pos;
+                let mut pen = POINTER_PEN_INFO::default();
+                pen.pointerInfo = POINTER_INFO {
+                    pointerType: PT_PEN,
+                    pointerId: 0,
+                    pointerFlags: POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    ptPixelLocation: POINT { x: px, y: py },
+                    ..Default::default()
+                };
+                pen.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+                pen.pressure = (pressure as u32 * 1024 / 65535).min(1024);
+                pen.tiltX = i32::from(tx).clamp(-90, 90);
+                pen.tiltY = i32::from(ty).clamp(-90, 90);
+                if buttons & 1 != 0 {
+                    pen.penFlags |= PEN_FLAG_BARREL;
+                }
+                if buttons & 2 != 0 {
+                    pen.penFlags |= PEN_FLAG_ERASER;
+                }
+                let info = POINTER_TYPE_INFO { r#type: PT_PEN, Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen } };
+                // SAFETY: as above.
+                let _ = unsafe { InjectSyntheticPointerInput(dev, &[info]) };
+                self.pen_last_inject = Some(now);
+            }
+        }
+        // Mouse fallback: left button is already held; long still press -> right click.
+        if let (Some(_), Some((t0, (sx, sy), 0))) = (self.fallback_touch_id, self.fallback_hold) {
+            if now.duration_since(t0) >= FALLBACK_LONG_PRESS {
+                self.fallback_hold = Some((t0, (sx, sy), 1));
+                crate::control::log(crate::control::Level::Info, "input: mouse-fallback long-press -> right click");
+                let inps = [
+                    self.mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0),
+                    self.mouse(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0),
+                    self.mouse(MOUSEEVENTF_RIGHTUP, 0, 0, 0),
+                ];
+                let _ = self.send_inputs(&inps);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn inject_pen(&mut self, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, buttons: u8, ph: u8) -> Result<()> {
         let Some(pen_dev) = self.pen_dev else {
@@ -489,6 +644,8 @@ impl RawInjector {
         };
         let (px, py) = self.map(x, y);
         self.pen_pos = (px, py);
+        self.pen_last = (pressure, tilt_x, tilt_y, buttons);
+        self.pen_last_inject = Some(Instant::now());
         let mut flags = match ph {
             phase::DOWN => POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
             phase::MOVE if self.pen_down => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
@@ -1020,6 +1177,11 @@ impl InputHelperClient {
         self.stdin.flush()
     }
 
+    fn heartbeat(&mut self) -> io::Result<()> {
+        HelperMsg::Heartbeat.write_to(&mut self.stdin)?;
+        self.stdin.flush()
+    }
+
     fn release_all(&mut self) -> io::Result<()> {
         HelperMsg::ReleaseAll.write_to(&mut self.stdin)?;
         self.stdin.flush()
@@ -1089,6 +1251,7 @@ pub fn run_input_helper() -> i32 {
                 }
             }
             Ok(HelperMsg::ReleaseAll) => raw.release_all_raw(),
+            Ok(HelperMsg::Heartbeat) => raw.heartbeat(),
             Ok(HelperMsg::Shutdown) | Err(_) => break,
         }
     }
@@ -1171,6 +1334,9 @@ impl InputWorker {
         let mut helper: Option<InputHelperClient> = None;
         let mut use_helper_on_default = false;
         let mut helper_retry_at: Option<Instant> = None;
+        // Touch ids / pen currently held through the UIAccess helper (needs heartbeat too).
+        let mut helper_touch: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+        let mut helper_pen = false;
 
         // Switches desktop ONLY when the input desktop name genuinely changed.
         // Returns `false` if Win32 pinned this thread (`0x800700AA`), signaling the loop to exit
@@ -1191,7 +1357,12 @@ impl InputWorker {
         };
 
         loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            let hb_wait = if raw.has_held() || !helper_touch.is_empty() || helper_pen {
+                HOLD_HEARTBEAT
+            } else {
+                Duration::from_millis(50)
+            };
+            match rx.recv_timeout(hb_wait) {
                 Ok(InputCmd::Inject(ev, reply)) => {
                     // Read-only desktop name check (no SetThreadDesktop unless name changed).
                     if follower.peek_desktop_changed().is_some()
@@ -1238,6 +1409,21 @@ impl InputWorker {
                         if let Some(h) = helper.as_mut() {
                             match h.inject(&ev) {
                                 HelperInjectResult::Ok => {
+                                    match &ev {
+                                        InputEvent::Touch { points } => {
+                                            for p in points {
+                                                if p.phase == phase::UP || p.phase == phase::CANCEL {
+                                                    helper_touch.remove(&p.id);
+                                                } else {
+                                                    helper_touch.insert(p.id);
+                                                }
+                                            }
+                                        }
+                                        InputEvent::Pen { phase: ph, .. } => {
+                                            helper_pen = *ph == phase::DOWN || (*ph == phase::MOVE && helper_pen);
+                                        }
+                                        _ => {}
+                                    }
                                     let _ = reply.send(Ok(()));
                                     continue;
                                 }
@@ -1306,6 +1492,8 @@ impl InputWorker {
                     }
                 }
                 Ok(InputCmd::ReleaseAll) => {
+                    helper_touch.clear();
+                    helper_pen = false;
                     raw.release_all_raw();
                     if let Some(h) = helper.as_mut() {
                         if h.release_all().is_err() {
@@ -1328,10 +1516,23 @@ impl InputWorker {
                 }
                 Ok(InputCmd::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if follower.peek_desktop_changed().is_some()
-                        && !switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop)
-                    {
-                        break;
+                    if follower.peek_desktop_changed().is_some() {
+                        helper_touch.clear();
+                        helper_pen = false;
+                        if !switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop) {
+                            break;
+                        }
+                    }
+                    // Hold heartbeat (no-op unless something is held).
+                    raw.heartbeat();
+                    if !helper_touch.is_empty() || helper_pen {
+                        if let Some(h) = helper.as_mut() {
+                            if h.heartbeat().is_err() {
+                                helper = None;
+                                helper_touch.clear();
+                                helper_pen = false;
+                            }
+                        }
                     }
                 }
             }

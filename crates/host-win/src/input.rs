@@ -28,6 +28,7 @@ const OP_SET_DISPLAY: u8 = 1;
 const OP_INJECT: u8 = 2;
 const OP_RELEASE_ALL: u8 = 3;
 const OP_SHUTDOWN: u8 = 4;
+const OP_HEARTBEAT: u8 = 5;
 
 /// Binary IPC message sent over stdin from the LocalSystem host worker to `--input-helper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub enum HelperMsg {
     SetDisplay(Rect),
     Inject(InputEvent),
     ReleaseAll,
+    /// Re-inject held touch/pen contacts (no reply).
+    Heartbeat,
     Shutdown,
 }
 
@@ -65,6 +68,7 @@ impl HelperMsg {
                 w.write_all(&payload)
             }
             Self::ReleaseAll => w.write_all(&[OP_RELEASE_ALL]),
+            Self::Heartbeat => w.write_all(&[OP_HEARTBEAT]),
             Self::Shutdown => w.write_all(&[OP_SHUTDOWN]),
         }
     }
@@ -96,6 +100,7 @@ impl HelperMsg {
                 Ok(Self::Inject(ev))
             }
             OP_RELEASE_ALL => Ok(Self::ReleaseAll),
+            OP_HEARTBEAT => Ok(Self::Heartbeat),
             OP_SHUTDOWN => Ok(Self::Shutdown),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -217,6 +222,7 @@ mod tests {
             HelperMsg::Inject(InputEvent::Key { scancode: 0x1E, extended: false, down: true }),
             HelperMsg::Inject(InputEvent::Text("Xin chào".into())),
             HelperMsg::ReleaseAll,
+            HelperMsg::Heartbeat,
             HelperMsg::Shutdown,
         ];
         let mut wire = Vec::new();
