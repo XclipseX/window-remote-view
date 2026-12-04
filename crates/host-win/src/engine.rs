@@ -532,7 +532,9 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
     let (ready_tx, ready_rx) = mpsc::channel();
     let established = Arc::new(AtomicBool::new(false));
     let est_reader = established.clone();
+    let sh_thread = sh.clone();
     std::thread::spawn(move || {
+        let sh = sh_thread;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async move {
             match UdpIo::bind(bind, None) {

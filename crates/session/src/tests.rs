@@ -530,6 +530,12 @@ fn ping_pong_measures_rtt_and_suppresses_events() {
     events_h(&mut r);
     events_c(&mut r);
     assert_eq!(r.client.rtt_us(), None);
+    // Host answers once (clears the client's msg3 re-send, which would otherwise show up as an
+    // extra datagram on the client -> host link).
+    r.host.send_control(ControlMessage::Keepalive).unwrap();
+    r.pump();
+    events_c(&mut r);
+    drain(&r.to_host);
 
     // Before PING_INTERVAL, tick must not send a Ping.
     r.advance(Duration::from_millis(500));
