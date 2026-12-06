@@ -37,7 +37,7 @@ pub enum BenchCmd {
     /// Begin a new phase (closes the previous one). `amf_input` = `Some("nv12"|"bgra")` forces the
     /// AMF input path for this phase, `game_priority` = `Some(bool)` overrides GPU priority; both
     /// `None` = baseline (what the user's settings say). Either override rebuilds the capture+encoder.
-    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8> },
+    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>, gpu_sync: Option<bool> },
     Stop,
     Cancel,
 }
@@ -69,7 +69,8 @@ pub fn parse_cmd(v: &Value) -> Result<BenchCmd, String> {
                 Some(d @ 1..=4) => Some(d as u8),
                 Some(d) => return Err(format!("amf_depth must be 1..4, got {d}")),
             };
-            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth })
+            let gpu_sync = v.get("gpu_sync").and_then(Value::as_bool);
+            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth, gpu_sync })
         }
         o => Err(format!("unknown bench action `{o}`")),
     }
@@ -86,6 +87,8 @@ static GAME_PRIORITY_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static AMF_PIPELINE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// 0 = no override, 1..=4 = force that AMF pipeline depth.
 static AMF_DEPTH_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// A `tear*` phase is running: the capture samples every converted NV12 frame (see [`on_tear_check`]).
+static TEAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REBUILD: AtomicBool = AtomicBool::new(false);
 static ANDROID_SENT: AtomicU64 = AtomicU64::new(0);
 
@@ -129,6 +132,12 @@ pub fn amf_depth_override() -> Option<usize> {
         d @ 1..=4 => Some(usize::from(d)),
         _ => None,
     }
+}
+
+/// True during a benchmark `tear*` phase (the GUI shows flat alternating colours; the capture checks them).
+#[inline]
+pub fn tear_active() -> bool {
+    TEAR_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// `Some(on)` while a phase overrides `game_priority`; `None` = user setting.
@@ -177,6 +186,8 @@ fn reset_overrides() {
     GAME_PRIORITY_OVERRIDE.store(0, Ordering::SeqCst);
     AMF_PIPELINE_OVERRIDE.store(0, Ordering::SeqCst);
     AMF_DEPTH_OVERRIDE.store(0, Ordering::SeqCst);
+    TEAR_ACTIVE.store(false, Ordering::SeqCst);
+    crate::gpu_sync::set_sync_override(None);
 }
 
 // ------------------------------------------------------------------ statistics (pure)
@@ -532,6 +543,21 @@ struct Phase {
     /// Instants of the sent frames (parallel to `intervals_ms`, one more entry) and per-stage samples.
     sent_times: Vec<Instant>,
     stages: StageLog,
+    /// `tear*` phase: frames sampled / found non-uniform, distinct flat colours seen, first few torn examples.
+    tear_checked: u32,
+    tear_torn: u32,
+    tear_colors: Vec<crate::gpu_sync::Yuv>,
+    tear_examples: Vec<String>,
+    /// GPU sync / slot counters at phase start and end (the report shows the delta).
+    sync0: crate::gpu_sync::Counters,
+    sync1: Option<crate::gpu_sync::Counters>,
+    sync_on: bool,
+    /// DWM presents seen / presents spaced closer than ~60 % of the refresh interval (uncapped game
+    /// presenting faster than the monitor), and acquires that folded several presents together.
+    presents: u32,
+    presents_fast: u32,
+    acquires_multi: u32,
+    refresh_hz: u32,
 }
 
 impl Phase {
@@ -582,6 +608,17 @@ impl Phase {
             dirty_bbox: None,
             sent_times: Vec::new(),
             stages: StageLog::default(),
+            tear_checked: 0,
+            tear_torn: 0,
+            tear_colors: Vec::new(),
+            tear_examples: Vec::new(),
+            sync0: crate::gpu_sync::counters(),
+            sync1: None,
+            sync_on: crate::gpu_sync::sync_enabled(),
+            presents: 0,
+            presents_fast: 0,
+            acquires_multi: 0,
+            refresh_hz: 0,
         }
     }
 
@@ -652,6 +689,45 @@ pub fn on_stage(stage: Stage, ms: f64) {
         let v = &mut p.stages.ev[stage as usize];
         if v.len() < MAX_SAMPLES {
             v.push((Instant::now(), ms as f32));
+        }
+    });
+}
+
+/// Capture thread, `tear*` phase: one converted NV12 frame was sampled (`px` = 12 sampled pixels) and
+/// found uniform (`torn == false`) or not.
+pub fn on_tear_check(torn: bool, px: &[crate::gpu_sync::Yuv]) {
+    with_phase(|p| {
+        p.tear_checked += 1;
+        if let Some(first) = px.first() {
+            if !p.tear_colors.iter().any(|c| crate::gpu_sync::same_color(*c, *first, 12)) && p.tear_colors.len() < 32 {
+                p.tear_colors.push(*first);
+            }
+        }
+        if torn {
+            p.tear_torn += 1;
+            if p.tear_examples.len() < 5 {
+                let f = |v: &crate::gpu_sync::Yuv| format!("{}/{}/{}", v.0, v.1, v.2);
+                // rows are 4 samples each: top, middle, bottom
+                let rows: Vec<String> = px.chunks(4).map(|c| c.first().map(f).unwrap_or_default()).collect();
+                p.tear_examples.push(format!("khung #{} Y/U/V trên|giữa|dưới = {}", p.tear_checked, rows.join(" | ")));
+            }
+        }
+    });
+}
+
+/// Capture thread: one DWM present as seen by DXGI (`gap_ms` = spacing to the previous one, per folded
+/// present; `refresh_hz` of the output, 0 = unknown; `folded` = presents merged into this acquire).
+pub fn on_present(gap_ms: Option<f64>, refresh_hz: u32, folded: u32) {
+    with_phase(|p| {
+        p.presents += 1;
+        p.refresh_hz = refresh_hz;
+        if folded > 1 {
+            p.acquires_multi += 1;
+        }
+        if let (Some(g), true) = (gap_ms, refresh_hz > 0) {
+            if g < 0.6 * 1000.0 / f64::from(refresh_hz) {
+                p.presents_fast += 1;
+            }
         }
     });
 }
@@ -926,7 +1002,43 @@ fn phase_json(p: &Phase) -> Value {
         },
         "links": Value::Object(links),
         "lan_udp": lan_udp,
+        "tear": tear_json(p),
+        "gpu_sync": gpu_sync_json(p),
+        "source": json!({
+            "presents": p.presents,
+            "refresh_hz": p.refresh_hz,
+            "presents_faster_than_refresh_pct": r2(100.0 * f64::from(p.presents_fast) / f64::from(p.presents.max(1))),
+            "acquires_with_several_presents_pct": r2(100.0 * f64::from(p.acquires_multi) / f64::from(p.presents.max(1))),
+        }),
         "notes": p.notes,
+    })
+}
+
+fn tear_json(p: &Phase) -> Value {
+    if p.tear_checked == 0 {
+        return Value::Null;
+    }
+    json!({
+        "checked": p.tear_checked,
+        "torn": p.tear_torn,
+        "torn_pct": r2(100.0 * f64::from(p.tear_torn) / f64::from(p.tear_checked)),
+        "distinct_colors": p.tear_colors.len(),
+        "examples": p.tear_examples,
+    })
+}
+
+fn gpu_sync_json(p: &Phase) -> Value {
+    let a = p.sync0;
+    let b = p.sync1.unwrap_or_else(crate::gpu_sync::counters);
+    let waits = b.waits.saturating_sub(a.waits);
+    json!({
+        "enabled": p.sync_on,
+        "waits": waits,
+        "wait_ms_mean": r2(if waits > 0 { (b.wait_us_total.saturating_sub(a.wait_us_total)) as f64 / waits as f64 / 1000.0 } else { 0.0 }),
+        "wait_ms_max_since_start": r2(b.wait_us_max as f64 / 1000.0),
+        "timeouts": b.timeouts.saturating_sub(a.timeouts),
+        "slot_waits": b.slot_waits.saturating_sub(a.slot_waits),
+        "slot_overruns": b.slot_overruns.saturating_sub(a.slot_overruns),
     })
 }
 
@@ -1061,7 +1173,7 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
     let mut out: Vec<Hint> = Vec::new();
     let mut add = |level: &'static str, item: &'static str, text: String| out.push(Hint { level, item, text });
     let phases: Vec<&Value> = rep.get("phases").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
-    let motion: Vec<&Value> = phases.iter().copied().filter(|p| s(p, &["name"]).is_some_and(|n| n != "static") && s(p, &["variant"]).unwrap_or("A") == "A").collect();
+    let motion: Vec<&Value> = phases.iter().copied().filter(|p| s(p, &["name"]).is_some_and(|n| n != "static" && n != "tear") && s(p, &["variant"]).unwrap_or("A") == "A").collect();
     if phases.is_empty() {
         add("warn", "-", "Không có phase nào được ghi (stream không chạy?).".into());
         return out;
@@ -1134,6 +1246,38 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
     // ---- capture path / encode time
     if let Some(p) = phases.iter().find(|p| s(p, &["capture", "path"]) == Some("BGRA copy") && s(p, &["variant"]).unwrap_or("A") == "A") {
         add("info", "OPT-01", format!("Phase `{}` chạy đường BGRA copy (không phải VideoProcessor NV12).", s(p, &["name"]).unwrap_or("?")));
+    }
+    // ---- tear test (host side: flat-colour pattern, every converted NV12 frame sampled top/middle/bottom)
+    for p in &phases {
+        let Some(checked) = num(p, &["tear", "checked"]) else { continue };
+        let torn = num(p, &["tear", "torn"]).unwrap_or(0.0);
+        let label = format!("{}/{}", s(p, &["name"]).unwrap_or("tear"), s(p, &["variant"]).unwrap_or("A"));
+        let sync_on = p.get("gpu_sync").and_then(|g| g.get("enabled")).and_then(Value::as_bool).unwrap_or(true);
+        let colors = num(p, &["tear", "distinct_colors"]).unwrap_or(0.0);
+        if checked < 30.0 {
+            add("info", "TEAR", format!("Phase `{label}`: chỉ kiểm {checked:.0} khung (mẫu thử không hiện trên màn hình được chụp, hoặc không đọc ngược được NV12)."));
+        } else if colors < 2.0 {
+            add("warn", "TEAR", format!("Phase `{label}`: chỉ thấy {colors:.0} màu -> cửa sổ mẫu thử không phủ màn hình được chụp; không kết luận được."));
+        } else if torn == 0.0 {
+            add("ok", "TEAR", format!("Phase `{label}` (đồng bộ GPU {}): 0/{checked:.0} khung bị xé trước khi mã hoá (capture/convert sạch).", if sync_on { "bật" } else { "tắt" }));
+        } else if torn / checked > 0.9 {
+            add("warn", "TEAR", format!("Phase `{label}`: {torn:.0}/{checked:.0} khung 'xé' - gần như mọi khung: nhiều khả năng mẫu thử không phủ kín màn hình (DPI/vị trí cửa sổ), không phải xé thật."));
+        } else {
+            add("warn", "TEAR", format!("Phase `{label}` (đồng bộ GPU {}): {torn:.0}/{checked:.0} khung bị xé ngay tại capture/convert (trước encoder). Ví dụ: {}", if sync_on { "bật" } else { "tắt" }, p["tear"]["examples"][0].as_str().unwrap_or("-")));
+        }
+        let (overruns, timeouts) = (num(p, &["gpu_sync", "slot_overruns"]).unwrap_or(0.0), num(p, &["gpu_sync", "timeouts"]).unwrap_or(0.0));
+        if overruns > 0.0 {
+            add("warn", "TEAR", format!("Phase `{label}`: {overruns:.0} lần phải ghi đè texture ring khi encoder còn giữ (encoder chậm hơn nhịp chụp) - nguồn xé còn lại."));
+        }
+        if timeouts > 0.0 {
+            add("warn", "TEAR", format!("Phase `{label}`: {timeouts:.0} lần GPU không xong chuyển màu trong 20 ms (game chiếm GPU, game_priority?)."));
+        }
+    }
+    {
+        let fast = max_of(&motion, &["source", "presents_faster_than_refresh_pct"]).unwrap_or(0.0);
+        if fast >= 20.0 {
+            add("info", "TEAR", format!("{fast:.0}% lần DWM present cách nhau < 60% chu kỳ làm tươi: nguồn đang present nhanh hơn màn hình (game tắt VSync / cho phép tearing). Bật VSync trong game hoặc giới hạn FPS bằng tần số màn hình ảo để tránh khung gốc bị xé."));
+        }
     }
     let fps_target = num_or_str(rep, &["static", "stream.fps"]).or_else(|| num_or_str(rep, &["static", "stream_fps"])).unwrap_or(60.0).max(1.0);
     if let Some(p99) = max_of(&motion, &["encode", "encode_ms", "p99"]) {
@@ -1732,6 +1876,7 @@ fn still_running(id: &str) -> bool {
 fn close_phase(run: &mut Run) {
     if let Some(p) = run.phases.last_mut().filter(|p| p.end.is_none()) {
         p.end = Some(Instant::now());
+        p.sync1 = Some(crate::gpu_sync::counters());
         p.notes = lock(&NOTES).clone();
         // The last tick of the phase is the baseline of the next one.
     }
@@ -1741,7 +1886,7 @@ fn close_phase(run: &mut Run) {
 pub fn handle(cmd: BenchCmd, rect: [i32; 4], link_hint: &str) {
     match cmd {
         BenchCmd::Start => start(rect, link_hint),
-        BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth } => phase(&name, &variant, amf_input.as_deref(), game_priority, amf_pipeline, amf_depth),
+        BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth, gpu_sync } => phase(&name, &variant, amf_input.as_deref(), game_priority, amf_pipeline, amf_depth, gpu_sync),
         BenchCmd::Stop => stop(false),
         BenchCmd::Cancel => stop(true),
     }
@@ -1776,7 +1921,7 @@ fn start(rect: [i32; 4], link_hint: &str) {
     emit(event("started", json!({"id": id, "rect": rect})));
 }
 
-fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>) {
+fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>, gpu_sync: Option<bool>) {
     if !active() {
         emit(event("error", json!({"message": "phase: benchmark chưa bắt đầu"})));
         return;
@@ -1804,6 +1949,9 @@ fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Opti
     if let Some(d) = amf_depth {
         overrides.push(format!("amf_depth={d}"));
     }
+    if let Some(g) = gpu_sync {
+        overrides.push(format!("gpu_sync={}", if g { "on" } else { "off" }));
+    }
     AMF_DEPTH_OVERRIDE.store(amf_depth.unwrap_or(0), Ordering::SeqCst);
     AMF_INPUT_OVERRIDE.store(new_amf, Ordering::SeqCst);
     GAME_PRIORITY_OVERRIDE.store(new_gp, Ordering::SeqCst);
@@ -1813,6 +1961,9 @@ fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Opti
         let mut g = lock(&RUN);
         let Some(run) = g.as_mut() else { return };
         close_phase(run);
+        // After the previous phase was closed: the new phase's GPU-sync A/B override and tear sampling.
+        crate::gpu_sync::set_sync_override(gpu_sync);
+        TEAR_ACTIVE.store(name.to_ascii_lowercase().starts_with("tear"), Ordering::SeqCst);
         idx = run.phases.len();
         let prev_ov = run.phases.last().map(|p| p.overrides.clone()).unwrap_or_default();
         let ov = overrides.join(",");
@@ -1948,11 +2099,11 @@ mod tests {
         assert_eq!(p(r#"{"action":"cancel"}"#), Ok(BenchCmd::Cancel));
         assert_eq!(
             p(r#"{"action":"phase","name":"scroll","variant":"B","amf_input":"BGRA","game_priority":false,"amf_pipeline":false}"#),
-            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false), amf_pipeline: Some(false), amf_depth: None })
+            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false), amf_pipeline: Some(false), amf_depth: None, gpu_sync: None })
         );
         assert_eq!(
             p(r#"{"action":"phase","name":"static"}"#),
-            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None })
+            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None })
         );
         assert!(p(r#"{"action":"phase"}"#).is_err());
         assert!(p(r#"{"action":"phase","name":"x","amf_input":"rgb"}"#).is_err());
@@ -1996,6 +2147,23 @@ mod tests {
         assert!(has("OPT-01", "info", "A/B `scroll`"));
         assert!(has("OPT-03b", "info", "DSCP"));
         assert!(h.iter().any(|x| x.text.contains("Timer resolution hiệu lực 1.00")));
+    }
+
+    #[test]
+    fn tear_hints_distinguish_torn_clean_and_uncovered() {
+        let ph = |v: &str, checked: u32, torn: u32, colors: u32, sync: bool| json!({
+            "name": "tear", "variant": v,
+            "tear": {"checked": checked, "torn": torn, "distinct_colors": colors, "examples": ["khung #3 Y/U/V"]},
+            "gpu_sync": {"enabled": sync, "slot_overruns": 0, "timeouts": 0},
+        });
+        let rep = json!({"phases": [ph("A", 800, 0, 6, true), ph("B", 800, 40, 6, false), ph("C", 800, 799, 6, true), ph("D", 800, 0, 1, true)]});
+        let h = hints(&rep);
+        let t: Vec<_> = h.iter().filter(|x| x.item == "TEAR").collect();
+        assert_eq!(t.len(), 4, "{t:?}");
+        assert_eq!(t[0].level, "ok");
+        assert!(t[1].level == "warn" && t[1].text.contains("40/800") && t[1].text.contains("tắt"));
+        assert!(t[2].text.contains("không phủ kín"));
+        assert!(t[3].text.contains("không phủ"));
     }
 
     #[test]
@@ -2054,7 +2222,7 @@ mod tests {
         start([0, 0, 1920, 1080], "test");
         assert!(active());
         note("amf.pipeline", "pipelined (depth 2, QueryOutput timeout 1 ms)");
-        phase("static", "A", None, None, None, None);
+        phase("static", "A", None, None, None, None, None);
         on_capture(0.5, Some(0.2), true);
         on_encode(2.0, 1000, false);
         on_encode(4.0, 9000, true);
@@ -2062,7 +2230,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         on_frame_sent(true, 0.1, 0.2);
         on_queue_drop();
-        phase("scroll", "B", Some("bgra"), Some(false), None, Some(3));
+        phase("scroll", "B", Some("bgra"), Some(false), None, Some(3), None);
         assert_eq!(amf_depth_override(), Some(3));
         note("amf.pipeline", "synchronous (QueryOutput timeout 4 ms)"); // encoder rebuilt by the override
         assert_eq!(amf_input_override(), Some(true));
@@ -2100,7 +2268,7 @@ mod tests {
         shutdown();
         // A pipeline-only override (no input/priority change) must also be rebuilt away on stop.
         start([0, 0, 100, 100], "test");
-        phase("gradient", "D", None, None, Some(false), None);
+        phase("gradient", "D", None, None, Some(false), None, None);
         assert!(take_rebuild());
         stop(true);
         assert!(take_rebuild(), "an amf_pipeline-only override must also be rebuilt away");

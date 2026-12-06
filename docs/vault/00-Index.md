@@ -29,11 +29,12 @@ updated: 2026-12-06
 - [[bugs/2026-11-30-gui-service-version-skew-idle-fps]] – GUI mới + dịch vụ cũ từ chối `--idle-fps` -> vòng lặp restart; parser bỏ qua cờ lạ, GUI hiện lỗi thật, tự cập nhật dịch vụ
 - [[bugs/2026-12-04-lan-wifi-recv-loop-firewall-beacon]] – Wi-Fi/LAN không chạy: recv loop chết vì WSAECONNRESET, firewall check UTF-16, beacon 1 card, không timeout/IDR/FEC/pacing
 - [[bugs/2026-12-04-amf-color-profile-constant]] – hằng FULL_709 sai (4≠7) và lỗi màu bị nuốt
+- [[bugs/2026-12-06-tearing-gpu-hazards]] – xé hình ngang khi chơi game: thiếu chờ GPU trước ReleaseFrame/AMF, ring ghi đè khi AMF còn đọc; sửa bằng `RV_GPU_SYNC` + lease slot; bench tear
 - [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
 ## Recent sessions
-- [[sessions/2026-12-06]] (giới hạn chip + Perfetto + giới hạn encoder; boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng; dịch vụ cũ tự cập nhật; bench #2: nguyên nhân 1% low, AMF depth, LTPO)
+- [[sessions/2026-12-06]] (giới hạn chip + Perfetto + giới hạn encoder; boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng; dịch vụ cũ tự cập nhật; bench #2: nguyên nhân 1% low, AMF depth, LTPO; xé hình: sync GPU + lease + bench tear)
 - [[sessions/2026-12-04]] (review tối ưu: Android CPU/GC/ADPF/LTPO/decoder, Wi-Fi/LAN, host perf)
 - [[sessions/2026-12-03]] (AMF Direct BGRA + WASAPI + LTPO; fix LAN/Firewall/Watchdog kép; cải tiến idle_fps -> FPS sàn tối thiểu)
 - [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)

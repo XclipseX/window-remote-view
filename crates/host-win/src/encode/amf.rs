@@ -306,7 +306,9 @@ fn in_size_matches(sample: &CapturedFrame, cfg: &EncoderConfig) -> bool {
 }
 
 #[cfg(windows)]
-const RING_LEN: usize = 6; // > MAX_PIPELINE_DEPTH (4) + the slot being written
+/// Ring slots per NV12 / BGRA ring: MAX_PIPELINE_DEPTH (4) frames in AMF + the engine's retained `last_frame`
+/// + the slot being written + 1 spare. Slots are additionally lease-tracked (see `crate::gpu_sync`).
+const RING_LEN: usize = 8;
 #[cfg(windows)]
 const QUERY_TIMEOUT_MS: i64 = 4;
 /// `QueryOutput` timeout in pipelined mode: polls must return quickly so the next frame is submitted on time.
@@ -314,7 +316,7 @@ const QUERY_TIMEOUT_MS: i64 = 4;
 const PIPELINE_QUERY_TIMEOUT_MS: i64 = 1;
 /// Default number of frames the encoder may hold at once in pipelined mode (submit N+1 while N is encoding).
 pub const DEFAULT_PIPELINE_DEPTH: usize = 2;
-/// Largest accepted depth (`RING_LEN` must stay above it: depth + the frame being written).
+/// Largest accepted depth (`RING_LEN` must stay >= depth + 4: in flight + retained frame + being written).
 pub const MAX_PIPELINE_DEPTH: usize = 4;
 
 /// Parses `RV_AMF_PIPELINE_DEPTH`: 1..=4, anything else (or unset) = [`DEFAULT_PIPELINE_DEPTH`].
@@ -356,6 +358,9 @@ fn query_timeout_ms() -> i64 {
 struct PendingFrame {
     key: bool,
     submitted: std::time::Instant,
+    /// Keeps the input texture's ring slot reserved until AMF returned this frame's output (the VCN
+    /// reads the texture until then; rewriting it earlier tears the picture).
+    _lease: Option<crate::gpu_sync::Lease>,
 }
 
 #[cfg(windows)]
@@ -642,14 +647,13 @@ impl Drop for AmfBufferHandle {
 
 #[cfg(windows)]
 pub(crate) struct D3dNv12Ring {
-    device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     venum: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-    next: usize,
+    slots: crate::gpu_sync::SlotSet,
+    sync: crate::gpu_sync::GpuEvent,
     in_size: (u32, u32),
     out_size: (u32, u32),
     tex_size: (u32, u32),
@@ -772,14 +776,13 @@ impl D3dNv12Ring {
             }
 
             Ok(Self {
-                device: device.clone(),
-                ctx,
                 vdev,
                 vctx,
                 venum,
                 vp,
                 ring,
-                next: 0,
+                slots: crate::gpu_sync::SlotSet::new(RING_LEN),
+                sync: crate::gpu_sync::GpuEvent::new(device),
                 in_size,
                 out_size,
                 tex_size,
@@ -788,7 +791,10 @@ impl D3dNv12Ring {
         }
     }
 
-    pub(crate) fn convert(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    /// Converts `src` into the next free ring slot. Returns the NV12 texture, the lease that keeps its
+    /// slot reserved (hold it until the encoder is done with the texture) and the milliseconds spent
+    /// waiting for the GPU to finish the conversion (0 when `RV_GPU_SYNC` is off).
+    pub(crate) fn convert(&mut self, src: &ID3D11Texture2D) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
         unsafe {
             let raw = src.as_raw();
             let view_idx = match self.in_views.iter().position(|(p, _)| *p == raw) {
@@ -815,8 +821,8 @@ impl D3dNv12Ring {
                 }
             };
             let (_, in_view) = &self.in_views[view_idx];
-            let (tex, out_view) = &self.ring[self.next];
-            self.next = (self.next + 1) % self.ring.len();
+            let (slot, lease) = self.slots.acquire();
+            let (tex, out_view) = &self.ring[slot];
 
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -837,8 +843,10 @@ impl D3dNv12Ring {
             drop(ManuallyDrop::into_inner(stream.pInputSurface));
             res.map_err(|e| d3d_err("VideoProcessorBlt", e))?;
 
-            self.ctx.Flush();
-            Ok(tex.clone())
+            // Submit AND (RV_GPU_SYNC, default on) wait for the VideoProcessor write to finish: the
+            // duplication surface may then be released to DWM and AMF/VCN reads complete data.
+            let waited_ms = self.sync.settle();
+            Ok((tex.clone(), lease, waited_ms))
         }
     }
 }
@@ -847,7 +855,8 @@ impl D3dNv12Ring {
 struct D3dBgraRing {
     ctx: ID3D11DeviceContext,
     ring: Vec<ID3D11Texture2D>,
-    next: usize,
+    slots: crate::gpu_sync::SlotSet,
+    sync: crate::gpu_sync::GpuEvent,
     size: (u32, u32),
 }
 
@@ -878,17 +887,17 @@ impl D3dBgraRing {
                     .map_err(|e| d3d_err("BGRA CreateTexture2D", e))?;
                 ring.push(tex.ok_or_else(|| HostError::Encoder("amf: BGRA texture null".into()))?);
             }
-            Ok(Self { ctx, ring, next: 0, size })
+            Ok(Self { ctx, ring, slots: crate::gpu_sync::SlotSet::new(RING_LEN), sync: crate::gpu_sync::GpuEvent::new(device), size })
         }
     }
 
-    fn copy_from(&mut self, src: &ID3D11Texture2D) -> ID3D11Texture2D {
+    fn copy_from(&mut self, src: &ID3D11Texture2D) -> (ID3D11Texture2D, crate::gpu_sync::Lease) {
         unsafe {
-            let dst = &self.ring[self.next];
-            self.next = (self.next + 1) % self.ring.len();
+            let (slot, lease) = self.slots.acquire();
+            let dst = &self.ring[slot];
             self.ctx.CopyResource(dst, src);
-            self.ctx.Flush();
-            dst.clone()
+            self.sync.settle();
+            (dst.clone(), lease)
         }
     }
 }
@@ -932,7 +941,7 @@ impl Nv12Input {
         Self { device: device.clone(), ring: None, out_size, fps, pre_streak: 0 }
     }
 
-    fn convert(&mut self, src: &ID3D11Texture2D, in_w: u32, in_h: u32) -> Result<ID3D11Texture2D> {
+    fn convert(&mut self, src: &ID3D11Texture2D, in_w: u32, in_h: u32) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
         self.pre_streak = 0;
         let stale = self.ring.as_ref().is_none_or(|r| r.in_size != (in_w, in_h));
         if stale {
@@ -991,7 +1000,8 @@ impl InputPath {
         in_w: u32,
         in_h: u32,
         preconverted: bool,
-    ) -> Result<ID3D11Texture2D> {
+        frame_lease: Option<crate::gpu_sync::Lease>,
+    ) -> Result<(ID3D11Texture2D, Option<crate::gpu_sync::Lease>)> {
         match self {
             InputPath::BgraDirect { size } => {
                 if preconverted {
@@ -1003,7 +1013,7 @@ impl InputPath {
                         size.0, size.1, in_w, in_h
                     )));
                 }
-                Ok(src.clone())
+                Ok((src.clone(), frame_lease))
             }
             InputPath::BgraRing(bgra) => {
                 if preconverted {
@@ -1015,14 +1025,16 @@ impl InputPath {
                         bgra.size.0, bgra.size.1, in_w, in_h
                     )));
                 }
-                Ok(bgra.copy_from(src))
+                let (t, l) = bgra.copy_from(src);
+                Ok((t, Some(l)))
             }
             InputPath::Nv12(n) => {
                 if preconverted {
                     n.note_preconverted();
-                    Ok(src.clone())
+                    Ok((src.clone(), frame_lease))
                 } else {
-                    n.convert(src, in_w, in_h)
+                    let (t, l, _) = n.convert(src, in_w, in_h)?;
+                    Ok((t, Some(l)))
                 }
             }
         }
@@ -1062,6 +1074,8 @@ pub struct AmfEncoder {
     /// Max frames in flight in pipelined mode (see [`pipeline_depth`]).
     depth: usize,
     pending: std::collections::VecDeque<PendingFrame>,
+    /// Synchronous mode: leases of the most recent submissions (see `encode_frame`).
+    sync_hold: std::collections::VecDeque<Option<crate::gpu_sync::Lease>>,
     /// A forced IDR could not be submitted (encoder queue full): force it on the next frame.
     want_idr: bool,
 }
@@ -1174,6 +1188,7 @@ impl AmfEncoder {
             pipelined: pipeline_enabled(),
             depth: pipeline_depth(),
             pending: std::collections::VecDeque::new(),
+            sync_hold: std::collections::VecDeque::new(),
             want_idr: false,
         };
         log(
@@ -1217,7 +1232,7 @@ impl AmfEncoder {
             return Ok(Nv12Input::passthrough_only(device, out_size, cfg.fps));
         }
         let mut ring = D3dNv12Ring::new(device, in_size, out_size, cfg.fps)?;
-        let first = ring.convert(sample_tex)?;
+        let (first, _first_lease, _) = ring.convert(sample_tex)?;
         let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
         drop(test_surf);
         Ok(Nv12Input::with_ring(device, ring, cfg.fps))
@@ -1242,7 +1257,7 @@ impl AmfEncoder {
                     &format!("amf: direct BGRA wrap failed ({direct_err}); trying BGRA ring"),
                 );
                 let mut bgra = D3dBgraRing::new(device, out_size)?;
-                let first = bgra.copy_from(sample_tex);
+                let (first, _first_lease) = bgra.copy_from(sample_tex);
                 let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
                 drop(test_surf);
                 Ok(InputPath::BgraRing(bgra))
@@ -1608,7 +1623,7 @@ impl AmfEncoder {
 
     /// Wraps the frame's NV12/BGRA texture into an AMF surface with PTS/duration and, when asked,
     /// the forced-IDR properties.
-    fn make_surface(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<AmfSurfaceHandle> {
+    fn make_surface(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<(AmfSurfaceHandle, Option<crate::gpu_sync::Lease>)> {
         let src_tex = frame
             .texture()
             .ok_or_else(|| HostError::Encoder("amf: frame has no D3D11 texture".into()))?;
@@ -1629,9 +1644,9 @@ impl AmfEncoder {
                 );
             }
         }
-        let ring_tex = self
+        let (ring_tex, lease) = self
             .input
-            .prepare(src_tex, frame.width, frame.height, pre.is_some())?;
+            .prepare(src_tex, frame.width, frame.height, pre.is_some(), frame.lease())?;
         let surface = self.context.create_surface_from_dx11_native(ring_tex.as_raw())?;
         if self.input.needs_crop() {
             let _ = surface.set_crop(0, 0, self.cfg.width as i32, self.cfg.height as i32);
@@ -1664,7 +1679,7 @@ impl AmfEncoder {
             }
         }
 
-        Ok(surface)
+        Ok((surface, lease))
     }
 
     /// Remembers the SPS/VUI of the first emitted HEVC access unit in the log.
@@ -1720,7 +1735,7 @@ impl AmfEncoder {
             crate::bench::on_stage(crate::bench::Stage::Backpressure, 0.0);
         }
         let key = force || self.frame_no == 0;
-        let surface = self.make_surface(frame, force)?;
+        let (surface, lease) = self.make_surface(frame, force)?;
         let submitted = std::time::Instant::now();
         let mut submit_res = self.encoder.submit_input(surface.as_data_ptr());
         if submit_res == AMF_INPUT_FULL {
@@ -1737,7 +1752,7 @@ impl AmfEncoder {
             AMF_OK | AMF_NEED_MORE_INPUT => {
                 self.want_idr = false;
                 self.frame_no += 1;
-                self.pending.push_back(PendingFrame { key, submitted });
+                self.pending.push_back(PendingFrame { key, submitted, _lease: lease });
             }
             AMF_INPUT_FULL => {
                 self.want_idr = key;
@@ -1783,7 +1798,13 @@ impl AmfEncoder {
 
     /// Encodes one GPU frame into an Annex-B HEVC or H.264 bitstream.
     pub fn encode_frame(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>> {
-        let surface = self.make_surface(frame, force_idr)?;
+        let (surface, lease) = self.make_surface(frame, force_idr)?;
+        // Synchronous mode: a QueryOutput timeout can return before the VCN is done with the input;
+        // keep the last few submissions' slots reserved so they are not rewritten under it.
+        self.sync_hold.push_back(lease);
+        while self.sync_hold.len() > 3 {
+            self.sync_hold.pop_front();
+        }
         let mut drained: Option<Vec<u8>> = None;
         let mut submit_res = self.encoder.submit_input(surface.as_data_ptr());
         if submit_res == AMF_INPUT_FULL {

@@ -176,6 +176,16 @@ impl CapturedFrame {
         }
     }
 
+    /// Reservation of this frame's ring texture (`None` for CPU frames / synthetic textures). Clone it
+    /// and hold the clone for as long as the encoder may still read the texture (see `gpu_sync`).
+    #[cfg(windows)]
+    pub fn lease(&self) -> Option<crate::gpu_sync::Lease> {
+        match &self.data {
+            FrameData::Gpu(g) => g.lease.clone(),
+            _ => None,
+        }
+    }
+
     /// Unique D3D11 device id assigned when the duplicator opened (`None` for CPU frames).
     pub fn device_id(&self) -> Option<u64> {
         match &self.data {

@@ -16,6 +16,8 @@ use crate::encode::amf::D3dNv12Ring;
 use crate::{HostError, Rect, Result};
 
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+/// Textures in the BGRA copy ring (>= pipeline depth 4 + retained frame + being written + spare).
+const COPY_RING: usize = 8;
 
 fn from_rect(r: RECT) -> Rect {
     Rect {
@@ -186,6 +188,8 @@ pub struct GpuFrame {
     /// `Some(w, h)`: `texture` is NV12 at the encode size (aligned allocation, crop to w x h).
     pub nv12: Option<(u32, u32)>,
     pub device_id: u64,
+    /// Keeps this texture's ring slot reserved while the frame (or a clone of the lease) lives.
+    pub(crate) lease: Option<crate::gpu_sync::Lease>,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     /// CPU-readable staging texture shared by all frames of one duplicator and
@@ -204,6 +208,7 @@ pub(crate) fn synthetic_frame(device: &ID3D11Device, ctx: &ID3D11DeviceContext, 
             texture,
             nv12: None,
             device_id: u64::MAX - 1,
+            lease: None,
             device: device.clone(),
             ctx: ctx.clone(),
             staging: Default::default(),
@@ -258,8 +263,15 @@ pub struct DesktopDuplicator {
     dup: IDXGIOutputDuplication,
     rect: Rect,
     size: (u32, u32),
-    copies: [Option<ID3D11Texture2D>; 2],
-    copy_idx: usize,
+    /// BGRA copy ring (fallback path). Lease-tracked: a slot is only rewritten once no frame / encoder
+    /// submission references it (was a 2-slot round robin: rewritten under a pipelined AMF).
+    copies: Vec<Option<ID3D11Texture2D>>,
+    copy_slots: crate::gpu_sync::SlotSet,
+    /// GPU completion event used after the BGRA copy (the NV12 ring has its own).
+    sync: crate::gpu_sync::GpuEvent,
+    /// Benchmark `tear` phase: NV12 readback sampler (created lazily).
+    tear: Option<crate::gpu_sync::TearProbe>,
+    refresh_hz: u32,
     staging: StagingCache,
     delivered_first: bool,
     /// Encode size of the NV12 frames the encoder wants (`None` = BGRA copy frames).
@@ -370,6 +382,14 @@ impl DesktopDuplicator {
             crate::winperf::apply_gpu_priority(&device, "capture");
             let dup = output1.DuplicateOutput(&device)?;
             let rect = info.desktop_rect;
+            let sync = crate::gpu_sync::GpuEvent::new(&device);
+            crate::control::log(
+                crate::control::Level::Info,
+                &format!(
+                    "capture: GPU sync before ReleaseFrame/AMF submit = {} (RV_GPU_SYNC=0 disables); NV12/BGRA ring slots are lease-tracked",
+                    if crate::gpu_sync::sync_enabled() { "on (ID3D11Query EVENT)" } else { "off" }
+                ),
+            );
             Ok(Self {
                 name: info.name,
                 device_id,
@@ -378,8 +398,11 @@ impl DesktopDuplicator {
                 dup,
                 size: (rect.width() as u32, rect.height() as u32),
                 rect,
-                copies: [None, None],
-                copy_idx: 0,
+                copies: (0..COPY_RING).map(|_| None).collect(),
+                copy_slots: crate::gpu_sync::SlotSet::new(COPY_RING),
+                sync,
+                tear: None,
+                refresh_hz,
                 staging: Default::default(),
                 delivered_first: false,
                 nv12_target: None,
@@ -419,7 +442,7 @@ impl DesktopDuplicator {
         }
     }
 
-    fn convert_nv12(&mut self, tex: &ID3D11Texture2D, in_size: (u32, u32), out_size: (u32, u32)) -> Result<ID3D11Texture2D> {
+    fn convert_nv12(&mut self, tex: &ID3D11Texture2D, in_size: (u32, u32), out_size: (u32, u32)) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
         let stale = self.nv12.as_ref().is_none_or(|c| c.in_size != in_size || c.out_size != out_size);
         if stale {
             self.nv12 = None;
@@ -448,11 +471,15 @@ impl DesktopDuplicator {
             }
         }
         let ms = |ticks: i64| ticks as f64 * 1000.0 / freq as f64;
+        let mut gap = None;
         if self.last_present_qpc > 0 && lp > self.last_present_qpc {
             // Several presents folded into one acquire: report the per-present gap.
             let per = ms(lp - self.last_present_qpc) / f64::from(info.AccumulatedFrames.max(1));
             crate::bench::on_stage(crate::bench::Stage::DwmGap, per);
+            gap = Some(per);
         }
+        // Source-tearing hint: a game presenting faster than the monitor refreshes (VSync off).
+        crate::bench::on_present(gap, self.refresh_hz, info.AccumulatedFrames);
         self.last_present_qpc = lp;
         crate::bench::on_stage(crate::bench::Stage::PresentLag, ms((now - lp).max(0)));
     }
@@ -519,7 +546,7 @@ impl DesktopDuplicator {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
             if self.size != (desc.Width, desc.Height) {
-                self.copies = [None, None];
+                self.copies.iter_mut().for_each(|c| *c = None);
                 self.nv12 = None;
                 self.size = (desc.Width, desc.Height);
             }
@@ -533,9 +560,14 @@ impl DesktopDuplicator {
                 if !self.nv12_disabled && is_bgra {
                     let t_conv = std::time::Instant::now();
                     match self.convert_nv12(&tex, (desc.Width, desc.Height), out) {
-                        Ok(nv) => {
+                        Ok((nv, lease, _waited_ms)) => {
+                            // `convert` already waited for the GPU (RV_GPU_SYNC): DWM may now reuse the
+                            // duplication surface without racing the VideoProcessor read.
                             let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
                             self.dup.ReleaseFrame()?;
+                            if crate::bench::tear_active() {
+                                self.tear_check(&nv, out);
+                            }
                             crate::bench::on_capture(t_acquired.elapsed().as_secs_f64() * 1000.0, Some(conv_ms), true);
                             self.delivered_first = true;
                             if self.path_logged != 1 {
@@ -557,6 +589,7 @@ impl DesktopDuplicator {
                                     texture: nv,
                                     nv12: Some(out),
                                     device_id: self.device_id,
+                                    lease: Some(lease),
                                     device: self.device.clone(),
                                     ctx: self.ctx.clone(),
                                     staging: self.staging.clone(),
@@ -575,8 +608,7 @@ impl DesktopDuplicator {
                 }
             }
 
-            let slot = self.copy_idx;
-            self.copy_idx = (self.copy_idx + 1) % self.copies.len();
+            let (slot, lease) = self.copy_slots.acquire();
             if self.copies[slot].is_none() {
                 let mut d = desc;
                 d.Usage = D3D11_USAGE_DEFAULT;
@@ -592,6 +624,8 @@ impl DesktopDuplicator {
             }
             let copy = self.copies[slot].clone().expect("copy texture");
             self.ctx.CopyResource(&copy, &tex);
+            // Finish the copy on the GPU before DWM gets the duplication surface back.
+            self.sync.settle();
             self.dup.ReleaseFrame()?;
             crate::bench::on_capture(t_acquired.elapsed().as_secs_f64() * 1000.0, None, false);
             self.delivered_first = true;
@@ -611,11 +645,22 @@ impl DesktopDuplicator {
                     texture: copy,
                     nv12: None,
                     device_id: self.device_id,
+                    lease: Some(lease),
                     device: self.device.clone(),
                     ctx: self.ctx.clone(),
                     staging: self.staging.clone(),
                 }),
             }))
+        }
+    }
+
+    /// Benchmark `tear` phase: samples the converted NV12 frame at the top / middle / bottom and
+    /// counts it as torn when the (flat-colour) test pattern is not uniform.
+    fn tear_check(&mut self, nv12: &ID3D11Texture2D, visible: (u32, u32)) {
+        let probe = self.tear.get_or_insert_with(|| crate::gpu_sync::TearProbe::new(&self.device));
+        if let Some(px) = probe.sample(nv12, visible) {
+            let torn = crate::gpu_sync::is_torn(&px);
+            crate::bench::on_tear_check(torn, &px);
         }
     }
 }
