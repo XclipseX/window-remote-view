@@ -68,6 +68,11 @@ class RemoteSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         touch.onPinchZoomPan = { factor, fx, fy, dx, dy -> applyZoomPan(factor, fx, fy, dx, dy) }
     }
 
+    /** Chuyển nóng giữa cảm ứng trực tiếp 1:1 (non-null) và trackpad/chuột (null) ngay trong phiên. */
+    fun setDirectTouch(direct: DirectTouchMapper?) {
+        this.direct = direct
+    }
+
     /** Zoom cục bộ (chụm/mở 2 ngón): chỉ phóng khung hình trên Android, không đổi gì phía Windows. */
     fun applyZoom(factor: Float, focusX: Float, focusY: Float) {
         applyZoomPan(factor, focusX, focusY, 0f, 0f)

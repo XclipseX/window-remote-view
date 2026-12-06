@@ -92,6 +92,9 @@ pub struct EncodedUnit {
     pub done: std::time::Instant,
 }
 
+/// Callback invoked directly from an async encoder drain thread the instant a frame finishes.
+pub type OutputCallback = std::sync::Arc<dyn Fn(EncodedUnit) + Send + Sync>;
+
 pub trait VideoEncoder {
     /// Encode one frame to an Annex-B bitstream. May return an empty Vec if
     /// the encoder chose to skip the frame.
@@ -119,6 +122,12 @@ pub trait VideoEncoder {
     /// True when a dedicated background thread drains encoder outputs asynchronously, so
     /// `poll_units(Duration::ZERO)` is a non-blocking channel pop and never delays `SubmitInput`.
     fn has_async_drain(&self) -> bool {
+        false
+    }
+    /// Registers a direct output callback invoked from the background drain thread immediately on
+    /// VCN completion (eliminates pickup latency while the video thread sleeps in capture).
+    /// Returns `true` if direct push is active.
+    fn set_output_callback(&mut self, _cb: Option<OutputCallback>) -> bool {
         false
     }
     /// `rv_proto::codec_flags::CODEC_*` of the produced stream.
@@ -753,6 +762,9 @@ impl VideoEncoder for amf::AmfEncoder {
     }
     fn has_async_drain(&self) -> bool {
         self.has_drain_thread()
+    }
+    fn set_output_callback(&mut self, cb: Option<OutputCallback>) -> bool {
+        self.set_direct_sink(cb)
     }
     fn codec(&self) -> u8 {
         VideoEncoder::kind(self).codec_flag()

@@ -1112,6 +1112,102 @@ impl RcFpsAdapter {
     }
 }
 
+/// Shared output delivery state used by both `video_thread` (sync / legacy encoders) and
+/// `rv-amf-drain` (direct push on VCN completion, eliminating `vcn_done -> engine_recv` pickup delay).
+struct VideoOutSink {
+    start: Instant,
+    tx: SyncSender<VideoOut>,
+    sh: Arc<Shared>,
+    frame_id: u32,
+    codec_flag: u8,
+    fps: u32,
+    await_key: Option<Instant>,
+    last_key_out: Instant,
+    last_sent: Instant,
+    w_frames: u32,
+    w_bytes: u64,
+    w_enc: Duration,
+    produced_any: bool,
+    rc_adapt: RcFpsAdapter,
+    pending_rc_fps: Option<u32>,
+    bitstream_dump: Option<crate::dump::BitstreamDumper>,
+}
+
+impl VideoOutSink {
+    fn new(start: Instant, tx: SyncSender<VideoOut>, sh: Arc<Shared>) -> Self {
+        Self {
+            start,
+            tx,
+            sh,
+            frame_id: 0,
+            codec_flag: 0,
+            fps: 60,
+            await_key: None,
+            last_key_out: Instant::now(),
+            last_sent: Instant::now(),
+            w_frames: 0,
+            w_bytes: 0,
+            w_enc: Duration::ZERO,
+            produced_any: false,
+            rc_adapt: RcFpsAdapter::new(60, Instant::now()),
+            pending_rc_fps: None,
+            bitstream_dump: crate::dump::BitstreamDumper::from_env_or_flag(),
+        }
+    }
+
+    fn deliver(&mut self, u: EncodedUnit) {
+        self.produced_any = true;
+        let recv_at = Instant::now();
+        let dt = u.done.saturating_duration_since(u.submitted);
+        let pickup_ms = recv_at.saturating_duration_since(u.done).as_secs_f64() * 1000.0;
+        self.w_frames += 1;
+        self.w_bytes += u.data.len() as u64;
+        self.w_enc += dt;
+        crate::bench::on_encode(dt.as_secs_f64() * 1000.0, u.data.len(), u.key);
+        crate::bench::on_encode_pickup(pickup_ms);
+        if u.key {
+            self.last_key_out = Instant::now();
+            if self.await_key.take().is_some() {
+                info!("video: key frame produced after a dropped frame; resuming delta frames");
+            }
+        } else if self.await_key.is_some() {
+            // Would reference the dropped frame: the client could only show corrupted blocks.
+            crate::health::on_delta_discarded();
+            return;
+        }
+        let ts_us = u.done.saturating_duration_since(self.start).as_micros() as u32;
+        if let Some(d) = self.bitstream_dump.as_mut() {
+            if !d.record(self.frame_id, u.key, &u.data, ts_us) {
+                self.bitstream_dump = None;
+            }
+        }
+        let out = VideoOut {
+            frame_id: self.frame_id,
+            ts_us,
+            key: u.key,
+            codec_flag: self.codec_flag,
+            data: u.data,
+            enq: Instant::now(),
+        };
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.last_sent = Instant::now();
+        if let Some(n) = self.rc_adapt.on_frame(self.last_sent, self.fps) {
+            self.pending_rc_fps = Some(n);
+        }
+        if self.tx.try_send(out).is_err() {
+            crate::bench::on_queue_drop();
+            crate::health::on_enc_dropped();
+            // Dropped an encoded frame (delta OR key): the chain is broken for everything after it.
+            // Force an IDR and discard the deltas that are already encoded / in flight meanwhile.
+            if self.await_key.is_none() {
+                warn!("video: encoded frame dropped (channel to the session loop full); forcing a key frame");
+            }
+            self.await_key = Some(Instant::now());
+            self.sh.idr.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 fn video_thread(
     out_name: String,
     out_rect: crate::Rect,
@@ -1122,6 +1218,7 @@ fn video_thread(
     ev: Sender<VideoEvent>,
 ) {
     boost_thread_priority("video");
+    crate::winperf::mmcss_games_this_thread("video");
     let mut cap = Capturer::new(Some(out_name), out_rect);
     cap.set_prefer_virtual(prefs.prefer_virtual);
     let mut ready_since: Option<Instant> = None;
@@ -1135,29 +1232,21 @@ fn video_thread(
     let mut seen_gen = u32::MAX;
     let mut fail_streak: u32 = 0;
     let mut empty_since: Option<Instant> = None;
-    let mut frame_id = 0u32;
-    let mut last_sent = Instant::now();
+    let out_sink = Arc::new(Mutex::new(VideoOutSink::new(start, tx, sh.clone())));
     let mut last_encode = Instant::now() - Duration::from_secs(1);
     let mut last_frame: Option<CapturedFrame> = None;
     // When the newest captured frame arrived and has not been encoded yet (benchmark: loop scheduling delay).
     let mut frame_fresh_at: Option<Instant> = None;
     let mut dirty = false;
     let mut seen_floor_fps: Option<u32> = None;
-    let mut rc_adapt = RcFpsAdapter::new(60, Instant::now());
-    let mut bitstream_dump = crate::dump::BitstreamDumper::from_env_or_flag();
-    // stats window
-    let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
+    let mut w_start = Instant::now();
     // Finished access units waiting to be forwarded (pipelined encoders deliver them out of band).
     let mut stash: Vec<EncodedUnit> = Vec::new();
     let mut logged_pipe_depth = 0usize;
     // `frame_id` only advances when an output is forwarded, so it cannot tell whether a frame was submitted.
     let mut submitted_first = false;
-    // An encoded frame was dropped (video -> session channel full): every later delta references it, so
-    // deltas are discarded (never sent) until the forced key frame arrives. Value = when the wait started.
-    let mut await_key: Option<Instant> = None;
     // Fallback self-healing for encoders without intra refresh: force an IDR this often (None = off).
     let mut periodic_idr: Option<Duration> = None;
-    let mut last_key_out = Instant::now();
 
     // The encoder returned no output and nothing is in flight (sync: skipped / still starting).
     macro_rules! on_encoder_empty {
@@ -1283,84 +1372,60 @@ fn video_thread(
                 in_flight = enc.as_ref().map_or(0, |e| e.in_flight());
             }
         }
-        if let Some(t) = await_key {
-            // The IDR that ends the wait can itself be lost / skipped: ask again until a key frame goes out.
-            if t.elapsed() >= Duration::from_millis(400) {
-                await_key = Some(Instant::now());
-                sh.idr.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = out_sink.lock() {
+            g.fps = fps;
+            if g.produced_any {
+                g.produced_any = false;
+                sup.on_output();
+                fail_streak = 0;
+                empty_since = None;
             }
-        }
-        if let Some(per) = periodic_idr {
-            if last_key_out.elapsed() >= per {
-                last_key_out = Instant::now();
-                crate::health::on_periodic_idr();
-                sh.idr.store(true, Ordering::Relaxed);
+            if let Some(t) = g.await_key {
+                // The IDR that ends the wait can itself be lost / skipped: ask again until a key frame goes out.
+                if t.elapsed() >= Duration::from_millis(400) {
+                    g.await_key = Some(Instant::now());
+                    sh.idr.store(true, Ordering::Relaxed);
+                }
+            }
+            if let Some(per) = periodic_idr {
+                if g.last_key_out.elapsed() >= per {
+                    g.last_key_out = Instant::now();
+                    crate::health::on_periodic_idr();
+                    sh.idr.store(true, Ordering::Relaxed);
+                }
             }
         }
         if let Some(e) = enc.as_mut() {
             if !stash.is_empty() {
                 let codec_flag = e.codec();
-                let mut new_rc = None;
-                for u in stash.drain(..) {
-                    sup.on_output();
-                    fail_streak = 0;
-                    empty_since = None;
-                    let recv_at = Instant::now();
-                    let dt = u.done.saturating_duration_since(u.submitted);
-                    let pickup_ms = recv_at.saturating_duration_since(u.done).as_secs_f64() * 1000.0;
-                    w_frames += 1;
-                    w_bytes += u.data.len() as u64;
-                    w_enc += dt;
-                    crate::bench::on_encode(dt.as_secs_f64() * 1000.0, u.data.len(), u.key);
-                    crate::bench::on_encode_pickup(pickup_ms);
-                    if u.key {
-                        last_key_out = Instant::now();
-                        if await_key.take().is_some() {
-                            info!("video: key frame produced after a dropped frame; resuming delta frames");
-                        }
-                    } else if await_key.is_some() {
-                        // Would reference the dropped frame: the client could only show corrupted blocks.
-                        crate::health::on_delta_discarded();
-                        continue;
+                if let Ok(mut g) = out_sink.lock() {
+                    g.codec_flag = codec_flag;
+                    for u in stash.drain(..) {
+                        g.deliver(u);
                     }
-                    let ts_us = u.done.saturating_duration_since(start).as_micros() as u32;
-                    if let Some(d) = bitstream_dump.as_mut() {
-                        if !d.record(frame_id, u.key, &u.data, ts_us) {
-                            bitstream_dump = None;
-                        }
+                    if g.produced_any {
+                        g.produced_any = false;
+                        sup.on_output();
+                        fail_streak = 0;
+                        empty_since = None;
                     }
-                    let out = VideoOut {
-                        frame_id,
-                        ts_us,
-                        key: u.key,
-                        codec_flag,
-                        data: u.data,
-                        enq: Instant::now(),
-                    };
-                    frame_id = frame_id.wrapping_add(1);
-                    last_sent = Instant::now();
-                    if let Some(n) = rc_adapt.on_frame(last_sent, fps) {
-                        new_rc = Some(n);
-                    }
-                    if tx.try_send(out).is_err() {
-                        crate::bench::on_queue_drop();
-                        crate::health::on_enc_dropped();
-                        // Dropped an encoded frame (delta OR key): the chain is broken for everything after it.
-                        // Force an IDR and discard the deltas that are already encoded / in flight meanwhile.
-                        if await_key.is_none() {
-                            warn!("video: encoded frame dropped (channel to the session loop full); forcing a key frame");
-                        }
-                        await_key = Some(Instant::now());
-                        sh.idr.store(true, Ordering::Relaxed);
-                    }
+                } else {
+                    stash.clear();
                 }
-                if let Some(new_fps) = new_rc {
-                    match e.set_rate_control_fps(new_fps) {
-                        Ok(true) => debug!("video: rate-control frame rate -> {new_fps} fps (delivered rate, target {fps})"),
-                        Ok(false) => rc_adapt.unsupported = true,
-                        Err(err) => {
-                            warn!("video: rate-control frame rate update failed: {err}");
-                            rc_adapt.unsupported = true;
+            }
+            let new_rc = out_sink.lock().ok().and_then(|mut g| g.pending_rc_fps.take());
+            if let Some(new_fps) = new_rc {
+                match e.set_rate_control_fps(new_fps) {
+                    Ok(true) => debug!("video: rate-control frame rate -> {new_fps} fps (delivered rate, target {fps})"),
+                    Ok(false) => {
+                        if let Ok(mut g) = out_sink.lock() {
+                            g.rc_adapt.unsupported = true;
+                        }
+                    }
+                    Err(err) => {
+                        warn!("video: rate-control frame rate update failed: {err}");
+                        if let Ok(mut g) = out_sink.lock() {
+                            g.rc_adapt.unsupported = true;
                         }
                     }
                 }
@@ -1402,9 +1467,12 @@ fn video_thread(
         };
         if cap.take_reset_flag() {
             // Desktop switched (Winlogon <-> Default / UAC) or DXGI reopened on a new ID3D11Device:
-            // drop any stale frame tied to the previous device and ask for a fresh IDR.
+            // drop any stale frame tied to the previous device, reset the CPU-fallback grace timer
+            // so DXGI has time to deliver a GPU frame without bouncing through MF-CPU -> AMF, and
+            // ask for a fresh IDR.
             last_frame = None;
             dirty = false;
+            ready_since = Some(Instant::now());
             sh.idr.store(true, Ordering::Relaxed);
         }
         if let Some(f) = acquired {
@@ -1418,7 +1486,8 @@ fn video_thread(
                 *g = r;
             }
         }
-        if last_frame.is_none() && (locked || rs.elapsed() > Duration::from_millis(1500)) {
+        let rs_cur = ready_since.unwrap_or(rs);
+        if last_frame.is_none() && (locked || rs_cur.elapsed() > Duration::from_millis(1500)) {
             // Nothing captured yet (locked at start, or capture failing): send black so the client does not time out.
             let (w, h) = ((r.width().max(2) as u32) & !1, (r.height().max(2) as u32) & !1);
             last_frame = Some(CapturedFrame::from_bgra(w, h, vec![0u8; (w * h * 4) as usize]));
@@ -1433,7 +1502,7 @@ fn video_thread(
             floor_fps,
             dirty,
             elapsed,
-            last_sent.elapsed(),
+            out_sink.lock().map_or(Duration::ZERO, |g| g.last_sent.elapsed()),
             want_idr,
         );
         if !pacing.encode_now {
@@ -1556,8 +1625,23 @@ fn video_thread(
                         crate::health::set_mechanism(mech);
                         info!("resilience: self-healing mechanism = {}", mech.describe());
                         periodic_idr = period;
-                        last_key_out = Instant::now();
-                        await_key = None;
+                        let mut e = e;
+                        if let Ok(mut g) = out_sink.lock() {
+                            g.codec_flag = e.codec();
+                            g.fps = fps;
+                            g.last_key_out = Instant::now();
+                            g.await_key = None;
+                            g.rc_adapt = RcFpsAdapter::new(fps, Instant::now());
+                            g.pending_rc_fps = None;
+                        }
+                        if e.has_async_drain() {
+                            let sink_cb = out_sink.clone();
+                            let _ = e.set_output_callback(Some(Arc::new(move |u| {
+                                if let Ok(mut g) = sink_cb.lock() {
+                                    g.deliver(u);
+                                }
+                            })));
+                        }
                         sh.codec_flag.store(e.codec() as u32, Ordering::SeqCst);
                         enc_from_gpu = gpu_frame;
                         enc_device_id = frame_device_id;
@@ -1566,7 +1650,6 @@ fn video_thread(
                         empty_since = None;
                         sup = HwSupervisor::new();
                         first_input = None;
-                        rc_adapt = RcFpsAdapter::new(fps, Instant::now());
                         sh.idr.store(true, Ordering::Relaxed);
                         let _ = ev.send(VideoEvent::Active(a));
                     }
@@ -1618,12 +1701,19 @@ fn video_thread(
         let el = w_start.elapsed();
         if el >= Duration::from_secs(1) {
             let s = el.as_secs_f64();
-            let _ = ev.send(VideoEvent::Stats {
-                fps: w_frames as f64 / s,
-                kbps: (w_bytes as f64 * 8.0 / 1000.0 / s) as u64,
-                encode_ms: if w_frames > 0 { w_enc.as_secs_f64() * 1000.0 / w_frames as f64 } else { 0.0 },
+            let (wf, wb, we) = out_sink.lock().map_or((0, 0, Duration::ZERO), |mut g| {
+                let t = (g.w_frames, g.w_bytes, g.w_enc);
+                g.w_frames = 0;
+                g.w_bytes = 0;
+                g.w_enc = Duration::ZERO;
+                t
             });
-            (w_start, w_frames, w_bytes, w_enc) = (Instant::now(), 0, 0, Duration::ZERO);
+            let _ = ev.send(VideoEvent::Stats {
+                fps: wf as f64 / s,
+                kbps: (wb as f64 * 8.0 / 1000.0 / s) as u64,
+                encode_ms: if wf > 0 { we.as_secs_f64() * 1000.0 / wf as f64 } else { 0.0 },
+            });
+            w_start = Instant::now();
         }
     }
 }
