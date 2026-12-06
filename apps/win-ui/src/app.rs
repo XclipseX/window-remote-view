@@ -1877,7 +1877,7 @@ impl App {
             card(ui, |ui| {
                 ui.label("Chạy một kịch bản ~60-90 giây trong lúc thiết bị Android đang nhận hình (USB và/hoặc Wi-Fi). Host mở một cửa sổ mẫu chuyển động trên màn hình đang được chia sẻ, đo từng pha (màn hình tĩnh, chữ cuộn, gradient chuyển động, \"game\") và gom số liệu từ cả máy tính lẫn Android vào một báo cáo.");
                 ui.add_space(6.0);
-                ui.weak("An toàn: không đổi cài đặt đã lưu; mọi A/B chỉ tạm thời trong tiến trình host và được trả lại khi xong/huỷ. Đừng chơi game hay dùng máy trong lúc đo.");
+                ui.weak("An toàn: không đổi cài đặt đã lưu; mọi A/B chỉ tạm thời trong tiến trình host và được trả lại khi xong/huỷ. Giữ cửa sổ RemoteView mở (đừng thu nhỏ) và đừng chơi game hay dùng máy trong lúc đo.");
                 ui.add_space(8.0);
                 let busy = self.bench.running();
                 ui.add_enabled_ui(!busy, |ui| {
