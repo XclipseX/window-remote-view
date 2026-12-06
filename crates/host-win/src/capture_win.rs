@@ -257,6 +257,8 @@ pub struct DesktopDuplicator {
     /// report metadata).
     meta_seen: bool,
     noop_run: u32,
+    /// QPC ticks of the previous delivered frame's `LastPresentTime` (benchmark: DWM present cadence).
+    last_present_qpc: i64,
 }
 
 /// VideoProcessor converter from the duplication surface to NV12 (see [`DesktopDuplicator::acquire`]).
@@ -368,6 +370,7 @@ impl DesktopDuplicator {
                 path_logged: 0,
                 meta_seen: false,
                 noop_run: 0,
+                last_present_qpc: 0,
             })
         }
     }
@@ -411,6 +414,31 @@ impl DesktopDuplicator {
         }
     }
 
+    /// Benchmark only: how often did DWM present on this output (`LastPresentTime`, QPC), and how long
+    /// after the present did `AcquireNextFrame` hand the frame to us. Tells "DWM / the virtual monitor did not
+    /// produce a frame" (present gap) apart from "we collected it late" (present -> acquire lag).
+    fn bench_present_cadence(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+        use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+        let lp = info.LastPresentTime;
+        if lp <= 0 {
+            return;
+        }
+        let (mut freq, mut now) = (0i64, 0i64);
+        unsafe {
+            if QueryPerformanceFrequency(&mut freq).is_err() || QueryPerformanceCounter(&mut now).is_err() || freq <= 0 {
+                return;
+            }
+        }
+        let ms = |ticks: i64| ticks as f64 * 1000.0 / freq as f64;
+        if self.last_present_qpc > 0 && lp > self.last_present_qpc {
+            // Several presents folded into one acquire: report the per-present gap.
+            let per = ms(lp - self.last_present_qpc) / f64::from(info.AccumulatedFrames.max(1));
+            crate::bench::on_stage(crate::bench::Stage::DwmGap, per);
+        }
+        self.last_present_qpc = lp;
+        crate::bench::on_stage(crate::bench::Stage::PresentLag, ms((now - lp).max(0)));
+    }
+
     /// Waits up to `timeout_ms` for a new frame. `Ok(None)` means nothing new
     /// to encode: timeout, a cursor-only update (`AccumulatedFrames == 0`), or
     /// Errors (including `DXGI_ERROR_ACCESS_LOST`) are returned to the caller, which
@@ -425,6 +453,9 @@ impl DesktopDuplicator {
                 Err(e) => return Err(e.into()),
             }
             let t_acquired = std::time::Instant::now();
+            if crate::bench::active() && info.AccumulatedFrames > 0 {
+                self.bench_present_cadence(&info);
+            }
             // On a static desktop (e.g. Winlogon/lock screen immediately after open),
             // DXGI may return AccumulatedFrames == 0 with a valid surface (LastPresentTime != 0).
             // Deliver that very first frame so the screen shows up right away.

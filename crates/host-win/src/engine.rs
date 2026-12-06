@@ -854,6 +854,8 @@ struct VideoOut {
     key: bool,
     codec_flag: u8,
     data: Vec<u8>,
+    /// When the video thread queued it (benchmark: wait in the channel before the session loop).
+    enq: Instant,
 }
 
 struct AudioOut {
@@ -1124,6 +1126,8 @@ fn video_thread(
     let mut last_sent = Instant::now();
     let mut last_encode = Instant::now() - Duration::from_secs(1);
     let mut last_frame: Option<CapturedFrame> = None;
+    // When the newest captured frame arrived and has not been encoded yet (benchmark: loop scheduling delay).
+    let mut frame_fresh_at: Option<Instant> = None;
     let mut dirty = false;
     let mut seen_floor_fps: Option<u32> = None;
     let mut rc_adapt = RcFpsAdapter::new(60, Instant::now());
@@ -1275,6 +1279,7 @@ fn video_thread(
                         key: u.key,
                         codec_flag,
                         data: u.data,
+                        enq: Instant::now(),
                     };
                     frame_id = frame_id.wrapping_add(1);
                     last_sent = Instant::now();
@@ -1341,6 +1346,7 @@ fn video_thread(
         if let Some(f) = acquired {
             last_frame = Some(f);
             dirty = true;
+            frame_fresh_at = Some(Instant::now());
         }
         let r = cap.desktop_rect();
         if let Ok(mut g) = sh.cap_rect.lock() {
@@ -1509,6 +1515,12 @@ fn video_thread(
         submitted_first = true;
         let t0 = Instant::now();
         first_input.get_or_insert(t0);
+        if crate::bench::active() {
+            match frame_fresh_at.take() {
+                Some(at) => crate::bench::on_stage(crate::bench::Stage::LoopSched, t0.saturating_duration_since(at).as_secs_f64() * 1000.0),
+                None => crate::bench::on_repeat(),
+            }
+        }
         let r = e.encode_units(frame, force);
         dirty = false;
         // Pace from the start of the frame so the encode time is not added as an idle penalty.
@@ -2661,12 +2673,14 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
             match next {
                 Ok(v) => {
                     did_work = true;
+                    let t_send = Instant::now();
+                    let chan_ms = t_send.saturating_duration_since(v.enq).as_secs_f64() * 1000.0;
                     if let Err(e) = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
                         warn!("video send ({} B, key={}): {e}", v.data.len(), v.key);
-                        crate::bench::on_frame_sent(false);
+                        crate::bench::on_frame_sent(false, chan_ms, 0.0);
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                     } else {
-                        crate::bench::on_frame_sent(true);
+                        crate::bench::on_frame_sent(true, chan_ms, t_send.elapsed().as_secs_f64() * 1000.0);
                         frame_stats.record(stats_epoch.elapsed().as_secs_f64());
                         if !streaming {
                             streaming = true;

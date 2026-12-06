@@ -32,6 +32,8 @@ pub struct Step {
     pub game_priority: Option<bool>,
     /// `Some(false)` = A/B with the synchronous AMF submit-then-wait path.
     pub amf_pipeline: Option<bool>,
+    /// `Some(n)` = A/B with AMF pipeline depth `n` (1..=4); the baseline uses the host default (2).
+    pub amf_depth: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,11 +46,13 @@ pub struct Opts {
     pub ab_prio: bool,
     /// A/B: repeat the gradient phase with the synchronous AMF submit path (pipelining off).
     pub ab_pipe: bool,
+    /// A/B: repeat the gradient (and, with the game phase, the game) phase with AMF pipeline depth 3.
+    pub ab_depth: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { game: true, ab_amf: true, ab_prio: false, ab_pipe: true }
+        Self { game: true, ab_amf: true, ab_prio: false, ab_pipe: true, ab_depth: true }
     }
 }
 
@@ -56,21 +60,27 @@ impl Default for Opts {
 /// name of the baseline phase they are compared against.
 pub fn plan(o: Opts) -> Vec<Step> {
     let mut v = vec![
-        Step { name: "static", variant: "A", pattern: Pattern::None, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None },
-        Step { name: "scroll", variant: "A", pattern: Pattern::Scroll, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None },
-        Step { name: "gradient", variant: "A", pattern: Pattern::Gradient, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None },
+        Step { name: "static", variant: "A", pattern: Pattern::None, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None },
+        Step { name: "scroll", variant: "A", pattern: Pattern::Scroll, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None },
+        Step { name: "gradient", variant: "A", pattern: Pattern::Gradient, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None },
     ];
     if o.game {
-        v.push(Step { name: "game", variant: "A", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None });
+        v.push(Step { name: "game", variant: "A", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None });
     }
     if o.ab_amf {
-        v.push(Step { name: "gradient", variant: "B", pattern: Pattern::Gradient, secs: 15, amf_input: Some("bgra"), game_priority: None, amf_pipeline: None });
+        v.push(Step { name: "gradient", variant: "B", pattern: Pattern::Gradient, secs: 15, amf_input: Some("bgra"), game_priority: None, amf_pipeline: None, amf_depth: None });
     }
     if o.ab_prio {
-        v.push(Step { name: "gradient", variant: "C", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: Some(false), amf_pipeline: None });
+        v.push(Step { name: "gradient", variant: "C", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: Some(false), amf_pipeline: None, amf_depth: None });
     }
     if o.ab_pipe {
-        v.push(Step { name: "gradient", variant: "D", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: Some(false) });
+        v.push(Step { name: "gradient", variant: "D", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: Some(false), amf_depth: None });
+    }
+    if o.ab_depth {
+        v.push(Step { name: "gradient", variant: "E", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: Some(3) });
+        if o.game {
+            v.push(Step { name: "game", variant: "E", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: Some(3) });
+        }
     }
     v
 }
@@ -216,6 +226,7 @@ impl BenchUi {
             amf_input: s.amf_input,
             game_priority: s.game_priority,
             amf_pipeline: s.amf_pipeline,
+            amf_depth: s.amf_depth,
         }
     }
 
@@ -536,15 +547,18 @@ mod tests {
         assert_eq!(p[0].name, "static");
         assert_eq!(p[0].pattern, Pattern::None);
         assert!(p.iter().all(|s| s.variant == "A" || p.iter().any(|a| a.name == s.name && a.variant == "A")));
-        assert_eq!(total_secs(&p), 95);
+        assert_eq!(total_secs(&p), 125);
         let b = p.iter().find(|s| s.variant == "B").unwrap();
         assert_eq!((b.name, b.amf_input), ("gradient", Some("bgra")));
-        let minimal = plan(Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false });
+        let minimal = plan(Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false, ab_depth: false });
         assert_eq!(total_secs(&minimal), 50);
-        let full = plan(Opts { game: true, ab_amf: true, ab_prio: true, ab_pipe: true });
-        assert_eq!(total_secs(&full), 110);
+        let full = plan(Opts { game: true, ab_amf: true, ab_prio: true, ab_pipe: true, ab_depth: true });
+        assert_eq!(total_secs(&full), 140);
         assert_eq!(full.iter().find(|s| s.variant == "C").unwrap().game_priority, Some(false));
-        assert_eq!(full.last().unwrap().amf_pipeline, Some(false));
+        assert_eq!(full.iter().find(|s| s.variant == "D").unwrap().amf_pipeline, Some(false));
+        let e: Vec<_> = full.iter().filter(|s| s.variant == "E").collect();
+        assert_eq!(e.len(), 2);
+        assert!(e.iter().all(|s| s.amf_depth == Some(3)));
     }
 
     #[test]

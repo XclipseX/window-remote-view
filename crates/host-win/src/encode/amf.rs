@@ -306,15 +306,28 @@ fn in_size_matches(sample: &CapturedFrame, cfg: &EncoderConfig) -> bool {
 }
 
 #[cfg(windows)]
-const RING_LEN: usize = 6; // >= pipeline depth + frame being converted + retained repeat frame + slack
+const RING_LEN: usize = 6; // > MAX_PIPELINE_DEPTH (4) + the slot being written
 #[cfg(windows)]
 const QUERY_TIMEOUT_MS: i64 = 4;
 /// `QueryOutput` timeout in pipelined mode: polls must return quickly so the next frame is submitted on time.
 #[cfg(windows)]
 const PIPELINE_QUERY_TIMEOUT_MS: i64 = 1;
-/// Frames the encoder may hold at once in pipelined mode (submit N+1 while N is encoding).
-#[cfg(windows)]
-const PIPELINE_DEPTH: usize = 2;
+/// Default number of frames the encoder may hold at once in pipelined mode (submit N+1 while N is encoding).
+pub const DEFAULT_PIPELINE_DEPTH: usize = 2;
+/// Largest accepted depth (`RING_LEN` must stay above it: depth + the frame being written).
+pub const MAX_PIPELINE_DEPTH: usize = 4;
+
+/// Parses `RV_AMF_PIPELINE_DEPTH`: 1..=4, anything else (or unset) = [`DEFAULT_PIPELINE_DEPTH`].
+pub fn parse_pipeline_depth(v: Option<&str>) -> usize {
+    v.and_then(|t| t.trim().parse::<usize>().ok())
+        .filter(|d| (1..=MAX_PIPELINE_DEPTH).contains(d))
+        .unwrap_or(DEFAULT_PIPELINE_DEPTH)
+}
+
+/// Pipeline depth in effect: the benchmark's A/B override, else `RV_AMF_PIPELINE_DEPTH` (1..=4, default 2).
+pub fn pipeline_depth() -> usize {
+    crate::bench::amf_depth_override().unwrap_or_else(|| parse_pipeline_depth(std::env::var("RV_AMF_PIPELINE_DEPTH").ok().as_deref()))
+}
 
 /// AMF pipelining (submit the next frame while the previous one is still encoding). On by default;
 /// `RV_AMF_PIPELINE=0` (or `off`/`false`/`no`) restores the synchronous submit-then-wait behaviour, and the
@@ -1030,6 +1043,8 @@ pub struct AmfEncoder {
     logged_preconverted: bool,
     /// Pipelined mode: submit without waiting; outputs are collected by `poll_outputs`.
     pipelined: bool,
+    /// Max frames in flight in pipelined mode (see [`pipeline_depth`]).
+    depth: usize,
     pending: std::collections::VecDeque<PendingFrame>,
     /// A forced IDR could not be submitted (encoder queue full): force it on the next frame.
     want_idr: bool,
@@ -1141,6 +1156,7 @@ impl AmfEncoder {
             rc_fps_unsupported: false,
             logged_preconverted: false,
             pipelined: pipeline_enabled(),
+            depth: pipeline_depth(),
             pending: std::collections::VecDeque::new(),
             want_idr: false,
         };
@@ -1149,11 +1165,11 @@ impl AmfEncoder {
             &format!("amf: initialized {} ({})", codec.as_str(), enc.describe()),
         );
         let mode = if enc.pipelined {
-            format!("pipelined (depth {PIPELINE_DEPTH}, QueryOutput timeout {PIPELINE_QUERY_TIMEOUT_MS} ms)")
+            format!("pipelined (depth {}, QueryOutput timeout {PIPELINE_QUERY_TIMEOUT_MS} ms)", enc.depth)
         } else {
             format!("synchronous (QueryOutput timeout {QUERY_TIMEOUT_MS} ms)")
         };
-        log(crate::control::Level::Info, &format!("amf: submit mode = {mode} (RV_AMF_PIPELINE=0 reverts)"));
+        log(crate::control::Level::Info, &format!("amf: submit mode = {mode} (RV_AMF_PIPELINE=0 reverts, RV_AMF_PIPELINE_DEPTH=1..4)"));
         crate::bench::note("amf.pipeline", mode);
         enc.log_color_state(surface_fmt);
         Ok(enc)
@@ -1669,16 +1685,23 @@ impl AmfEncoder {
         }
         let mut out = Vec::new();
         let force = force_idr || self.want_idr;
-        // Back-pressure: never hold more than PIPELINE_DEPTH frames (bounds latency and keeps the
+        // Back-pressure: never hold more than `self.depth` frames (bounds latency and keeps the
         // input ring from being overwritten while the VCN still reads it).
-        if self.pending.len() >= PIPELINE_DEPTH {
+        let bench = crate::bench::active();
+        let t_bp = std::time::Instant::now();
+        if self.pending.len() >= self.depth {
             let wait = std::time::Duration::from_millis(if self.frame_no <= 3 { 100 } else { 25 });
             self.collect_outputs(&mut out, wait)?;
-            if self.pending.len() >= PIPELINE_DEPTH {
+            if bench {
+                crate::bench::on_stage(crate::bench::Stage::Backpressure, t_bp.elapsed().as_secs_f64() * 1000.0);
+            }
+            if self.pending.len() >= self.depth {
                 // Encoder stalled: skip this source frame (the next one carries newer content).
                 self.want_idr = force;
                 return Ok(out);
             }
+        } else if bench {
+            crate::bench::on_stage(crate::bench::Stage::Backpressure, 0.0);
         }
         let key = force || self.frame_no == 0;
         let surface = self.make_surface(frame, force)?;
@@ -1691,6 +1714,9 @@ impl AmfEncoder {
         }
         // Release our wrapper ref immediately; AMF retains its own ref until HW encode completes.
         drop(surface);
+        if bench {
+            crate::bench::on_stage(crate::bench::Stage::Submit, submitted.elapsed().as_secs_f64() * 1000.0);
+        }
         match submit_res {
             AMF_OK | AMF_NEED_MORE_INPUT => {
                 self.want_idr = false;
@@ -1888,6 +1914,17 @@ impl AmfEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_depth_parsing() {
+        assert_eq!(parse_pipeline_depth(None), 2);
+        assert_eq!(parse_pipeline_depth(Some("3")), 3);
+        assert_eq!(parse_pipeline_depth(Some(" 4 ")), 4);
+        assert_eq!(parse_pipeline_depth(Some("1")), 1);
+        for bad in ["0", "5", "-1", "x", ""] {
+            assert_eq!(parse_pipeline_depth(Some(bad)), 2, "{bad}");
+        }
+    }
 
     #[test]
     fn vbv_and_gop_helpers_stay_bounded() {

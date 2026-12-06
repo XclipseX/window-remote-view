@@ -974,12 +974,14 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                     if v.key {
                         last_key_sent = Instant::now();
                     }
+                    let t_send = Instant::now();
+                    let chan_ms = t_send.saturating_duration_since(v.enq).as_secs_f64() * 1000.0;
                     for c in usb.iter_mut().chain(lan.iter_mut()) {
                         if c.established && !c.paused && c.send_video(&*ctx, &v) {
                             any = true;
                         }
                     }
-                    crate::bench::on_frame_sent(any);
+                    crate::bench::on_frame_sent(any, chan_ms, t_send.elapsed().as_secs_f64() * 1000.0);
                     if any {
                         frame_stats.record(stats_epoch.elapsed().as_secs_f64());
                     }
