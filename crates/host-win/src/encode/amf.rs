@@ -325,9 +325,13 @@ fn in_size_matches(sample: &CapturedFrame, cfg: &EncoderConfig) -> bool {
 const RING_LEN: usize = 8;
 #[cfg(windows)]
 const QUERY_TIMEOUT_MS: i64 = 4;
-/// `QueryOutput` timeout in pipelined mode: polls must return quickly so the next frame is submitted on time.
+/// `QueryOutput` timeout in pipelined legacy-poll mode: polls must return quickly so the next frame is submitted on time.
 #[cfg(windows)]
 const PIPELINE_QUERY_TIMEOUT_MS: i64 = 1;
+/// `QueryOutput` timeout for the dedicated background drain thread: the driver blocks inside
+/// `QueryOutput` until VCN finishes (zero busy-spin) and wakes at most every 4 ms to check shutdown.
+#[cfg(windows)]
+const DRAIN_QUERY_TIMEOUT_MS: i64 = 4;
 /// Default number of frames the encoder may hold at once in pipelined mode (submit N+1 while N is encoding).
 pub const DEFAULT_PIPELINE_DEPTH: usize = 2;
 /// Largest accepted depth (`RING_LEN` must stay >= depth + 4: in flight + retained frame + being written).
@@ -358,12 +362,32 @@ pub fn pipeline_enabled() -> bool {
     )
 }
 
+/// Parses `RV_AMF_DRAIN`: on by default; `0`/`off`/`false`/`no`/`old` reverts to legacy polling on the video thread.
+pub fn parse_drain_enabled(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|t| t.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no" | "old")
+    )
+}
+
+/// Dedicated AMF output drain thread (ADR-0015). Decouples `QueryOutput` from the capture/submit cadence
+/// so fast VCN completions (Balanced/Turbo power modes) are never delayed into the next frame period.
+/// `RV_AMF_DRAIN=0|off|old` reverts to legacy polling; benchmark phase `gradient/G` forces it off for A/B.
+pub fn drain_thread_enabled() -> bool {
+    if let Some(v) = crate::bench::amf_drain_override() {
+        return v;
+    }
+    parse_drain_enabled(std::env::var("RV_AMF_DRAIN").ok().as_deref())
+}
+
 #[cfg(windows)]
 fn query_timeout_ms() -> i64 {
-    if pipeline_enabled() {
-        PIPELINE_QUERY_TIMEOUT_MS
-    } else {
+    if !pipeline_enabled() {
         QUERY_TIMEOUT_MS
+    } else if drain_thread_enabled() {
+        DRAIN_QUERY_TIMEOUT_MS
+    } else {
+        PIPELINE_QUERY_TIMEOUT_MS
     }
 }
 
@@ -375,6 +399,215 @@ struct PendingFrame {
     /// Keeps the input texture's ring slot reserved until AMF returned this frame's output (the VCN
     /// reads the texture until then; rewriting it earlier tears the picture).
     _lease: Option<crate::gpu_sync::Lease>,
+}
+
+/// Raw `AMFComponent` pointer wrapper moved to the dedicated drain thread.
+///
+/// SAFETY: `DrainWorker` is the first field of `AmfEncoder` and joins its thread in `Drop`
+/// BEFORE `AmfComponentHandle::drop` calls `Terminate` + `Release`. AMD AMF explicitly supports
+/// calling `QueryOutput` from a dedicated polling thread concurrently with `SubmitInput`.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SendCompPtr(*mut AMFComponent);
+
+#[cfg(windows)]
+unsafe impl Send for SendCompPtr {}
+
+#[cfg(windows)]
+enum DrainMsg {
+    Output {
+        data: Vec<u8>,
+        key: bool,
+        submitted: std::time::Instant,
+        vcn_done: std::time::Instant,
+    },
+    Error(String),
+}
+
+#[cfg(windows)]
+struct DrainState {
+    pending: std::collections::VecDeque<PendingFrame>,
+    stop: bool,
+}
+
+#[cfg(windows)]
+struct DrainShared {
+    state: std::sync::Mutex<DrainState>,
+    cvar: std::sync::Condvar,
+    /// Total frames submitted whose output has not yet been handed back to the video thread
+    /// (equals `pending.len() + ready_in_channel`).
+    uncollected: std::sync::atomic::AtomicUsize,
+}
+
+/// Dedicated background thread calling `AMFComponent::QueryOutput` independently of the capture/submit loop.
+///
+/// Sleeps on `Condvar` when `pending` is empty (0% CPU on static/Silent), and relies on AMF's
+/// `HevcQueryTimeout` (`DRAIN_QUERY_TIMEOUT_MS`) inside the driver while frames are in flight.
+#[cfg(windows)]
+struct DrainWorker {
+    shared: std::sync::Arc<DrainShared>,
+    rx: std::sync::mpsc::Receiver<DrainMsg>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl DrainWorker {
+    fn spawn(comp: *mut AMFComponent) -> Option<Self> {
+        let shared = std::sync::Arc::new(DrainShared {
+            state: std::sync::Mutex::new(DrainState {
+                pending: std::collections::VecDeque::new(),
+                stop: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+            uncollected: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (tx, rx) = std::sync::mpsc::channel::<DrainMsg>();
+        let sh = shared.clone();
+        let ptr = SendCompPtr(comp);
+        let handle = std::thread::Builder::new()
+            .name("rv-amf-drain".into())
+            .spawn(move || Self::run(ptr, sh, tx))
+            .ok()?;
+        Some(Self { shared, rx, handle: Some(handle) })
+    }
+
+    fn run(comp: SendCompPtr, shared: std::sync::Arc<DrainShared>, tx: std::sync::mpsc::Sender<DrainMsg>) {
+        let mut quick_repeats = 0u32;
+        loop {
+            {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.stop && st.pending.is_empty() {
+                    st = shared.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.stop {
+                    break;
+                }
+            }
+            let call = std::time::Instant::now();
+            let (res, maybe_data) = unsafe {
+                let mut data: *mut AMFData = std::ptr::null_mut();
+                let r = ((*(*comp.0).pVtbl).QueryOutput)(comp.0, &mut data);
+                if r == AMF_OK && !data.is_null() {
+                    (r, Some(AmfDataHandle(data)))
+                } else {
+                    (r, None)
+                }
+            };
+            match (res, maybe_data) {
+                (AMF_OK, Some(data)) => {
+                    // Stamp completion immediately when VCN delivers the output, before buffer copy or channel handoff.
+                    let vcn_done = std::time::Instant::now();
+                    quick_repeats = 0;
+                    let bytes = match data.query_buffer() {
+                        Ok(buf) => buf.copy_bytes(),
+                        Err(e) => {
+                            let _ = tx.send(DrainMsg::Error(e.to_string()));
+                            break;
+                        }
+                    };
+                    drop(data);
+                    let popped = {
+                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let p = st.pending.pop_front();
+                        // Wake any submitter waiting on backpressure; `_lease` drops right here so the ring slot is freed immediately.
+                        shared.cvar.notify_all();
+                        p
+                    };
+                    // Never drop an encoded output: losing a P frame corrupts the reference chain (frozen blocks).
+                    // An output with no matching pending entry (bookkeeping race) is still forwarded; its key flag
+                    // is re-derived from the NAL type by `resolve_key`.
+                    let (key, submitted) = popped.as_ref().map_or((false, vcn_done), |p| (p.key, p.submitted));
+                    if popped.is_none() {
+                        shared.uncollected.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    drop(popped);
+                    if tx.send(DrainMsg::Output { data: bytes, key, submitted, vcn_done }).is_err() {
+                        break;
+                    }
+                }
+                (AMF_REPEAT, _) => {
+                    // Driver normally blocks inside QueryOutput for DRAIN_QUERY_TIMEOUT_MS.
+                    // Only sleep briefly if a runtime returns immediately (never busy-spin).
+                    if call.elapsed() >= std::time::Duration::from_micros(200) {
+                        quick_repeats = 0;
+                        continue;
+                    }
+                    quick_repeats = quick_repeats.saturating_add(1);
+                    if quick_repeats <= 2 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                    }
+                }
+                (AMF_EOF, _) | (AMF_OK, None) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                (other, _) => {
+                    let _ = tx.send(DrainMsg::Error(format!(
+                        "amf: Component::QueryOutput: {} ({other})",
+                        result_name(other)
+                    )));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn push_pending(&self, p: PendingFrame) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.push_back(p);
+        }
+        self.shared.uncollected.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.shared.cvar.notify_one();
+    }
+
+    fn pending_len(&self) -> usize {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
+    }
+
+    fn uncollected_len(&self) -> usize {
+        self.shared.uncollected.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn oldest_pending_elapsed(&self) -> Option<std::time::Duration> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .front()
+            .map(|p| p.submitted.elapsed())
+    }
+
+    fn clear_pending(&self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.clear();
+        self.shared.uncollected.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn note_collected(&self) {
+        let _ = self.shared.uncollected.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |n| Some(n.saturating_sub(1)),
+        );
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DrainWorker {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            st.pending.clear();
+        }
+        self.shared.cvar.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -516,6 +749,11 @@ impl AmfComponentHandle {
             }
             Ok(())
         }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut AMFComponent {
+        self.0
     }
 
     fn submit_input(&self, data: *mut AMFData) -> AmfResult {
@@ -1074,13 +1312,15 @@ impl InputPath {
 
 /// Native AMD AMF DX11 hardware video encoder (`amfrt64.dll`).
 ///
-/// Field declaration order enforces strict reverse teardown on drop:
+/// Field declaration order enforces strict teardown on drop:
+/// 0. `drain` (stops and joins `rv-amf-drain` BEFORE `encoder` terminates)
 /// 1. `encoder` (`AMFComponent::Terminate` + `Release`)
 /// 2. `context` (`AMFContext::Terminate` + `Release`)
 /// 3. `input` (D3D11 ring textures & video processor)
 /// 4. `_device` (`ID3D11Device`)
 #[cfg(windows)]
 pub struct AmfEncoder {
+    drain: Option<DrainWorker>,
     encoder: AmfComponentHandle,
     context: AmfContextHandle,
     input: InputPath,
@@ -1231,7 +1471,21 @@ impl AmfEncoder {
             }
         }
 
+        let pipelined = pipeline_enabled();
+        let depth = pipeline_depth();
+        let drain = if pipelined && drain_thread_enabled() {
+            match DrainWorker::spawn(encoder.as_ptr()) {
+                Some(w) => Some(w),
+                None => {
+                    log(crate::control::Level::Warn, "amf: failed to spawn rv-amf-drain thread; falling back to legacy polling");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let enc = Self {
+            drain,
             encoder,
             context,
             input,
@@ -1244,8 +1498,8 @@ impl AmfEncoder {
             rc_fps: fps_nominal,
             rc_fps_unsupported: false,
             logged_preconverted: false,
-            pipelined: pipeline_enabled(),
-            depth: pipeline_depth(),
+            pipelined,
+            depth,
             pending: std::collections::VecDeque::new(),
             sync_hold: std::collections::VecDeque::new(),
             want_idr: false,
@@ -1257,12 +1511,14 @@ impl AmfEncoder {
             crate::control::Level::Info,
             &format!("amf: initialized {} ({})", codec.as_str(), enc.describe()),
         );
-        let mode = if enc.pipelined {
+        let mode = if enc.pipelined && enc.drain.is_some() {
+            format!("pipelined+drain (depth {}, QueryOutput timeout {DRAIN_QUERY_TIMEOUT_MS} ms)", enc.depth)
+        } else if enc.pipelined {
             format!("pipelined (depth {}, QueryOutput timeout {PIPELINE_QUERY_TIMEOUT_MS} ms)", enc.depth)
         } else {
             format!("synchronous (QueryOutput timeout {QUERY_TIMEOUT_MS} ms)")
         };
-        log(crate::control::Level::Info, &format!("amf: submit mode = {mode} (RV_AMF_PIPELINE=0 reverts, RV_AMF_PIPELINE_DEPTH=1..4)"));
+        log(crate::control::Level::Info, &format!("amf: submit mode = {mode} (RV_AMF_DRAIN=0 legacy poll, RV_AMF_PIPELINE=0 sync, RV_AMF_PIPELINE_DEPTH=1..4)"));
         crate::bench::note("amf.pipeline", mode);
         enc.log_color_state(surface_fmt);
         Ok(enc)
@@ -1824,9 +2080,27 @@ impl AmfEncoder {
         }
     }
 
-    /// Frames submitted whose output has not been read yet (0 in synchronous mode).
+    /// Frames submitted whose output has not been delivered yet (0 in synchronous mode).
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        if let Some(d) = &self.drain {
+            d.uncollected_len()
+        } else {
+            self.pending.len()
+        }
+    }
+
+    /// True when the dedicated background drain thread (`rv-amf-drain`) is active.
+    pub fn has_drain_thread(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    /// Frames still queued inside VCN (not yet returned by `QueryOutput`).
+    fn vcn_in_flight(&self) -> usize {
+        if let Some(d) = &self.drain {
+            d.pending_len()
+        } else {
+            self.pending.len()
+        }
     }
 
     /// Pipelined `encode`: submits `frame` (AMF queues it behind the one still encoding) and
@@ -1845,18 +2119,22 @@ impl AmfEncoder {
             });
         }
         let mut out = Vec::new();
+        // When the dedicated drain thread is active, pop any outputs already finished before checking backpressure.
+        if self.drain.is_some() {
+            self.collect_drain_outputs(&mut out, std::time::Duration::ZERO)?;
+        }
         let force = force_idr || self.want_idr;
         // Back-pressure: never hold more than `self.depth` frames (bounds latency and keeps the
         // input ring from being overwritten while the VCN still reads it).
         let bench = crate::bench::active();
         let t_bp = std::time::Instant::now();
-        if self.pending.len() >= self.depth {
+        if self.vcn_in_flight() >= self.depth {
             let wait = std::time::Duration::from_millis(if self.frame_no <= 3 { 100 } else { 25 });
             self.collect_outputs(&mut out, wait)?;
             if bench {
                 crate::bench::on_stage(crate::bench::Stage::Backpressure, t_bp.elapsed().as_secs_f64() * 1000.0);
             }
-            if self.pending.len() >= self.depth {
+            if self.vcn_in_flight() >= self.depth {
                 // Encoder stalled: skip this source frame (the next one carries newer content). The engine is told
                 // to retry it: if the screen goes static right after, nothing newer would ever arrive.
                 self.want_idr = force;
@@ -1885,7 +2163,12 @@ impl AmfEncoder {
             AMF_OK | AMF_NEED_MORE_INPUT => {
                 self.want_idr = false;
                 self.frame_no += 1;
-                self.pending.push_back(PendingFrame { key, submitted, _lease: lease });
+                let pf = PendingFrame { key, submitted, _lease: lease };
+                if let Some(d) = &self.drain {
+                    d.push_pending(pf);
+                } else {
+                    self.pending.push_back(pf);
+                }
             }
             AMF_INPUT_FULL => {
                 self.want_idr = key;
@@ -1893,6 +2176,9 @@ impl AmfEncoder {
                 crate::health::on_encoder_skipped();
             }
             other => return Err(amf_err("Component::SubmitInput", other)),
+        }
+        if self.drain.is_some() {
+            self.collect_drain_outputs(&mut out, std::time::Duration::ZERO)?;
         }
         Ok(out)
     }
@@ -1935,7 +2221,55 @@ impl AmfEncoder {
         }
     }
 
+    fn collect_drain_outputs(&mut self, out: &mut Vec<super::EncodedUnit>, max_wait: std::time::Duration) -> Result<()> {
+        let mut msgs = Vec::new();
+        if let Some(d) = &self.drain {
+            while let Ok(m) = d.rx.try_recv() {
+                msgs.push(m);
+            }
+            if msgs.is_empty() && !max_wait.is_zero() && d.uncollected_len() > 0 {
+                match d.rx.recv_timeout(max_wait) {
+                    Ok(m) => {
+                        msgs.push(m);
+                        while let Ok(m) = d.rx.try_recv() {
+                            msgs.push(m);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(HostError::Encoder("amf: drain thread exited unexpectedly".into()));
+                    }
+                }
+            }
+        }
+        for m in msgs {
+            match m {
+                DrainMsg::Output { data, key, submitted, vcn_done } => {
+                    if let Some(d) = &self.drain {
+                        d.note_collected();
+                    }
+                    self.log_first_sps(&data);
+                    let key = self.resolve_key(key, &data);
+                    out.push(super::EncodedUnit { data, key, submitted, done: vcn_done });
+                }
+                DrainMsg::Error(e) => return Err(HostError::Encoder(e)),
+            }
+        }
+        if out.is_empty() {
+            if let Some(d) = &self.drain {
+                if d.oldest_pending_elapsed().is_some_and(|e| e > std::time::Duration::from_secs(2)) {
+                    d.clear_pending();
+                    return Err(HostError::Encoder("amf: no output for 2 s with frames in flight".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn collect_outputs(&mut self, out: &mut Vec<super::EncodedUnit>, max_wait: std::time::Duration) -> Result<()> {
+        if self.drain.is_some() {
+            return self.collect_drain_outputs(out, max_wait);
+        }
         let mut wait = max_wait;
         while !self.pending.is_empty() {
             match self.drain_one_output_wait(wait)? {
@@ -2201,6 +2535,21 @@ mod tests {
         assert_eq!(nv12_aligned(2800, 1752), (2816, 1760));
         assert_eq!(nv12_aligned(1920, 1080), (1920, 1088));
         assert_eq!(nv12_aligned(64, 16), (64, 16));
+    }
+
+    #[test]
+    fn drain_enabled_parses_env_values() {
+        assert!(parse_drain_enabled(None));
+        assert!(parse_drain_enabled(Some("")));
+        assert!(parse_drain_enabled(Some("1")));
+        assert!(parse_drain_enabled(Some("on")));
+        assert!(!parse_drain_enabled(Some("0")));
+        assert!(!parse_drain_enabled(Some("off")));
+        assert!(!parse_drain_enabled(Some("OFF")));
+        assert!(!parse_drain_enabled(Some("false")));
+        assert!(!parse_drain_enabled(Some("no")));
+        assert!(!parse_drain_enabled(Some("old")));
+        assert!(!parse_drain_enabled(Some(" old ")));
     }
 
     #[test]

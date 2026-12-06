@@ -116,6 +116,11 @@ pub trait VideoEncoder {
     fn in_flight(&self) -> usize {
         0
     }
+    /// True when a dedicated background thread drains encoder outputs asynchronously, so
+    /// `poll_units(Duration::ZERO)` is a non-blocking channel pop and never delays `SubmitInput`.
+    fn has_async_drain(&self) -> bool {
+        false
+    }
     /// `rv_proto::codec_flags::CODEC_*` of the produced stream.
     fn codec(&self) -> u8;
     /// Which encoder this is.
@@ -745,6 +750,9 @@ impl VideoEncoder for amf::AmfEncoder {
     }
     fn in_flight(&self) -> usize {
         self.pending_count()
+    }
+    fn has_async_drain(&self) -> bool {
+        self.has_drain_thread()
     }
     fn codec(&self) -> u8 {
         VideoEncoder::kind(self).codec_flag()

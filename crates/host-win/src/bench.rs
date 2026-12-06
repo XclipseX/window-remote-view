@@ -37,7 +37,7 @@ pub enum BenchCmd {
     /// Begin a new phase (closes the previous one). `amf_input` = `Some("nv12"|"bgra")` forces the
     /// AMF input path for this phase, `game_priority` = `Some(bool)` overrides GPU priority; both
     /// `None` = baseline (what the user's settings say). Either override rebuilds the capture+encoder.
-    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>, gpu_sync: Option<bool>, intra_refresh: Option<u32> },
+    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>, gpu_sync: Option<bool>, intra_refresh: Option<u32>, amf_drain: Option<bool> },
     Stop,
     Cancel,
 }
@@ -77,7 +77,8 @@ pub fn parse_cmd(v: &Value) -> Result<BenchCmd, String> {
                 Some(n @ 8..=1200) => Some(n as u32),
                 Some(n) => return Err(format!("intra_refresh_frames must be 0 or 8..1200, got {n}")),
             };
-            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth, gpu_sync, intra_refresh })
+            let amf_drain = v.get("amf_drain").and_then(Value::as_bool);
+            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth, gpu_sync, intra_refresh, amf_drain })
         }
         o => Err(format!("unknown bench action `{o}`")),
     }
@@ -96,6 +97,8 @@ static AMF_PIPELINE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static AMF_DEPTH_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// 0 = no override, 1 = force intra refresh off, n >= 8 = force that full-cycle length (frames).
 static INTRA_REFRESH_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+/// 0 = no override, 1 = force dedicated AMF drain thread on, 2 = force legacy polling off (`gradient/G`).
+static AMF_DRAIN_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// A `tear*` phase is running: the capture samples every converted NV12 frame (see [`on_tear_check`]).
 static TEAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REBUILD: AtomicBool = AtomicBool::new(false);
@@ -152,6 +155,15 @@ pub fn intra_refresh_override() -> Option<u32> {
     }
 }
 
+/// `Some(true)` = force dedicated AMF drain thread on, `Some(false)` = force legacy polling (`gradient/G`), `None` = env / default.
+pub fn amf_drain_override() -> Option<bool> {
+    match AMF_DRAIN_OVERRIDE.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
 /// True during a benchmark `tear*` phase (the GUI shows flat alternating colours; the capture checks them).
 #[inline]
 pub fn tear_active() -> bool {
@@ -205,6 +217,7 @@ fn reset_overrides() {
     AMF_PIPELINE_OVERRIDE.store(0, Ordering::SeqCst);
     AMF_DEPTH_OVERRIDE.store(0, Ordering::SeqCst);
     INTRA_REFRESH_OVERRIDE.store(0, Ordering::SeqCst);
+    AMF_DRAIN_OVERRIDE.store(0, Ordering::SeqCst);
     TEAR_ACTIVE.store(false, Ordering::SeqCst);
     crate::gpu_sync::set_sync_override(None);
 }
@@ -249,6 +262,18 @@ fn r2(x: f64) -> f64 {
 
 pub fn dist_json(d: &Dist) -> Value {
     json!({"n": d.n, "mean": r2(d.mean), "p50": r2(d.p50), "p95": r2(d.p95), "p99": r2(d.p99), "max": r2(d.max)})
+}
+
+/// Share (%) of finite samples exceeding `1.5 * p50`: flags bimodal encode latency (e.g. a second peak
+/// one frame period later when AMF output draining is coupled to the capture loop).
+pub fn bimodal_ratio_pct(v: &[f32]) -> f64 {
+    let d = dist(v);
+    if d.n == 0 || d.p50 <= 0.0 {
+        return 0.0;
+    }
+    let thresh = d.p50 * 1.5;
+    let hi = v.iter().copied().filter(|x| x.is_finite() && f64::from(*x) > thresh).count();
+    100.0 * hi as f64 / d.n as f64
 }
 
 /// Frame pacing of the frames actually sent: gaps above 500 ms (static screen) are excluded, like
@@ -526,6 +551,8 @@ struct Phase {
     capture_ms: Vec<f32>,
     convert_ms: Vec<f32>,
     encode_ms: Vec<f32>,
+    /// Delay between VCN returning `AMF_OK` (drain thread) and `video_thread` picking up the unit.
+    drain_pickup_ms: Vec<f32>,
     delta_bytes: Vec<f32>,
     idr_bytes: Vec<f32>,
     total_bytes: u64,
@@ -598,6 +625,7 @@ impl Phase {
             capture_ms: Vec::new(),
             convert_ms: Vec::new(),
             encode_ms: Vec::new(),
+            drain_pickup_ms: Vec::new(),
             delta_bytes: Vec::new(),
             idr_bytes: Vec::new(),
             total_bytes: 0,
@@ -660,6 +688,7 @@ struct Run {
     last_ticks: BTreeMap<&'static str, LinkTick>,
     timer: Option<crate::bench_sys::TimerRes>,
     timer_before: Option<crate::bench_sys::TimerRes>,
+    power: crate::bench_sys::PowerInfo,
     android_expected: bool,
 }
 
@@ -809,6 +838,13 @@ pub fn on_encode(encode_ms: f64, bytes: usize, key: bool) {
             p.total_bytes += bytes as u64;
             push_capped(if key { &mut p.idr_bytes } else { &mut p.delta_bytes }, bytes as f32);
         }
+    });
+}
+
+/// Video thread: delay (ms) between `vcn_done` (stamped in `rv-amf-drain` on `AMF_OK`) and `video_thread` pickup.
+pub fn on_encode_pickup(pickup_ms: f64) {
+    with_phase(|p| {
+        push_capped(&mut p.drain_pickup_ms, pickup_ms as f32);
     });
 }
 
@@ -1000,6 +1036,8 @@ fn phase_json(p: &Phase) -> Value {
         },
         "encode": {
             "encode_ms": dist_json(&dist(&p.encode_ms)),
+            "bimodal_gt_1_5x_p50_pct": r2(bimodal_ratio_pct(&p.encode_ms)),
+            "vcn_to_engine_ms": dist_json(&dist(&p.drain_pickup_ms)),
             "frames": p.frames_encoded,
             "bitrate_kbps": r2(p.total_bytes as f64 * 8.0 / 1000.0 / secs),
             "frame_kb": dist_json(&dist(&kb(&all_frames))),
@@ -1100,6 +1138,8 @@ fn static_notes(run: &Run) -> BTreeMap<String, String> {
             m.insert(k.clone(), v.clone());
         }
     }
+    m.insert("host.power_mode".into(), run.power.mode_summary());
+    m.insert("host.power_source".into(), run.power.source_summary());
     m
 }
 
@@ -1120,6 +1160,16 @@ fn build_report(run: &Run, android: Option<Value>, cancelled: bool) -> Value {
             "timer_resolution_in_effect": timer_json(&run.timer),
             "timer_resolution_at_start": timer_json(&run.timer_before),
             "game_priority_setting": crate::winperf::game_priority(),
+            "power": {
+                "mode_summary": run.power.mode_summary(),
+                "source_summary": run.power.source_summary(),
+                "overlay_name": run.power.overlay_name,
+                "overlay_guid": run.power.overlay_guid,
+                "scheme_name": run.power.scheme_name,
+                "scheme_guid": run.power.scheme_guid,
+                "ac_status": run.power.ac_status,
+                "battery_pct": run.power.battery_pct,
+            },
         },
         "static": static_notes(run),
         "phases": phases,
@@ -1210,6 +1260,47 @@ fn cause_verdict(key: &str) -> &'static str {
         "idle_floor_repeat" => "=> chủ yếu là nhịp sàn idle_fps (bình thường).",
         _ => "=> không công đoạn nào nổi bật: có thể do lịch OS nơi không đo được.",
     }
+}
+
+/// Baseline bitrate for comparing `gradient/F` (`intra_refresh=off`): uses the mean of non-A gradient
+/// phases with intra refresh still on (`B`/`C`/`E`/`G`, falling back to `D` then `A` only if absent)
+/// because `gradient/A` runs right after `scroll` and consistently measures ~20% higher bitrate.
+pub fn resil_baseline_kbps(phases: &[&Value]) -> Option<(f64, String, String)> {
+    let pick = |allow: &[&str]| -> Vec<(&str, f64, &str)> {
+        phases
+            .iter()
+            .filter(|p| s(p, &["name"]) == Some("gradient"))
+            .filter_map(|p| {
+                let var = s(p, &["variant"]).unwrap_or("A");
+                let ov = s(p, &["overrides"]).unwrap_or("");
+                if !allow.contains(&var) || ov.contains("intra_refresh=off") {
+                    return None;
+                }
+                let kbps = num(p, &["encode", "bitrate_kbps"]).filter(|k| *k > 0.0)?;
+                let mech = s(p, &["resilience", "mechanism"]).unwrap_or("-");
+                Some((var, kbps, mech))
+            })
+            .collect()
+    };
+    let mut chosen = pick(&["B", "C", "E", "G"]);
+    if chosen.is_empty() {
+        chosen = pick(&["D"]);
+    }
+    if chosen.is_empty() {
+        chosen = pick(&["A"]);
+    }
+    if chosen.is_empty() {
+        return None;
+    }
+    let mean = chosen.iter().map(|(_, k, _)| *k).sum::<f64>() / chosen.len() as f64;
+    let vars: Vec<&str> = chosen.iter().map(|(v, _, _)| *v).collect();
+    let label = if vars.len() == 1 {
+        format!("gradient/{}", vars[0])
+    } else {
+        format!("TB gradient/{}", vars.join(","))
+    };
+    let mech = chosen[0].2.to_string();
+    Some((mean, label, mech))
 }
 
 /// Maps measured numbers to the open (c) decisions of `docs/handoff/05-DANH-GIA-DEEP-RESEARCH.md`.
@@ -1333,15 +1424,20 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
             add("warn", "RESIL", format!("Phase `{label}`: client xin IDR {req:.0} lần (cấp ngay {granted:.0}) trong một phase ngắn: có khung bị mất/lệch liên tục (xem log client `video-health`)."));
         }
     }
-    if let (Some(a), Some(f)) = (
-        phases.iter().find(|p| s(p, &["name"]) == Some("gradient") && s(p, &["variant"]).unwrap_or("A") == "A"),
+    if let (Some((base_kbps, base_label, mech)), Some(f)) = (
+        resil_baseline_kbps(&phases),
         phases.iter().find(|p| s(p, &["name"]) == Some("gradient") && s(p, &["variant"]) == Some("F")),
     ) {
-        if let (Some(ba), Some(bf)) = (num(a, &["encode", "bitrate_kbps"]), num(f, &["encode", "bitrate_kbps"])) {
+        if let Some(bf) = num(f, &["encode", "bitrate_kbps"]) {
             if bf > 0.0 {
-                let pct = 100.0 * (ba - bf) / bf;
-                add("info", "RESIL", format!("Intra refresh ({}) làm bitrate gradient {ba:.0} kbps so với {bf:.0} kbps khi tắt ({pct:+.1}%); cơ chế: {}.", s(a, &["resilience", "mechanism"]).unwrap_or("-"), s(a, &["resilience", "mechanism"]).unwrap_or("-")));
+                let pct = 100.0 * (base_kbps - bf) / bf;
+                add("info", "RESIL", format!("Intra refresh ({mech}) có bitrate {base_label} = {base_kbps:.0} kbps so với gradient/F (tắt) = {bf:.0} kbps ({pct:+.1}%)."));
             }
+        }
+    }
+    if let Some(bi) = max_of(&motion, &["encode", "bimodal_gt_1_5x_p50_pct"]) {
+        if bi >= 5.0 {
+            add("warn", "AMF-DRAIN", format!("Độ trễ encode có dấu hiệu hai đỉnh (bimodal): {bi:.1}% khung có submit→output > 1.5x p50. Kiểm tra luồng drain AMF (RV_AMF_DRAIN) và chế độ nguồn Windows."));
         }
     }
     {
@@ -1519,7 +1615,9 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
         if let Some(x) = gpu_mean(b, "gpu_engine_own", ENG_VIDEO_ENC).zip(gpu_mean(a, "gpu_engine_own", ENG_VIDEO_ENC)).map(|(x, y)| x - y) {
             parts.push(format!("Video Codec own % {x:+.2}"));
         }
-        let item = if ov.contains("amf_depth") {
+        let item = if ov.contains("amf_drain") {
+            "AMF-DRAIN"
+        } else if ov.contains("amf_depth") {
             "AMF-DEPTH"
         } else if ov.contains("amf_input") {
             "OPT-01"
@@ -1694,7 +1792,7 @@ pub fn to_markdown(rep: &Value) -> String {
     let mut o = String::new();
     o.push_str(&format!("# RemoteView benchmark {}\n\n", s(rep, &["id"]).unwrap_or("")));
     o.push_str(&format!(
-        "- Bắt đầu: {}  |  thời lượng: {} s{}\n- Host: build `{}`, {}, {} CPU logic\n- Timer resolution hiệu lực: {} ms (lúc bắt đầu {} ms)\n\n",
+        "- Bắt đầu: {}  |  thời lượng: {} s{}\n- Host: build `{}`, {}, {} CPU logic\n- Timer resolution hiệu lực: {} ms (lúc bắt đầu {} ms)\n- Chế độ nguồn Windows: {}  |  Nguồn điện: {}\n\n",
         s(rep, &["started"]).unwrap_or("?"),
         f(rep, &["duration_s"]),
         if rep.get("cancelled").and_then(Value::as_bool) == Some(true) { "  (ĐÃ HUỶ - số liệu một phần)" } else { "" },
@@ -1703,6 +1801,8 @@ pub fn to_markdown(rep: &Value) -> String {
         f(rep, &["host", "logical_cpus"]),
         f(rep, &["host", "timer_resolution_in_effect", "current_ms"]),
         f(rep, &["host", "timer_resolution_at_start", "current_ms"]),
+        s(rep, &["host", "power", "mode_summary"]).unwrap_or("-"),
+        s(rep, &["host", "power", "source_summary"]).unwrap_or("-"),
     ));
     if let Some(h) = rep.get("hints").and_then(Value::as_array) {
         o.push_str("## Gợi ý quyết định\n\n");
@@ -1747,6 +1847,9 @@ pub fn to_markdown(rep: &Value) -> String {
             row("Encode ms p50", &["encode", "encode_ms", "p50"]),
             row("Encode ms p95", &["encode", "encode_ms", "p95"]),
             row("Encode ms p99", &["encode", "encode_ms", "p99"]),
+            row("Encode > 1.5x p50 (%, bimodal)", &["encode", "bimodal_gt_1_5x_p50_pct"]),
+            row("VCN xong → engine nhận ms p50", &["encode", "vcn_to_engine_ms", "p50"]),
+            row("VCN xong → engine nhận ms p95", &["encode", "vcn_to_engine_ms", "p95"]),
             row("Bitrate kbps", &["encode", "bitrate_kbps"]),
             row("Khung delta KB (mean)", &["encode", "delta_kb", "mean"]),
             row("Số IDR", &["encode", "idr_count"]),
@@ -1968,8 +2071,8 @@ fn close_phase(run: &mut Run) {
 pub fn handle(cmd: BenchCmd, rect: [i32; 4], link_hint: &str) {
     match cmd {
         BenchCmd::Start => start(rect, link_hint),
-        BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth, gpu_sync, intra_refresh } => {
-            phase(&name, &variant, amf_input.as_deref(), game_priority, amf_pipeline, amf_depth, gpu_sync, intra_refresh)
+        BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline, amf_depth, gpu_sync, intra_refresh, amf_drain } => {
+            phase(&name, &variant, amf_input.as_deref(), game_priority, amf_pipeline, amf_depth, gpu_sync, intra_refresh, amf_drain)
         }
         BenchCmd::Stop => stop(false),
         BenchCmd::Cancel => stop(true),
@@ -1987,6 +2090,7 @@ fn start(rect: [i32; 4], link_hint: &str) {
     ANDROID_SENT.store(0, Ordering::SeqCst);
     lock(&OUTBOX).clear();
     let timer = crate::bench_sys::timer_resolution();
+    let power = crate::bench_sys::power_info();
     *lock(&RUN) = Some(Run {
         id: id.clone(),
         started_wall: now.line_stamp(),
@@ -1996,6 +2100,7 @@ fn start(rect: [i32; 4], link_hint: &str) {
         last_ticks: BTreeMap::new(),
         timer,
         timer_before: timer,
+        power,
         android_expected: true,
     });
     ACTIVE.store(true, Ordering::SeqCst);
@@ -2006,7 +2111,7 @@ fn start(rect: [i32; 4], link_hint: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>, gpu_sync: Option<bool>, intra_refresh: Option<u32>) {
+fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>, amf_pipeline: Option<bool>, amf_depth: Option<u8>, gpu_sync: Option<bool>, intra_refresh: Option<u32>, amf_drain: Option<bool>) {
     if !active() {
         emit(event("error", json!({"message": "phase: benchmark chưa bắt đầu"})));
         return;
@@ -2040,11 +2145,15 @@ fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Opti
     if let Some(n) = intra_refresh {
         overrides.push(format!("intra_refresh={}", if n == 0 { "off".to_string() } else { format!("{n}f") }));
     }
+    if let Some(d) = amf_drain {
+        overrides.push(format!("amf_drain={}", if d { "on" } else { "old" }));
+    }
     INTRA_REFRESH_OVERRIDE.store(match intra_refresh { None => 0, Some(0) => 1, Some(n) => n.max(8) }, Ordering::SeqCst);
     AMF_DEPTH_OVERRIDE.store(amf_depth.unwrap_or(0), Ordering::SeqCst);
     AMF_INPUT_OVERRIDE.store(new_amf, Ordering::SeqCst);
     GAME_PRIORITY_OVERRIDE.store(new_gp, Ordering::SeqCst);
     AMF_PIPELINE_OVERRIDE.store(match amf_pipeline { Some(true) => 1, Some(false) => 2, None => 0 }, Ordering::SeqCst);
+    AMF_DRAIN_OVERRIDE.store(match amf_drain { Some(true) => 1, Some(false) => 2, None => 0 }, Ordering::SeqCst);
     let idx;
     {
         let mut g = lock(&RUN);
@@ -2084,7 +2193,7 @@ fn stop(cancel: bool) {
     ACTIVE.store(false, Ordering::SeqCst);
     // Any override left on by the last phase (input path, GPU priority, AMF pipeline on/off, depth) must be undone
     // by a rebuild, or the user's stream keeps the A/B encoder (e.g. synchronous AMF) after the benchmark.
-    let rebuild = [&AMF_INPUT_OVERRIDE, &GAME_PRIORITY_OVERRIDE, &AMF_PIPELINE_OVERRIDE, &AMF_DEPTH_OVERRIDE]
+    let rebuild = [&AMF_INPUT_OVERRIDE, &GAME_PRIORITY_OVERRIDE, &AMF_PIPELINE_OVERRIDE, &AMF_DEPTH_OVERRIDE, &AMF_DRAIN_OVERRIDE]
         .iter()
         .any(|a| a.load(Ordering::SeqCst) != 0)
         || INTRA_REFRESH_OVERRIDE.load(Ordering::SeqCst) != 0;
@@ -2189,11 +2298,11 @@ mod tests {
         assert_eq!(p(r#"{"action":"cancel"}"#), Ok(BenchCmd::Cancel));
         assert_eq!(
             p(r#"{"action":"phase","name":"scroll","variant":"B","amf_input":"BGRA","game_priority":false,"amf_pipeline":false}"#),
-            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false), amf_pipeline: Some(false), amf_depth: None, gpu_sync: None, intra_refresh: None })
+            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false), amf_pipeline: Some(false), amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None })
         );
         assert_eq!(
             p(r#"{"action":"phase","name":"static"}"#),
-            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None })
+            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None })
         );
         assert!(p(r#"{"action":"phase"}"#).is_err());
         assert!(p(r#"{"action":"phase","name":"x","amf_input":"rgb"}"#).is_err());
@@ -2312,7 +2421,7 @@ mod tests {
         start([0, 0, 1920, 1080], "test");
         assert!(active());
         note("amf.pipeline", "pipelined (depth 2, QueryOutput timeout 1 ms)");
-        phase("static", "A", None, None, None, None, None, None);
+        phase("static", "A", None, None, None, None, None, None, None);
         on_capture(0.5, Some(0.2), true);
         on_encode(2.0, 1000, false);
         on_encode(4.0, 9000, true);
@@ -2320,7 +2429,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         on_frame_sent(true, 0.1, 0.2);
         on_queue_drop();
-        phase("scroll", "B", Some("bgra"), Some(false), None, Some(3), None, None);
+        phase("scroll", "B", Some("bgra"), Some(false), None, Some(3), None, None, None);
         assert_eq!(amf_depth_override(), Some(3));
         note("amf.pipeline", "synchronous (QueryOutput timeout 4 ms)"); // encoder rebuilt by the override
         assert_eq!(amf_input_override(), Some(true));
@@ -2358,7 +2467,7 @@ mod tests {
         shutdown();
         // A pipeline-only override (no input/priority change) must also be rebuilt away on stop.
         start([0, 0, 100, 100], "test");
-        phase("gradient", "D", None, None, Some(false), None, None, None);
+        phase("gradient", "D", None, None, Some(false), None, None, None, None);
         assert!(take_rebuild());
         stop(true);
         assert!(take_rebuild(), "an amf_pipeline-only override must also be rebuilt away");
@@ -2375,6 +2484,35 @@ mod tests {
         assert!(matches!(p(r#"{"action":"phase","name":"g","intra_refresh_frames":60}"#), Ok(BenchCmd::Phase { intra_refresh: Some(60), .. })));
         assert!(matches!(p(r#"{"action":"phase","name":"g"}"#), Ok(BenchCmd::Phase { intra_refresh: None, .. })));
         assert!(p(r#"{"action":"phase","name":"g","intra_refresh_frames":3}"#).is_err());
+        assert!(matches!(p(r#"{"action":"phase","name":"gradient","variant":"G","amf_drain":false}"#), Ok(BenchCmd::Phase { amf_drain: Some(false), .. })));
+        assert!(matches!(p(r#"{"action":"phase","name":"gradient","variant":"A"}"#), Ok(BenchCmd::Phase { amf_drain: None, .. })));
+    }
+
+    #[test]
+    fn bimodal_ratio_flags_second_peak_and_stays_zero_when_tight() {
+        let tight = vec![7.4f32, 7.5, 7.6, 7.5, 7.8, 7.4, 7.5, 7.7, 7.6, 7.5];
+        assert_eq!(bimodal_ratio_pct(&tight), 0.0);
+        // 8 frames at 5.2 ms + 2 frames at 13.5 ms (> 1.5 * 5.2 = 7.8 ms) => 20%
+        let bimodal = vec![5.2f32, 5.1, 5.3, 5.2, 5.2, 5.1, 5.3, 5.2, 13.5, 13.6];
+        assert!((bimodal_ratio_pct(&bimodal) - 20.0).abs() < 0.01);
+        assert_eq!(bimodal_ratio_pct(&[]), 0.0);
+    }
+
+    #[test]
+    fn resil_baseline_averages_non_a_gradient_phases() {
+        let rep = json!({"phases": [
+            {"name": "gradient", "variant": "A", "overrides": "", "encode": {"bitrate_kbps": 48000.0}, "resilience": {"mechanism": "intra refresh 60f"}},
+            {"name": "gradient", "variant": "B", "overrides": "amf_input=bgra", "encode": {"bitrate_kbps": 38000.0}, "resilience": {"mechanism": "intra refresh 60f"}},
+            {"name": "gradient", "variant": "E", "overrides": "amf_depth=3", "encode": {"bitrate_kbps": 40000.0}, "resilience": {"mechanism": "intra refresh 60f"}},
+            {"name": "gradient", "variant": "F", "overrides": "intra_refresh=off", "encode": {"bitrate_kbps": 38500.0}, "resilience": {"mechanism": "periodic IDR 5s"}},
+        ]});
+        let ps: Vec<&Value> = rep["phases"].as_array().unwrap().iter().collect();
+        let (kbps, label, mech) = resil_baseline_kbps(&ps).unwrap();
+        assert!((kbps - 39000.0).abs() < 0.01);
+        assert_eq!(label, "TB gradient/B,E");
+        assert_eq!(mech, "intra refresh 60f");
+        let h = hints(&rep);
+        assert!(h.iter().any(|x| x.item == "RESIL" && x.text.contains("TB gradient/B,E") && x.text.contains("+1.3%")), "{h:?}");
     }
 
     fn at(base: Instant, ms: f64) -> Instant {

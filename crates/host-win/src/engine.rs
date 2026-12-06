@@ -1259,13 +1259,16 @@ fn video_thread(
             }
         }
 
-        // Pipelined encoder (AMF): collect frames that finished meanwhile. Skipped when the next frame is
-        // already due so the poll never delays its submit; the post-submit loop picks them up instead.
+        // Pipelined encoder (AMF): collect frames that finished meanwhile.
+        // With the dedicated drain thread (`has_async_drain`), `poll_units(Duration::ZERO)` is a non-blocking
+        // channel pop that never delays `SubmitInput`, so we always drain even when `frame_due` is true.
+        // In legacy polling mode (`RV_AMF_DRAIN=0` / `gradient/G`), skip polling when `frame_due` is true.
         let min_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+        let async_drain = enc.as_ref().is_some_and(|e| e.has_async_drain());
         let mut in_flight = enc.as_ref().map_or(0, |e| e.in_flight());
         if in_flight > 0 {
             let frame_due = dirty && last_encode.elapsed() + (min_interval / 4).min(Duration::from_millis(2)) >= min_interval;
-            if !frame_due {
+            if async_drain || !frame_due {
                 let mut poll_err = None;
                 if let Some(e) = enc.as_mut() {
                     match e.poll_units(Duration::ZERO) {
@@ -1302,11 +1305,14 @@ fn video_thread(
                     sup.on_output();
                     fail_streak = 0;
                     empty_since = None;
+                    let recv_at = Instant::now();
                     let dt = u.done.saturating_duration_since(u.submitted);
+                    let pickup_ms = recv_at.saturating_duration_since(u.done).as_secs_f64() * 1000.0;
                     w_frames += 1;
                     w_bytes += u.data.len() as u64;
                     w_enc += dt;
                     crate::bench::on_encode(dt.as_secs_f64() * 1000.0, u.data.len(), u.key);
+                    crate::bench::on_encode_pickup(pickup_ms);
                     if u.key {
                         last_key_out = Instant::now();
                         if await_key.take().is_some() {
@@ -1379,7 +1385,8 @@ fn video_thread(
             let tol = (min_interval / 4).min(Duration::from_millis(2));
             let el = last_encode.elapsed();
             if el + tol < min_interval {
-                std::thread::sleep((min_interval - el).min(Duration::from_millis(2)));
+                let cap_sleep = if async_drain && in_flight > 0 { Duration::from_millis(1) } else { Duration::from_millis(2) };
+                std::thread::sleep((min_interval - el).min(cap_sleep));
                 continue;
             }
         }

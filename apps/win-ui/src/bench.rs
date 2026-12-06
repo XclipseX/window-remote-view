@@ -42,6 +42,8 @@ pub struct Step {
     pub gpu_sync: Option<bool>,
     /// `Some(0)` = A/B with the encoder's gradual intra refresh off (the baseline has it on): shows its bitrate cost.
     pub intra_refresh: Option<u32>,
+    /// `Some(false)` = A/B with legacy AMF polling on the video thread (`gradient/G`).
+    pub amf_drain: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,11 +63,13 @@ pub struct Opts {
     pub tear: bool,
     /// A/B: repeat the gradient phase with intra refresh off (bitrate / frame-time cost of the self-healing refresh).
     pub ab_refresh: bool,
+    /// A/B: repeat the gradient phase with legacy AMF polling (dedicated drain thread off, `gradient/G`).
+    pub ab_drain: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { game: true, ab_amf: true, ab_prio: false, ab_pipe: true, ab_depth: true, tear: true, ab_refresh: true }
+        Self { game: true, ab_amf: true, ab_prio: false, ab_pipe: true, ab_depth: true, tear: true, ab_refresh: true, ab_drain: true }
     }
 }
 
@@ -73,34 +77,37 @@ impl Default for Opts {
 /// name of the baseline phase they are compared against.
 pub fn plan(o: Opts) -> Vec<Step> {
     let mut v = vec![
-        Step { name: "static", variant: "A", pattern: Pattern::None, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None },
-        Step { name: "scroll", variant: "A", pattern: Pattern::Scroll, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None },
-        Step { name: "gradient", variant: "A", pattern: Pattern::Gradient, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None },
+        Step { name: "static", variant: "A", pattern: Pattern::None, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None },
+        Step { name: "scroll", variant: "A", pattern: Pattern::Scroll, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None },
+        Step { name: "gradient", variant: "A", pattern: Pattern::Gradient, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None },
     ];
     if o.game {
-        v.push(Step { name: "game", variant: "A", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None });
+        v.push(Step { name: "game", variant: "A", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None });
     }
     if o.ab_amf {
-        v.push(Step { name: "gradient", variant: "B", pattern: Pattern::Gradient, secs: 15, amf_input: Some("bgra"), game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None });
+        v.push(Step { name: "gradient", variant: "B", pattern: Pattern::Gradient, secs: 15, amf_input: Some("bgra"), game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None });
     }
     if o.ab_prio {
-        v.push(Step { name: "gradient", variant: "C", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: Some(false), amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None });
+        v.push(Step { name: "gradient", variant: "C", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: Some(false), amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None });
     }
     if o.ab_pipe {
-        v.push(Step { name: "gradient", variant: "D", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: Some(false), amf_depth: None, gpu_sync: None, intra_refresh: None });
+        v.push(Step { name: "gradient", variant: "D", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: Some(false), amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None });
     }
     if o.ab_depth {
-        v.push(Step { name: "gradient", variant: "E", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: Some(3), gpu_sync: None, intra_refresh: None });
+        v.push(Step { name: "gradient", variant: "E", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: Some(3), gpu_sync: None, intra_refresh: None, amf_drain: None });
         if o.game {
-            v.push(Step { name: "game", variant: "E", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: Some(3), gpu_sync: None, intra_refresh: None });
+            v.push(Step { name: "game", variant: "E", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: Some(3), gpu_sync: None, intra_refresh: None, amf_drain: None });
         }
     }
     if o.ab_refresh {
-        v.push(Step { name: "gradient", variant: "F", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: Some(0) });
+        v.push(Step { name: "gradient", variant: "F", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: Some(0), amf_drain: None });
+    }
+    if o.ab_drain {
+        v.push(Step { name: "gradient", variant: "G", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: Some(false) });
     }
     if o.tear {
-        v.push(Step { name: "tear", variant: "A", pattern: Pattern::Tear, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None });
-        v.push(Step { name: "tear", variant: "B", pattern: Pattern::Tear, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: Some(true), intra_refresh: None });
+        v.push(Step { name: "tear", variant: "A", pattern: Pattern::Tear, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh: None, amf_drain: None });
+        v.push(Step { name: "tear", variant: "B", pattern: Pattern::Tear, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: Some(true), intra_refresh: None, amf_drain: None });
     }
     v
 }
@@ -299,6 +306,7 @@ impl BenchUi {
             amf_depth: s.amf_depth,
             gpu_sync: s.gpu_sync,
             intra_refresh_frames: s.intra_refresh,
+            amf_drain: s.amf_drain,
         }
     }
 
@@ -632,14 +640,16 @@ mod tests {
         assert_eq!(p[0].name, "static");
         assert_eq!(p[0].pattern, Pattern::None);
         assert!(p.iter().all(|s| s.variant == "A" || p.iter().any(|a| a.name == s.name && a.variant == "A")));
-        assert_eq!(total_secs(&p), 160);
+        assert_eq!(total_secs(&p), 175);
         let b = p.iter().find(|s| s.variant == "B").unwrap();
         assert_eq!((b.name, b.amf_input), ("gradient", Some("bgra")));
-        let minimal = plan(Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false, ab_depth: false, tear: false, ab_refresh: false });
+        let g = p.iter().find(|s| s.variant == "G").unwrap();
+        assert_eq!((g.name, g.amf_drain), ("gradient", Some(false)));
+        let minimal = plan(Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false, ab_depth: false, tear: false, ab_refresh: false, ab_drain: false });
         assert_eq!(total_secs(&minimal), 50);
-        assert_eq!(total_secs(&plan(Opts { tear: true, ..Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false, ab_depth: false, tear: false, ab_refresh: false } })), 70);
-        let full = plan(Opts { game: true, ab_amf: true, ab_prio: true, ab_pipe: true, ab_depth: true, tear: true, ab_refresh: true });
-        assert_eq!(total_secs(&full), 175);
+        assert_eq!(total_secs(&plan(Opts { tear: true, ..Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false, ab_depth: false, tear: false, ab_refresh: false, ab_drain: false } })), 70);
+        let full = plan(Opts { game: true, ab_amf: true, ab_prio: true, ab_pipe: true, ab_depth: true, tear: true, ab_refresh: true, ab_drain: true });
+        assert_eq!(total_secs(&full), 190);
         let tear: Vec<_> = full.iter().filter(|s| s.name == "tear").collect();
         assert_eq!(tear.len(), 2);
         assert_eq!((tear[0].gpu_sync, tear[1].gpu_sync), (None, Some(true)));
@@ -671,7 +681,7 @@ mod tests {
         // jump through all phases to the end
         let mut t = t0 + Duration::from_secs(10);
         let mut last = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..15 {
             t += Duration::from_secs(25);
             let c = b.tick(true, t);
             if !c.is_empty() {

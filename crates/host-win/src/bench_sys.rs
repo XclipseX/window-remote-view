@@ -72,6 +72,55 @@ pub struct TimerRes {
     pub cur_ms: f64,
 }
 
+/// Windows power mode / plan and AC/battery state captured for the benchmark report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PowerInfo {
+    pub overlay_name: Option<String>,
+    pub overlay_guid: Option<String>,
+    pub scheme_name: Option<String>,
+    pub scheme_guid: Option<String>,
+    /// `"AC"`, `"Battery"`, or `"Unknown"`.
+    pub ac_status: String,
+    pub battery_pct: Option<u8>,
+}
+
+impl PowerInfo {
+    /// Human-readable one-line summary for Markdown headers and static notes.
+    pub fn mode_summary(&self) -> String {
+        match (&self.overlay_name, &self.overlay_guid, &self.scheme_name, &self.scheme_guid) {
+            (Some(on), Some(og), Some(sn), Some(sg)) => format!("{on} ({og}) / plan {sn} ({sg})"),
+            (Some(on), Some(og), _, _) => format!("{on} ({og})"),
+            (_, _, Some(sn), Some(sg)) => format!("{sn} ({sg})"),
+            _ => "unknown".into(),
+        }
+    }
+
+    pub fn source_summary(&self) -> String {
+        let src = if self.ac_status.is_empty() { "Unknown" } else { &self.ac_status };
+        match self.battery_pct {
+            Some(pct) => format!("{src} ({pct}%)"),
+            None => src.to_string(),
+        }
+    }
+}
+
+/// Maps well-known Windows Power Mode overlay and classic power plan GUIDs to readable names.
+pub fn power_scheme_label(guid: &str) -> &'static str {
+    match guid.trim().to_ascii_lowercase().as_str() {
+        // Windows 10/11 Power Mode overlay GUIDs (PowerGetEffectiveOverlayScheme)
+        "961cc777-2547-4f9d-8174-7d86181b8a7a" => "Best power efficiency",
+        "00000000-0000-0000-0000-000000000000" => "Balanced (overlay)",
+        "ded574b5-45a0-4f42-8737-46345c09c238" => "Best performance",
+        "3af9b8d9-7c97-431d-ad78-34a8bfea439f" => "Better battery",
+        // Classic Windows Power Plan GUIDs (PowerGetActiveScheme)
+        "a1841308-3541-4fab-bc81-f71556f20b4a" => "Power saver",
+        "381b4222-f694-41f0-9685-ff5bb260df2e" => "Balanced",
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" => "High performance",
+        "e9a42b02-d5df-448d-aa00-03f14749eb61" => "Ultimate Performance",
+        _ => "Custom / OEM",
+    }
+}
+
 #[cfg(windows)]
 pub use win::*;
 #[cfg(not(windows))]
@@ -93,6 +142,9 @@ mod stub {
     pub fn timer_resolution() -> Option<TimerRes> {
         None
     }
+    pub fn power_info() -> PowerInfo {
+        PowerInfo { ac_status: "Unknown".into(), ..Default::default() }
+    }
     pub fn cpu_cores() -> u32 {
         std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
     }
@@ -102,12 +154,13 @@ mod stub {
 mod win {
     use super::*;
     use windows::core::{Interface, PCWSTR};
-    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Foundation::{FILETIME, HLOCAL, LocalFree};
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
         DXGI_QUERY_VIDEO_MEMORY_INFO,
     };
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
         PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
@@ -141,6 +194,67 @@ mod win {
             // `min` is the coarsest (largest) period, `max` the finest.
             Some(TimerRes { min_ms: f64::from(min) / 1e4, max_ms: f64::from(max) / 1e4, cur_ms: f64::from(cur) / 1e4 })
         }
+    }
+
+    fn format_guid(g: &windows::core::GUID) -> String {
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            g.data1,
+            g.data2,
+            g.data3,
+            g.data4[0],
+            g.data4[1],
+            g.data4[2],
+            g.data4[3],
+            g.data4[4],
+            g.data4[5],
+            g.data4[6],
+            g.data4[7],
+        )
+    }
+
+    /// Reads the active Windows power mode overlay (`PowerGetEffectiveOverlayScheme`), classic power plan
+    /// (`PowerGetActiveScheme`), and AC/battery status (`GetSystemPowerStatus`). Uses dynamic lookup in
+    /// `powrprof.dll` so MinGW/older SDK import libraries never fail to link.
+    pub fn power_info() -> PowerInfo {
+        let mut info = PowerInfo { ac_status: "Unknown".into(), ..Default::default() };
+        unsafe {
+            let mut sps = SYSTEM_POWER_STATUS::default();
+            if GetSystemPowerStatus(&mut sps).is_ok() {
+                info.ac_status = match sps.ACLineStatus {
+                    0 => "Battery".into(),
+                    1 => "AC".into(),
+                    _ => "Unknown".into(),
+                };
+                if sps.BatteryLifePercent <= 100 {
+                    info.battery_pct = Some(sps.BatteryLifePercent);
+                }
+            }
+            if let Ok(h) = LoadLibraryExW(windows::core::w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+                type GetOverlayFn = unsafe extern "system" fn(*mut windows::core::GUID) -> u32;
+                if let Some(p) = GetProcAddress(h, windows::core::s!("PowerGetEffectiveOverlayScheme")) {
+                    let f: GetOverlayFn = std::mem::transmute(p);
+                    let mut g = windows::core::GUID::zeroed();
+                    if f(&mut g) == 0 {
+                        let gs = format_guid(&g);
+                        info.overlay_name = Some(power_scheme_label(&gs).to_string());
+                        info.overlay_guid = Some(gs);
+                    }
+                }
+                type GetActiveFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut windows::core::GUID) -> u32;
+                if let Some(p) = GetProcAddress(h, windows::core::s!("PowerGetActiveScheme")) {
+                    let f: GetActiveFn = std::mem::transmute(p);
+                    let mut ptr: *mut windows::core::GUID = std::ptr::null_mut();
+                    if f(std::ptr::null_mut(), &mut ptr) == 0 && !ptr.is_null() {
+                        let gs = format_guid(&*ptr);
+                        let _ = LocalFree(Some(HLOCAL(ptr as _)));
+                        info.scheme_name = Some(power_scheme_label(&gs).to_string());
+                        info.scheme_guid = Some(gs);
+                    }
+                }
+            }
+        }
+        info
     }
 
     struct Pdh {
@@ -335,5 +449,24 @@ mod tests {
         assert_eq!(o["VideoProcessing"], 12.5);
         let (_, none) = aggregate_gpu(&items, 999);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn maps_windows_power_guids_and_summaries() {
+        assert_eq!(power_scheme_label("961cc777-2547-4f9d-8174-7d86181b8a7a"), "Best power efficiency");
+        assert_eq!(power_scheme_label("DED574B5-45A0-4F42-8737-46345C09C238"), "Best performance");
+        assert_eq!(power_scheme_label("381b4222-f694-41f0-9685-ff5bb260df2e"), "Balanced");
+        assert_eq!(power_scheme_label("11111111-2222-3333-4444-555555555555"), "Custom / OEM");
+        let p = PowerInfo {
+            overlay_name: Some("Best performance".into()),
+            overlay_guid: Some("ded574b5-45a0-4f42-8737-46345c09c238".into()),
+            scheme_name: Some("Balanced".into()),
+            scheme_guid: Some("381b4222-f694-41f0-9685-ff5bb260df2e".into()),
+            ac_status: "AC".into(),
+            battery_pct: Some(100),
+        };
+        assert!(p.mode_summary().contains("Best performance"));
+        assert!(p.mode_summary().contains("381b4222"));
+        assert_eq!(p.source_summary(), "AC (100%)");
     }
 }
