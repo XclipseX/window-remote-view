@@ -1423,6 +1423,23 @@ impl AmfEncoder {
                 g(mat),
             ),
         );
+        // Read-only diagnostics (nothing is changed): confirm what the runtime really applied.
+        // "?" = property not exposed by this runtime. Level 6.2 (value 186) would hint that the
+        // driver advertises a far higher level than needed (bigger DPB on the decoder).
+        let (skip, level, tier) = match self.codec {
+            AmfCodec::Hevc => ("HevcRateControlSkipFrameEnable", "HevcProfileLevel", "HevcTier"),
+            AmfCodec::H264 => ("RateControlSkipFrameEnable", "ProfileLevel", ""),
+        };
+        log(
+            crate::control::Level::Info,
+            &format!(
+                "amf: applied {} rc_skip_frame={} profile_level={} tier={} (Level x10 e.g. 153=5.1 156=5.2 186=6.2)",
+                self.codec.as_str(),
+                g(skip),
+                g(level),
+                if tier.is_empty() { "-".to_string() } else { g(tier) },
+            ),
+        );
     }
 
     /// Polls `QueryOutput` up to `max_wait` when the driver returns `AMF_REPEAT`.
