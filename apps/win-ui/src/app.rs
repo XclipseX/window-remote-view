@@ -79,6 +79,8 @@ pub struct App {
     svc_present: bool,
     /// Installed service points to a different exe or is still running the pre-update image.
     svc_needs_refresh: bool,
+    /// Host build differs from this GUI: the service is being brought to this build.
+    svc_sync: Option<SvcSync>,
     /// Auto service repair already attempted in this GUI run (one UAC prompt at most).
     svc_auto_repaired: bool,
     /// After a successful repair triggered by an unresponsive service, restart the host.
@@ -293,6 +295,7 @@ impl App {
             vdd_present: rv_host_win::sudovda::driver_present(),
             svc_present,
             svc_needs_refresh,
+            svc_sync: None,
             svc_auto_repaired: false,
             svc_repair_restart: false,
             restart_after_stop: false,
@@ -730,7 +733,17 @@ impl App {
                 self.stats = s;
             }
             HostEvent::Devices { items } => self.set_devices(items),
-            HostEvent::Log { level, msg } => self.log(level, msg),
+            HostEvent::Log { level, msg } => {
+                if msg.starts_with("update dịch vụ:") {
+                    if let Some(sy) = self.svc_sync.as_mut() {
+                        sy.ack = true;
+                    }
+                }
+                if msg.contains("unknown cmd `bench`") {
+                    self.bench.on_unknown_cmd();
+                }
+                self.log(level, msg)
+            }
             HostEvent::Bench(b) => {
                 for c in self.bench.on_event(&b, Instant::now()) {
                     self.send(c);
@@ -1854,12 +1867,142 @@ impl App {
         });
     }
 
-    /// Advances the benchmark script and draws its test-pattern window (called every frame).
-    fn bench_step(&mut self, ctx: &egui::Context) {
-        if !self.bench.running() {
+    /// Host worker reports a build different from this GUI (version skew with the service).
+    fn host_mismatch(&self) -> bool {
+        self.running
+            && self.status.as_ref().is_some_and(|s| {
+                let reporting = matches!(s.state, State::Waiting | State::Streaming);
+                crate::update::host_build_mismatch(crate::update::BUILD_SHA, s.lan.build.as_deref(), reporting)
+            })
+    }
+
+    fn host_build_short(&self) -> String {
+        self.status.as_ref().and_then(|s| s.lan.build.as_deref()).map_or_else(|| "cũ, chưa báo build".to_string(), |b| b[..b.len().min(7)].to_string())
+    }
+
+    /// Starts (once) the service update when the attached host is another build: first the
+    /// `update_service` op, after 20 s without any service reply the older `reinstall_driver` op
+    /// (which also updates), after 60 s the one-time UAC reinstall that copies this exe into
+    /// Program Files.
+    fn svc_sync_step(&mut self, force: bool) {
+        if !cfg!(windows) || crate::update::BUILD_SHA == "dev" || !self.svc_present {
             return;
         }
+        if !self.host_mismatch() && !force && self.svc_sync.as_ref().is_none_or(|s| !s.forced) {
+            if self.svc_sync.take().is_some() {
+                self.log(LogLevel::Info, "update dịch vụ: host đã chạy đúng bản của giao diện".into());
+            }
+            return;
+        }
+        if !self.host_mismatch() && self.svc_sync.as_ref().is_some_and(|s| s.forced) && !force {
+            // Forced by an `unknown cmd` but the build now matches: done.
+            self.svc_sync = None;
+            return;
+        }
+        let Some(h) = &self.host else { return };
+        let mut new_msgs: Vec<String> = Vec::new();
+        let mut do_uac = false;
+        match self.svc_sync.as_mut() {
+            None => {
+                h.send_raw(&rv_host_win::service_proto::update_service_line(crate::update::BUILD_SHA));
+                self.svc_sync = Some(SvcSync { since: Instant::now(), ack: false, sent_reinstall: false, uac: false, forced: force });
+                new_msgs.push(format!(
+                    "update dịch vụ: host chạy bản {} khác giao diện ({}); yêu cầu dịch vụ tự cập nhật",
+                    self.host_build_short(),
+                    crate::update::short_sha()
+                ));
+            }
+            Some(sy) => {
+                if force {
+                    sy.forced = true;
+                }
+                let el = sy.since.elapsed();
+                if el >= Duration::from_secs(20) && !sy.ack && !sy.sent_reinstall {
+                    sy.sent_reinstall = true;
+                    h.send_raw(&rv_host_win::service_proto::reinstall_driver_line(crate::update::BUILD_SHA));
+                    new_msgs.push("update dịch vụ: chưa thấy phản hồi, thử đường cũ (reinstall_driver)".into());
+                }
+                if el >= Duration::from_secs(60) && !sy.uac {
+                    sy.uac = true;
+                    do_uac = true;
+                }
+            }
+        }
+        for m in new_msgs {
+            self.log(LogLevel::Warn, m);
+        }
+        if do_uac && !self.vdd_busy {
+            self.log(LogLevel::Warn, "update dịch vụ: quá 60 s chưa tự cập nhật; cài lại dịch vụ từ exe của giao diện (một hộp thoại UAC)".into());
+            self.svc_auto_repaired = true;
+            self.svc_repair_restart = true;
+            self.install_service();
+        }
+        self.ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// One-line progress of the service update (header / Benchmark page).
+    fn svc_sync_text(&self) -> Option<String> {
+        let sy = self.svc_sync.as_ref()?;
+        let el = sy.since.elapsed().as_secs();
+        let stage = if sy.uac {
+            "đang cài lại dịch vụ từ exe của giao diện (UAC)".to_string()
+        } else if sy.sent_reinstall {
+            format!("đang thử đường cập nhật cũ, tối đa còn {} s trước khi cài lại bằng UAC", 60u64.saturating_sub(el))
+        } else if sy.ack {
+            "dịch vụ đang tải và kiểm tra SHA-256".to_string()
+        } else {
+            "đã gửi yêu cầu, chờ dịch vụ".to_string()
+        };
+        Some(format!("Dịch vụ đang chạy bản cũ ({}) - đang tự cập nhật lên {}: {stage} ({el} s)", self.host_build_short(), crate::update::short_sha()))
+    }
+
+    /// Orange banner on every page when the host build differs from the GUI.
+    fn build_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.host_mismatch() {
+            return;
+        }
+        let msg = format!("Host build: {} (khác GUI {})", self.host_build_short(), crate::update::short_sha());
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(Color32::from_rgb(230, 160, 40), RichText::new(msg).strong());
+            if let Some(t) = self.svc_sync_text() {
+                ui.weak(t);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// Advances the benchmark script and draws its test-pattern window (called every frame).
+    fn bench_step(&mut self, ctx: &egui::Context) {
         let streaming = self.running && self.status.as_ref().is_some_and(|s| s.state == State::Streaming);
+        if let Some(t) = self.bench.waiting_update {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            if streaming && !self.host_mismatch() && self.svc_sync.is_none() {
+                self.bench.waiting_update = None;
+                self.bench.retried = true;
+                self.log(LogLevel::Info, "bench: dịch vụ đã cập nhật, chạy lại benchmark".into());
+                for c in self.bench.start(streaming, Instant::now()) {
+                    self.send(c);
+                }
+            } else if t.elapsed() > Duration::from_secs(240) {
+                self.bench.waiting_update = None;
+                self.bench.note = Some((false, "Dịch vụ chưa cập nhật xong sau 4 phút. Kiểm tra trang Nhật ký (dòng \"update dịch vụ\") rồi bấm \"Cài / cài lại\" dịch vụ.".into()));
+            }
+        }
+        if !self.bench.running() {
+            if let Some(definitely_old) = self.bench.take_start_failure() {
+                if (definitely_old || self.host_mismatch()) && !self.bench.retried {
+                    self.bench.waiting_update = Some(Instant::now());
+                    self.bench.note = Some((true, "Dịch vụ đang chạy bản cũ — đang tự cập nhật…".into()));
+                    self.log(LogLevel::Warn, "bench: host không biết lệnh bench (bản cũ); tự cập nhật dịch vụ rồi chạy lại".into());
+                    self.svc_sync_step(true);
+                } else if definitely_old || self.host_mismatch() {
+                    self.bench.note = Some((false, "Host vẫn là bản cũ sau khi cập nhật. Bấm \"Cài / cài lại\" dịch vụ ở Cài đặt rồi thử lại.".into()));
+                } else {
+                    self.bench.note = Some((false, "Host không phản hồi lệnh bench trong 3 s. Thử lại; nếu vẫn vậy hãy gửi gói \"Xuất log\".".into()));
+                }
+            }
+            return;
+        }
         for c in self.bench.tick(streaming, Instant::now()) {
             self.send(c);
         }
@@ -1908,6 +2051,16 @@ impl App {
                         }
                     }
                 });
+                if let Some(t) = self.bench.waiting_update {
+                    ui.add_space(6.0);
+                    let txt = self.svc_sync_text().unwrap_or_else(|| "Dịch vụ đang chạy bản cũ — đang tự cập nhật…".into());
+                    ui.add(egui::ProgressBar::new((t.elapsed().as_secs_f32() / 90.0).min(0.95)).text(txt));
+                    ui.weak("Benchmark sẽ tự chạy lại khi host báo đúng bản mới và thiết bị Android nhận hình trở lại (có thể phải cắm lại / chờ vài giây).");
+                    if ui.button("Huỷ chờ").clicked() {
+                        self.bench.waiting_update = None;
+                        self.bench.note = None;
+                    }
+                }
                 if busy {
                     ui.add_space(6.0);
                     ui.add(egui::ProgressBar::new(self.bench.progress()).show_percentage().text(self.bench.stage_text()));
@@ -2000,9 +2153,21 @@ fn draw_qr(ui: &mut egui::Ui, data: &str, size: f32) {
     ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0_f32, Color32::from_gray(200)), StrokeKind::Inside);
 }
 
+/// Progress of bringing the service to this GUI's build (see `App::svc_sync_step`).
+struct SvcSync {
+    since: Instant,
+    /// The service answered with an `update dịch vụ:` log line.
+    ack: bool,
+    sent_reinstall: bool,
+    uac: bool,
+    /// Started by a bench `unknown cmd` rather than a build mismatch.
+    forced: bool,
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.svc_sync_step(false);
         self.bench_step(ctx);
         self.poll_tray(ctx);
         self.update_tray_tooltip();
@@ -2027,12 +2192,15 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         egui::SidePanel::left("nav").exact_width(190.0).resizable(false).show(ctx, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::same(18))).show(ctx, |ui| match self.page {
-            Page::Home => self.page_home(ui),
-            Page::Settings => self.page_settings(ui),
-            Page::Guide => self.page_guide(ui),
-            Page::Logs => self.page_logs(ui),
-            Page::Bench => self.page_bench(ui),
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::same(18))).show(ctx, |ui| {
+            self.build_banner(ui);
+            match self.page {
+                Page::Home => self.page_home(ui),
+                Page::Settings => self.page_settings(ui),
+                Page::Guide => self.page_guide(ui),
+                Page::Logs => self.page_logs(ui),
+                Page::Bench => self.page_bench(ui),
+            }
         });
     }
 

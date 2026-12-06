@@ -99,6 +99,19 @@ pub fn parse_sha256(body: &str, asset_name: &str, asset_digest: Option<&str>) ->
     None
 }
 
+/// True when the host worker reports a build different from the GUI's. `host` = the `build` field
+/// of its status event; `reporting` = that status really came from a worker (not a placeholder).
+/// A missing field from a reporting worker means a build too old to know it. `dev` GUIs never warn.
+pub fn host_build_mismatch(gui: &str, host: Option<&str>, reporting: bool) -> bool {
+    if gui == "dev" || gui.is_empty() {
+        return false;
+    }
+    match host {
+        Some("unknown") | None => reporting,
+        Some(h) => !sha_matches(gui, h),
+    }
+}
+
 /// True if `remote` is a different commit than `local` (prefix-tolerant).
 /// `dev` builds never report updates.
 pub fn is_newer(local: &str, remote: &str) -> bool {
@@ -257,7 +270,17 @@ pub fn service_update(svc_exe: &Path, gui_sha: Option<&str>) -> Result<SvcUpdate
         }
     }
     let info = match check() {
-        CheckResult::UpToDate => return Ok(SvcUpdate::UpToDate),
+        CheckResult::UpToDate => {
+            // The service differs from the GUI yet the release is not ahead of the service: the
+            // GUI is newer than (or unrelated to) the published build. Say so: the GUI then
+            // reinstalls the service from its own exe instead of waiting for an update that never comes.
+            return Ok(match gui_sha {
+                Some(g) if !sha_matches(BUILD_SHA, g) => {
+                    SvcUpdate::Skipped(format!("release latest-build không mới hơn dịch vụ ({}) nhưng GUI là {}; cần cài lại từ GUI", short_sha(), &g[..g.len().min(7)]))
+                }
+                _ => SvcUpdate::UpToDate,
+            });
+        }
         CheckResult::Inaccessible => return Ok(SvcUpdate::Skipped("không truy cập được release latest-build".into())),
         CheckResult::Failed(e) => return Err(e),
         CheckResult::Available(i) => i,
@@ -521,6 +544,15 @@ mod tests {
     use serde_json::json;
 
     const SAMPLE_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn host_build_mismatch_rules() {
+        assert!(!host_build_mismatch("dev", Some("abc1234"), true));
+        assert!(!host_build_mismatch("abcdef1234", Some("abcdef1"), true));
+        assert!(host_build_mismatch("abcdef1234", Some("1234567"), true));
+        assert!(host_build_mismatch("abcdef1234", None, true));
+        assert!(!host_build_mismatch("abcdef1234", None, false));
+    }
 
     #[test]
     fn sums_and_sha_helpers() {

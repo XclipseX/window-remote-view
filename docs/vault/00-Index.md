@@ -32,7 +32,7 @@ updated: 2026-12-06
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
 ## Recent sessions
-- [[sessions/2026-12-06]] (boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng)
+- [[sessions/2026-12-06]] (boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng; dịch vụ cũ tự cập nhật)
 - [[sessions/2026-12-04]] (review tối ưu: Android CPU/GC/ADPF/LTPO/decoder, Wi-Fi/LAN, host perf)
 - [[sessions/2026-12-03]] (AMF Direct BGRA + WASAPI + LTPO; fix LAN/Firewall/Watchdog kép; cải tiến idle_fps -> FPS sàn tối thiểu)
 - [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)
@@ -42,3 +42,4 @@ updated: 2026-12-06
 - [[sessions/2026-11-26]] (USB auto-pair, single exe)
 - [[../handoff/05-DANH-GIA-DEEP-RESEARCH]] – triage Gemini Deep Research tối ưu tài nguyên
 - [[sessions/2026-12-06]] — boot: khay luôn có, cài đặt worker boot = GUI ([[bugs/2026-12-06-boot-no-tray-and-boot-worker-settings-drift]])
+- [[bugs/2026-12-06-service-not-self-updating-bench-unknown-cmd]] — dịch vụ bản cũ không tự cập nhật (unknown cmd bench)

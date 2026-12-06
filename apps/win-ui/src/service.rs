@@ -689,6 +689,7 @@ mod imp {
                     update_job(&daemon, Some(&b));
                 }
             }
+            ServiceOp::UpdateService { build } => update_job(&daemon, build.as_deref()),
         });
     }
 
@@ -755,13 +756,22 @@ mod imp {
             return;
         }
         let me = std::env::current_exe().unwrap_or_default();
+        note_gui(
+            daemon,
+            Level::Info,
+            &format!(
+                "update dịch vụ: bắt đầu kiểm tra (dịch vụ {}, GUI {})",
+                &crate::update::BUILD_SHA[..crate::update::BUILD_SHA.len().min(7)],
+                gui_sha.map_or("?", |g| &g[..g.len().min(7)])
+            ),
+        );
         let result = if !me.to_string_lossy().eq_ignore_ascii_case(&super::service_exe_path().to_string_lossy()) {
             Ok(crate::update::SvcUpdate::Skipped("dịch vụ chưa chạy từ Program Files (cần cài lại dịch vụ một lần)".into()))
         } else {
             crate::update::service_update(&me, gui_sha)
         };
         match result {
-            Ok(crate::update::SvcUpdate::UpToDate) => log("info", "update: dịch vụ đã là bản mới nhất"),
+            Ok(crate::update::SvcUpdate::UpToDate) => note_gui(daemon, Level::Info, "update dịch vụ: đã là bản mới nhất"),
             Ok(crate::update::SvcUpdate::Skipped(why)) => note_gui(daemon, Level::Info, &format!("update dịch vụ: bỏ qua ({why})")),
             Ok(crate::update::SvcUpdate::Updated(sha)) => {
                 note_gui(daemon, Level::Warn, &format!("update dịch vụ: đã cài bản {sha} (SHA-256 khớp), dịch vụ tự khởi động lại"));

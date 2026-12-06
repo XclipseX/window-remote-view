@@ -107,9 +107,16 @@ pub struct BenchUi {
     /// (ok, text) shown under the buttons.
     pub note: Option<(bool, String)>,
     frame: u64,
+    /// `start` got no `started` event (or the worker said `unknown cmd bench`): `Some(true)` = the
+    /// worker certainly does not know `bench` (old build), `Some(false)` = just no reply.
+    start_failure: Option<bool>,
+    /// Waiting for the service to update itself; the run restarts by itself afterwards.
+    pub waiting_update: Option<Instant>,
+    /// The automatic retry after a service update was already used.
+    pub retried: bool,
 }
 
-const START_TIMEOUT: Duration = Duration::from_secs(6);
+const START_TIMEOUT: Duration = Duration::from_secs(3);
 const FINAL_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_LOST_GRACE: Duration = Duration::from_secs(4);
 
@@ -159,6 +166,7 @@ impl BenchUi {
         }
         self.note = None;
         self.result = None;
+        self.start_failure = None;
         self.run = Some(Run {
             steps: plan(self.opts),
             idx: 0,
@@ -169,6 +177,20 @@ impl BenchUi {
             lost_since: None,
         });
         vec![HostCmd::bench("start")]
+    }
+
+    /// The worker answered `unknown cmd bench`: it is an older build. Only meaningful while waiting
+    /// for `started`.
+    pub fn on_unknown_cmd(&mut self) {
+        if self.run.as_ref().is_some_and(|r| r.stage == Stage::WaitStart) {
+            self.run = None;
+            self.start_failure = Some(true);
+        }
+    }
+
+    /// Takes the "could not start" flag set by a timeout / unknown cmd (see `start_failure`).
+    pub fn take_start_failure(&mut self) -> Option<bool> {
+        self.start_failure.take()
     }
 
     pub fn cancel(&mut self, why: &str) -> Vec<HostCmd> {
@@ -236,7 +258,9 @@ impl BenchUi {
         match r.stage {
             Stage::WaitStart => {
                 if now.duration_since(r.stage_since) > START_TIMEOUT {
-                    return self.cancel("host không phản hồi lệnh bench (bản host cũ?)");
+                    self.run = None;
+                    self.start_failure = Some(false);
+                    return vec![HostCmd::bench("cancel")];
                 }
             }
             Stage::Running => {

@@ -138,6 +138,16 @@ pub enum ServiceOp {
     /// Reinstall SudoVDA from the driver files embedded in the service's own exe (SYSTEM, no UAC);
     /// `build` is the GUI's commit sha, used to decide whether the service should self-update.
     ReinstallDriver { build: Option<String> },
+    /// Only self-update the service to the latest build (no driver work, no worker restart unless a
+    /// new exe was actually installed). Sent by a GUI that sees a different host build.
+    UpdateService { build: Option<String> },
+}
+
+/// `{"op":"update_service","build":"<sha>"}` line (with trailing newline).
+pub fn update_service_line(build: &str) -> String {
+    let mut s = serde_json::json!({ "op": "update_service", "build": build }).to_string();
+    s.push('\n');
+    s
 }
 
 /// `{"op":"reinstall_driver","build":"<sha>"}` line (with trailing newline).
@@ -149,15 +159,15 @@ pub fn reinstall_driver_line(build: &str) -> String {
 
 fn parse_service_op(line: &str) -> Option<ServiceOp> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    match v.get("op")?.as_str()? {
-        "reinstall_driver" => {
-            let build = v
-                .get("build")
-                .and_then(|b| b.as_str())
-                .filter(|b| (7..=40).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_hexdigit()))
-                .map(str::to_ascii_lowercase);
-            Some(ServiceOp::ReinstallDriver { build })
-        }
+    let op = v.get("op")?.as_str()?;
+    let build = v
+        .get("build")
+        .and_then(|b| b.as_str())
+        .filter(|b| (7..=40).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    match op {
+        "reinstall_driver" => Some(ServiceOp::ReinstallDriver { build }),
+        "update_service" => Some(ServiceOp::UpdateService { build }),
         _ => None,
     }
 }
@@ -735,6 +745,9 @@ mod tests {
         assert_eq!(String::from_utf8(buf).unwrap(), "{\"cmd\":\"request_idr\"}\n{\"cmd\":\"set_f");
         let mut bad = reinstall_driver_line("not-hex!").into_bytes();
         assert_eq!(extract_service_ops(&mut bad), vec![ServiceOp::ReinstallDriver { build: None }]);
+        let mut up = format!("{}{{\"cmd\":\"stop\"}}\n", update_service_line("A1b2c3d4e5")).into_bytes();
+        assert_eq!(extract_service_ops(&mut up), vec![ServiceOp::UpdateService { build: Some("a1b2c3d4e5".into()) }]);
+        assert_eq!(up, b"{\"cmd\":\"stop\"}\n");
         assert!(bad.is_empty());
     }
 
