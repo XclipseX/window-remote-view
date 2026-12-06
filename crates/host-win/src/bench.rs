@@ -1,0 +1,1475 @@
+//! In-app benchmark (host side): one scripted run of several phases while a client streams.
+//!
+//! The Windows GUI orchestrates the run (opens a test-pattern window, switches phases on a timer)
+//! by sending `{"cmd":"bench","action":"start|phase|stop|cancel",...}` lines; this module records,
+//! per phase, what the pipeline did (capture / convert / encode times, frame sizes, fps stats,
+//! GPU engine utilisation, CPU / RAM / VRAM, link counters ...), asks the Android client to record
+//! its side (`ControlMessage::BenchCommand`, results come back as `bench-android.json` log chunks),
+//! and finally writes `bench-<time>.json` / `.md` and emits a `bench` event with the whole report.
+//!
+//! Safety: nothing here touches saved settings. A/B overrides (`RV_AMF_INPUT`-style input path,
+//! game priority) are process-local statics that are reverted on stop / cancel / drop of the run.
+//! When no run is active every hook is a single relaxed atomic load.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::bench_sys::{SysSample, Sampler};
+
+/// Hard cap on the samples kept per series and phase (a phase is seconds long; this is a leak guard).
+const MAX_SAMPLES: usize = 60_000;
+/// How long `stop` waits for the Android results before writing the report without them.
+const ANDROID_WAIT: Duration = Duration::from_secs(8);
+/// Name the Android client uploads its results under (`LogChunk::name`).
+pub const ANDROID_REPORT_NAME: &str = "bench-android.json";
+
+// ------------------------------------------------------------------ commands
+
+/// GUI -> worker benchmark control (`{"cmd":"bench",...}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BenchCmd {
+    Start,
+    /// Begin a new phase (closes the previous one). `amf_input` = `Some("nv12"|"bgra")` forces the
+    /// AMF input path for this phase, `game_priority` = `Some(bool)` overrides GPU priority; both
+    /// `None` = baseline (what the user's settings say). Either override rebuilds the capture+encoder.
+    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool> },
+    Stop,
+    Cancel,
+}
+
+/// Parses the fields of a `{"cmd":"bench",...}` object.
+pub fn parse_cmd(v: &Value) -> Result<BenchCmd, String> {
+    let action = v.get("action").and_then(Value::as_str).ok_or("field `action` missing")?;
+    match action {
+        "start" => Ok(BenchCmd::Start),
+        "stop" => Ok(BenchCmd::Stop),
+        "cancel" => Ok(BenchCmd::Cancel),
+        "phase" => {
+            let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.')).take(40).collect::<String>();
+            let name = clean(v.get("name").and_then(Value::as_str).ok_or("field `name` missing")?);
+            if name.is_empty() {
+                return Err("phase name is empty".into());
+            }
+            let variant = clean(v.get("variant").and_then(Value::as_str).unwrap_or("A"));
+            let amf_input = match v.get("amf_input").and_then(Value::as_str) {
+                None | Some("") | Some("default") => None,
+                Some(s) if s.eq_ignore_ascii_case("nv12") => Some("nv12".to_string()),
+                Some(s) if s.eq_ignore_ascii_case("bgra") => Some("bgra".to_string()),
+                Some(o) => return Err(format!("amf_input must be nv12|bgra, got `{o}`")),
+            };
+            let game_priority = v.get("game_priority").and_then(Value::as_bool);
+            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority })
+        }
+        o => Err(format!("unknown bench action `{o}`")),
+    }
+}
+
+// ------------------------------------------------------------------ process-wide switches
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 0 = no override, 1 = force NV12, 2 = force BGRA (read by the AMF encoder at creation).
+static AMF_INPUT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// 0 = no override, 1 = force on, 2 = force off.
+static GAME_PRIORITY_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static REBUILD: AtomicBool = AtomicBool::new(false);
+static ANDROID_SENT: AtomicU64 = AtomicU64::new(0);
+
+type Outbox = Vec<(u8, u8, u16)>;
+static OUTBOX: Mutex<Outbox> = Mutex::new(Vec::new());
+static NOTES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static RUN: Mutex<Option<Run>> = Mutex::new(None);
+static ANDROID_JSON: Mutex<Option<String>> = Mutex::new(None);
+static LAN_COUNTERS: Mutex<Option<Arc<rv_session::udp::UdpCounters>>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// `Some(true)` = force the BGRA AMF input path, `Some(false)` = force NV12, `None` = env / default.
+pub fn amf_input_override() -> Option<bool> {
+    match AMF_INPUT_OVERRIDE.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// `Some(on)` while a phase overrides `game_priority`; `None` = user setting.
+pub fn game_priority_override() -> Option<bool> {
+    match GAME_PRIORITY_OVERRIDE.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// The capture + encoder must be rebuilt (an A/B override changed). Consumed by the video thread.
+pub fn take_rebuild() -> bool {
+    REBUILD.swap(false, Ordering::SeqCst)
+}
+
+/// Android commands queued for the session loop (`(action, phase, secs)`).
+pub fn take_outbox() -> Outbox {
+    std::mem::take(&mut *lock(&OUTBOX))
+}
+
+/// The session loop delivered the queued command to `n` established clients.
+pub fn delivered(n: usize) {
+    if n > 0 {
+        ANDROID_SENT.fetch_add(n as u64, Ordering::SeqCst);
+    }
+}
+
+/// Static facts worth putting in a report (AMF read-back, DSCP, USB speed, encoder ...). Cheap,
+/// always recorded (a handful of calls per encoder / link creation).
+pub fn note(key: &str, value: impl Into<String>) {
+    lock(&NOTES).insert(key.to_string(), value.into());
+}
+
+pub fn register_lan_counters(c: Arc<rv_session::udp::UdpCounters>) {
+    *lock(&LAN_COUNTERS) = Some(c);
+}
+
+/// The Android client's result file arrived (`LogChunk` name [`ANDROID_REPORT_NAME`]).
+pub fn set_android_json(data: &[u8]) {
+    *lock(&ANDROID_JSON) = Some(String::from_utf8_lossy(data).into_owned());
+}
+
+fn reset_overrides() {
+    AMF_INPUT_OVERRIDE.store(0, Ordering::SeqCst);
+    GAME_PRIORITY_OVERRIDE.store(0, Ordering::SeqCst);
+}
+
+// ------------------------------------------------------------------ statistics (pure)
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Dist {
+    pub n: usize,
+    pub mean: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+/// Nearest-rank percentile of an ascending slice.
+pub fn percentile(sorted: &[f32], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
+    f64::from(sorted[rank.clamp(1, sorted.len()) - 1])
+}
+
+pub fn dist(v: &[f32]) -> Dist {
+    if v.is_empty() {
+        return Dist::default();
+    }
+    let mut s: Vec<f32> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    if s.is_empty() {
+        return Dist::default();
+    }
+    s.sort_by(|a, b| a.total_cmp(b));
+    let mean = s.iter().map(|&x| f64::from(x)).sum::<f64>() / s.len() as f64;
+    Dist { n: s.len(), mean, p50: percentile(&s, 50.0), p95: percentile(&s, 95.0), p99: percentile(&s, 99.0), max: f64::from(*s.last().unwrap()) }
+}
+
+fn r2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+pub fn dist_json(d: &Dist) -> Value {
+    json!({"n": d.n, "mean": r2(d.mean), "p50": r2(d.p50), "p95": r2(d.p95), "p99": r2(d.p99), "max": r2(d.max)})
+}
+
+/// Frame pacing of the frames actually sent: gaps above 500 ms (static screen) are excluded, like
+/// `frame_stats.rs`. Returns (fps_avg, fps_low1 (1 % low), mean_ms, std_ms, var_ms2).
+pub fn frame_summary(intervals_ms: &[f32]) -> (f64, f64, f64, f64, f64) {
+    let mut a: Vec<f64> = intervals_ms.iter().map(|&x| f64::from(x)).filter(|&d| d > 0.0 && d <= 500.0).collect();
+    if a.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    let n = a.len() as f64;
+    let mean = a.iter().sum::<f64>() / n;
+    let var = a.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / n;
+    a.sort_by(|x, y| y.total_cmp(x));
+    let k = a.len().div_ceil(100).max(1);
+    let worst = a[..k].iter().sum::<f64>() / k as f64;
+    (1000.0 / mean, if worst > 0.0 { 1000.0 / worst } else { 0.0 }, mean, var.sqrt(), var)
+}
+
+/// Approximate percentile (upper bucket edge, microseconds) of a cumulative histogram delta.
+pub fn hist_percentile_us(delta: &[u64], edges_us: &[u64], p: f64) -> f64 {
+    let total: u64 = delta.iter().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let target = ((p / 100.0) * total as f64).ceil() as u64;
+    let mut acc = 0;
+    for (i, c) in delta.iter().enumerate() {
+        acc += c;
+        if acc >= target {
+            return edges_us.get(i).copied().unwrap_or_else(|| edges_us.last().copied().unwrap_or(0) * 2) as f64;
+        }
+    }
+    0.0
+}
+
+// ------------------------------------------------------------------ recorder
+
+/// Cumulative per-link counters published about once per second by the session loop.
+#[derive(Debug, Clone)]
+pub struct LinkTick {
+    pub at: Instant,
+    pub link: &'static str,
+    pub rtt_us: Option<u32>,
+    pub loss_permille: u16,
+    pub decode_us: Option<u32>,
+    pub fec_floor: f32,
+    pub rate_pct: u32,
+    pub dg_out: u64,
+    pub bytes_out: u64,
+    pub dg_in: u64,
+    /// USB only (`LinkStats`).
+    pub usb: Option<UsbTick>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsbTick {
+    pub speed: &'static str,
+    pub max_packet_out: u16,
+    pub raw_out_bytes: u64,
+    pub raw_in_bytes: u64,
+    pub write_errors: u64,
+    pub write_lat: Vec<u64>,
+    pub write_us_total: u64,
+    pub write_us_max: u64,
+}
+
+#[derive(Default)]
+struct LinkAcc {
+    first: Option<LinkTick>,
+    last: Option<LinkTick>,
+    rtt_ms: Vec<f32>,
+    loss_permille: Vec<f32>,
+    decode_ms: Vec<f32>,
+    rate_pct: Vec<f32>,
+    fec_floor: Vec<f32>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct UdpSnap {
+    sent: u64,
+    would_block: u64,
+    errors: u64,
+}
+
+struct Phase {
+    name: String,
+    variant: String,
+    overrides: String,
+    start: Instant,
+    end: Option<Instant>,
+    capture_ms: Vec<f32>,
+    convert_ms: Vec<f32>,
+    encode_ms: Vec<f32>,
+    delta_bytes: Vec<f32>,
+    idr_bytes: Vec<f32>,
+    total_bytes: u64,
+    frames_encoded: u32,
+    nv12_frames: u32,
+    copy_frames: u32,
+    queue_drops: u32,
+    send_failures: u32,
+    sent_frames: u32,
+    intervals_ms: Vec<f32>,
+    last_sent: Option<Instant>,
+    sys_n: u32,
+    cpu_proc: Vec<f32>,
+    cpu_sys: Vec<f32>,
+    ram_used_mb: Vec<f32>,
+    proc_ws_mb: Vec<f32>,
+    gpu_total: BTreeMap<String, (f64, f64)>,
+    gpu_own: BTreeMap<String, (f64, f64)>,
+    vram: Vec<crate::bench_sys::VramInfo>,
+    links: BTreeMap<&'static str, LinkAcc>,
+    udp_first: Option<UdpSnap>,
+    udp_last: Option<UdpSnap>,
+    notes: BTreeMap<String, String>,
+}
+
+impl Phase {
+    fn new(name: &str, variant: &str, overrides: String, now: Instant, baseline: &BTreeMap<&'static str, LinkTick>) -> Self {
+        let mut links: BTreeMap<&'static str, LinkAcc> = BTreeMap::new();
+        for (k, t) in baseline {
+            links.entry(k).or_default().first = Some(t.clone());
+        }
+        let udp = udp_snap();
+        Self {
+            name: name.into(),
+            variant: variant.into(),
+            overrides,
+            start: now,
+            end: None,
+            capture_ms: Vec::new(),
+            convert_ms: Vec::new(),
+            encode_ms: Vec::new(),
+            delta_bytes: Vec::new(),
+            idr_bytes: Vec::new(),
+            total_bytes: 0,
+            frames_encoded: 0,
+            nv12_frames: 0,
+            copy_frames: 0,
+            queue_drops: 0,
+            send_failures: 0,
+            sent_frames: 0,
+            intervals_ms: Vec::new(),
+            last_sent: None,
+            sys_n: 0,
+            cpu_proc: Vec::new(),
+            cpu_sys: Vec::new(),
+            ram_used_mb: Vec::new(),
+            proc_ws_mb: Vec::new(),
+            gpu_total: BTreeMap::new(),
+            gpu_own: BTreeMap::new(),
+            vram: Vec::new(),
+            links,
+            udp_first: udp,
+            udp_last: udp,
+            notes: BTreeMap::new(),
+        }
+    }
+
+    fn secs(&self) -> f64 {
+        self.end.unwrap_or_else(Instant::now).saturating_duration_since(self.start).as_secs_f64()
+    }
+}
+
+struct Run {
+    id: String,
+    started_wall: String,
+    started: Instant,
+    rect: [i32; 4],
+    phases: Vec<Phase>,
+    last_ticks: BTreeMap<&'static str, LinkTick>,
+    timer: Option<crate::bench_sys::TimerRes>,
+    timer_before: Option<crate::bench_sys::TimerRes>,
+    android_expected: bool,
+}
+
+fn udp_snap() -> Option<UdpSnap> {
+    lock(&LAN_COUNTERS).as_ref().map(|c| UdpSnap {
+        sent: c.sent.load(Ordering::Relaxed),
+        would_block: c.would_block.load(Ordering::Relaxed),
+        errors: c.errors.load(Ordering::Relaxed),
+    })
+}
+
+fn push_capped(v: &mut Vec<f32>, x: f32) {
+    if v.len() < MAX_SAMPLES {
+        v.push(x);
+    }
+}
+
+fn with_phase(f: impl FnOnce(&mut Phase)) {
+    if !active() {
+        return;
+    }
+    if let Some(run) = lock(&RUN).as_mut() {
+        if let Some(p) = run.phases.last_mut().filter(|p| p.end.is_none()) {
+            f(p);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ hooks (called from the pipeline)
+
+/// Capture thread: CPU time spent after a frame was acquired (copy / release) and, on the VideoProcessor
+/// path, the time to submit the BGRA->NV12 conversion. `nv12` = the frame left capture as NV12.
+pub fn on_capture(capture_ms: f64, convert_ms: Option<f64>, nv12: bool) {
+    with_phase(|p| {
+        push_capped(&mut p.capture_ms, capture_ms as f32);
+        if let Some(c) = convert_ms {
+            push_capped(&mut p.convert_ms, c as f32);
+        }
+        if nv12 {
+            p.nv12_frames += 1;
+        } else {
+            p.copy_frames += 1;
+        }
+    });
+}
+
+/// Video thread: one `encode()` call that produced `bytes` (0 = no output yet).
+pub fn on_encode(encode_ms: f64, bytes: usize, key: bool) {
+    with_phase(|p| {
+        push_capped(&mut p.encode_ms, encode_ms as f32);
+        if bytes > 0 {
+            p.frames_encoded += 1;
+            p.total_bytes += bytes as u64;
+            push_capped(if key { &mut p.idr_bytes } else { &mut p.delta_bytes }, bytes as f32);
+        }
+    });
+}
+
+/// Video thread: the frame could not be queued towards the session loop.
+pub fn on_queue_drop() {
+    with_phase(|p| p.queue_drops += 1);
+}
+
+/// Session loop: a frame was handed to at least one client / the send failed.
+pub fn on_frame_sent(ok: bool) {
+    with_phase(|p| {
+        if !ok {
+            p.send_failures += 1;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = p.last_sent {
+            push_capped(&mut p.intervals_ms, now.saturating_duration_since(prev).as_secs_f64() as f32 * 1000.0);
+        }
+        p.last_sent = Some(now);
+        p.sent_frames += 1;
+    });
+}
+
+/// Session loop, about once per second per established link.
+pub fn link_tick(t: LinkTick) {
+    if !active() {
+        return;
+    }
+    if let Some(run) = lock(&RUN).as_mut() {
+        run.last_ticks.insert(t.link, t.clone());
+        if let Some(p) = run.phases.last_mut().filter(|p| p.end.is_none()) {
+            let a = p.links.entry(t.link).or_default();
+            if a.first.is_none() {
+                a.first = Some(t.clone());
+            }
+            if let Some(r) = t.rtt_us {
+                push_capped(&mut a.rtt_ms, r as f32 / 1000.0);
+            }
+            if let Some(d) = t.decode_us {
+                push_capped(&mut a.decode_ms, d as f32 / 1000.0);
+            }
+            push_capped(&mut a.loss_permille, f32::from(t.loss_permille));
+            push_capped(&mut a.rate_pct, t.rate_pct as f32);
+            push_capped(&mut a.fec_floor, t.fec_floor);
+            a.last = Some(t);
+            p.udp_last = udp_snap();
+        }
+    }
+}
+
+fn add_sys(p: &mut Phase, s: &SysSample) {
+    p.sys_n += 1;
+    push_capped(&mut p.cpu_proc, s.proc_cpu_pct as f32);
+    push_capped(&mut p.cpu_sys, s.sys_cpu_pct as f32);
+    push_capped(&mut p.ram_used_mb, s.ram_used_mb as f32);
+    push_capped(&mut p.proc_ws_mb, s.proc_ws_mb as f32);
+    for (src, dst) in [(&s.gpu_total, &mut p.gpu_total), (&s.gpu_own, &mut p.gpu_own)] {
+        for (k, v) in src {
+            let e = dst.entry(k.clone()).or_insert((0.0, 0.0));
+            e.0 += v;
+            e.1 = e.1.max(*v);
+        }
+    }
+    if !s.vram.is_empty() {
+        p.vram = s.vram.clone();
+    }
+}
+
+// ------------------------------------------------------------------ report (pure)
+
+fn series_json(v: &[f32]) -> Value {
+    let d = dist(v);
+    json!({"mean": r2(d.mean), "max": r2(d.max), "p95": r2(d.p95)})
+}
+
+fn gpu_json(m: &BTreeMap<String, (f64, f64)>, n: u32) -> Value {
+    let n = f64::from(n.max(1));
+    let mut o = serde_json::Map::new();
+    for (k, (sum, max)) in m {
+        o.insert(k.clone(), json!({"mean": r2(sum / n), "max": r2(*max)}));
+    }
+    Value::Object(o)
+}
+
+fn link_json(a: &LinkAcc) -> Value {
+    let (Some(f), Some(l)) = (&a.first, &a.last) else { return Value::Null };
+    let secs = l.at.saturating_duration_since(f.at).as_secs_f64().max(0.001);
+    let mut o = json!({
+        "secs": r2(secs),
+        "rtt_ms": dist_json(&dist(&a.rtt_ms)),
+        "decode_ms_client": dist_json(&dist(&a.decode_ms)),
+        "loss_permille": series_json(&a.loss_permille),
+        "aimd_rate_pct": series_json(&a.rate_pct),
+        "fec_floor": series_json(&a.fec_floor),
+        "packets_per_s": r2(l.dg_out.saturating_sub(f.dg_out) as f64 / secs),
+        "mbps_out": r2(l.bytes_out.saturating_sub(f.bytes_out) as f64 * 8.0 / 1e6 / secs),
+    });
+    if let (Some(fu), Some(lu)) = (&f.usb, &l.usb) {
+        let delta: Vec<u64> = lu.write_lat.iter().zip(fu.write_lat.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
+        let n: u64 = delta.iter().sum();
+        let edges = &rv_usb_link::WRITE_LAT_EDGES_US;
+        o["usb"] = json!({
+            "link_speed": lu.speed,
+            "bulk_out_max_packet": lu.max_packet_out,
+            "throughput_mbps": r2(lu.raw_out_bytes.saturating_sub(fu.raw_out_bytes) as f64 * 8.0 / 1e6 / secs),
+            "in_mbps": r2(lu.raw_in_bytes.saturating_sub(fu.raw_in_bytes) as f64 * 8.0 / 1e6 / secs),
+            "writes": n,
+            "write_ms_mean": r2(if n > 0 { lu.write_us_total.saturating_sub(fu.write_us_total) as f64 / n as f64 / 1000.0 } else { 0.0 }),
+            "write_ms_p50": r2(hist_percentile_us(&delta, edges, 50.0) / 1000.0),
+            "write_ms_p95": r2(hist_percentile_us(&delta, edges, 95.0) / 1000.0),
+            "write_ms_p99": r2(hist_percentile_us(&delta, edges, 99.0) / 1000.0),
+            "write_ms_max_since_link_open": r2(lu.write_us_max as f64 / 1000.0),
+            "write_errors": lu.write_errors.saturating_sub(fu.write_errors),
+        });
+    }
+    o
+}
+
+fn phase_json(p: &Phase) -> Value {
+    let secs = p.secs().max(0.001);
+    let (fps_avg, low1, mean, std, var) = frame_summary(&p.intervals_ms);
+    let path = match (p.nv12_frames, p.copy_frames) {
+        (0, 0) => "none",
+        (_, 0) => "VideoProcessor NV12",
+        (0, _) => "BGRA copy",
+        _ => "mixed",
+    };
+    let all_frames: Vec<f32> = p.delta_bytes.iter().chain(p.idr_bytes.iter()).copied().collect();
+    let kb = |v: &[f32]| -> Vec<f32> { v.iter().map(|b| b / 1024.0).collect() };
+    let mut links = serde_json::Map::new();
+    for (k, a) in &p.links {
+        links.insert((*k).to_string(), link_json(a));
+    }
+    let lan_udp = match (p.udp_first, p.udp_last) {
+        (Some(f), Some(l)) => json!({
+            "sent": l.sent.saturating_sub(f.sent),
+            "send_would_block": l.would_block.saturating_sub(f.would_block),
+            "send_errors": l.errors.saturating_sub(f.errors),
+        }),
+        _ => Value::Null,
+    };
+    json!({
+        "name": p.name, "variant": p.variant, "overrides": p.overrides, "secs": r2(secs),
+        "capture": {
+            "path": path, "nv12_frames": p.nv12_frames, "copy_frames": p.copy_frames,
+            "capture_ms": dist_json(&dist(&p.capture_ms)),
+            "convert_ms": dist_json(&dist(&p.convert_ms)),
+        },
+        "encode": {
+            "encode_ms": dist_json(&dist(&p.encode_ms)),
+            "frames": p.frames_encoded,
+            "bitrate_kbps": r2(p.total_bytes as f64 * 8.0 / 1000.0 / secs),
+            "frame_kb": dist_json(&dist(&kb(&all_frames))),
+            "delta_kb": dist_json(&dist(&kb(&p.delta_bytes))),
+            "idr_count": p.idr_bytes.len(),
+            "idr_kb": dist_json(&dist(&kb(&p.idr_bytes))),
+        },
+        "send": {
+            "fps_sent": r2(f64::from(p.sent_frames) / secs),
+            "fps_avg": r2(fps_avg), "fps_low1": r2(low1),
+            "frame_ms_mean": r2(mean), "frame_ms_std": r2(std), "frame_ms_var": r2(var),
+            "queue_drops": p.queue_drops, "send_failures": p.send_failures,
+            "drop_pct": r2(100.0 * f64::from(p.queue_drops + p.send_failures) / f64::from((p.frames_encoded + p.queue_drops).max(1))),
+        },
+        "system": {
+            "samples": p.sys_n,
+            "cpu_process_pct": series_json(&p.cpu_proc),
+            "cpu_system_pct": series_json(&p.cpu_sys),
+            "ram_used_mb": series_json(&p.ram_used_mb),
+            "process_working_set_mb": series_json(&p.proc_ws_mb),
+            "vram": p.vram.iter().map(|v| json!({"adapter": v.name, "used_mb": r2(v.used_mb), "budget_mb": r2(v.budget_mb)})).collect::<Vec<_>>(),
+            "gpu_engine_total": gpu_json(&p.gpu_total, p.sys_n),
+            "gpu_engine_own": gpu_json(&p.gpu_own, p.sys_n),
+        },
+        "links": Value::Object(links),
+        "lan_udp": lan_udp,
+        "notes": p.notes,
+    })
+}
+
+fn timer_json(t: &Option<crate::bench_sys::TimerRes>) -> Value {
+    t.map_or(Value::Null, |t| json!({"current_ms": r2(t.cur_ms), "finest_ms": r2(t.max_ms), "coarsest_ms": r2(t.min_ms)}))
+}
+
+fn build_report(run: &Run, android: Option<Value>, cancelled: bool) -> Value {
+    let phases: Vec<Value> = run.phases.iter().map(phase_json).collect();
+    let mut rep = json!({
+        "version": 1,
+        "id": run.id,
+        "started": run.started_wall,
+        "duration_s": r2(run.started.elapsed().as_secs_f64()),
+        "cancelled": cancelled,
+        "host": {
+            "build": crate::sysinfo::GIT_SHA,
+            "version": crate::sysinfo::VERSION,
+            "os": crate::sysinfo::os_version(),
+            "logical_cpus": crate::bench_sys::cpu_cores(),
+            "capture_rect": run.rect,
+            "timer_resolution_in_effect": timer_json(&run.timer),
+            "timer_resolution_at_start": timer_json(&run.timer_before),
+            "game_priority_setting": crate::winperf::game_priority(),
+        },
+        "static": *lock(&NOTES),
+        "phases": phases,
+        "android": android.clone().unwrap_or(Value::Null),
+    });
+    rep["hints"] = Value::Array(hints(&rep).iter().map(|h| json!({"level": h.level, "item": h.item, "text": h.text})).collect());
+    rep
+}
+
+// ------------------------------------------------------------------ hints (pure)
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hint {
+    /// `ok`, `info` or `warn`.
+    pub level: &'static str,
+    /// The open decision it maps to (`OPT-01`, ...) or `-`.
+    pub item: &'static str,
+    pub text: String,
+}
+
+fn num(v: &Value, path: &[&str]) -> Option<f64> {
+    let mut c = v;
+    for k in path {
+        c = c.get(*k)?;
+    }
+    c.as_f64()
+}
+
+fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut c = v;
+    for k in path {
+        c = c.get(*k)?;
+    }
+    c.as_str()
+}
+
+/// Maps measured numbers to the open (c) decisions of `docs/handoff/05-DANH-GIA-DEEP-RESEARCH.md`.
+pub fn hints(rep: &Value) -> Vec<Hint> {
+    let mut out: Vec<Hint> = Vec::new();
+    let mut add = |level: &'static str, item: &'static str, text: String| out.push(Hint { level, item, text });
+    let phases: Vec<&Value> = rep.get("phases").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+    let motion: Vec<&Value> = phases.iter().copied().filter(|p| s(p, &["name"]).is_some_and(|n| n != "static") && s(p, &["variant"]).unwrap_or("A") == "A").collect();
+    if phases.is_empty() {
+        add("warn", "-", "Không có phase nào được ghi (stream không chạy?).".into());
+        return out;
+    }
+    let max_of = |ps: &[&Value], path: &[&str]| ps.iter().filter_map(|p| num(p, path)).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x))));
+
+    // ---- USB link (OPT-05 / OPT-05b)
+    let usb_speed = phases.iter().find_map(|p| s(p, &["links", "usb", "usb", "link_speed"]));
+    if let Some(speed) = usb_speed {
+        if matches!(speed, "high" | "full" | "low") {
+            add("warn", "OPT-05", format!("USB link speed={speed} (chỉ USB 2.0) -> nên đổi cáp/cổng USB 3 (SuperSpeed) TRƯỚC khi nghĩ đến nusb/WinUSB async."));
+        } else {
+            add("ok", "OPT-05", format!("USB link speed={speed}: đường truyền không phải nút thắt. "));
+        }
+        if let Some(p95) = max_of(&motion, &["links", "usb", "usb", "write_ms_p95"]) {
+            if p95 > 4.0 {
+                add("warn", "OPT-05", format!("Độ trễ ghi USB bulk p95={p95:.1} ms (>4 ms) -> hàng đợi ghi có thể là nút thắt; cân nhắc nusb/overlapped."));
+            } else {
+                add("ok", "OPT-05", format!("Độ trễ ghi USB bulk p95={p95:.1} ms: tốt, chưa cần đổi thư viện USB."));
+            }
+        }
+    }
+
+    // ---- GPU engines (OPT-01 / OPT-11 / OPT-12 / OPT-16)
+    if let Some(vp) = max_of(&motion, &["system", "gpu_engine_own", "VideoProcessing", "mean"]) {
+        let vp3 = max_of(&motion, &["system", "gpu_engine_total", "VideoProcessing", "mean"]).unwrap_or(vp);
+        if vp >= 15.0 {
+            add("warn", "OPT-01", format!("Engine VideoProcessing của RemoteView trung bình {vp:.0}% (tổng {vp3:.0}%) -> cân nhắc OPT-01 (AMF nhận thẳng BGRA) nhưng PHẢI kiểm tra màu (thang xám 0-255) trước."));
+        } else if vp >= 5.0 {
+            add("info", "OPT-01", format!("VideoProcessing của RemoteView {vp:.0}% (vừa phải): OPT-01 chỉ đáng thử nếu game bị thiếu GPU; so với pha A/B BGRA bên dưới."));
+        } else {
+            add("ok", "OPT-01", format!("VideoProcessing chỉ {vp:.1}%: lợi ích OPT-01/OPT-11 rất nhỏ, không cần mạo hiểm màu."));
+        }
+    } else if phases.iter().any(|p| num(p, &["system", "samples"]).unwrap_or(0.0) > 0.0) {
+        add("info", "OPT-01", "Không đọc được bộ đếm GPU Engine (PDH) - bật bộ đếm hiệu năng GPU hoặc cập nhật driver.".into());
+    }
+    if let Some(d3) = max_of(&motion, &["system", "gpu_engine_total", "3D", "mean"]) {
+        if d3 >= 90.0 {
+            add("warn", "OPT-14", format!("Engine 3D tổng {d3:.0}% (GPU đầy tải): capture/convert có thể bị đói; xem game_priority."));
+        }
+    }
+    if let Some(cp) = max_of(&motion, &["system", "gpu_engine_own", "Copy", "mean"]) {
+        if cp >= 10.0 {
+            add("info", "OPT-16", format!("Engine Copy của RemoteView {cp:.0}%: có sao chép thừa; GPUView mới chứng minh được OPT-16."));
+        }
+    }
+    for p in &phases {
+        if let Some(v) = p.get("system").and_then(|s| s.get("vram")).and_then(Value::as_array) {
+            for a in v {
+                if let (Some(u), Some(b)) = (num(a, &["used_mb"]), num(a, &["budget_mb"])) {
+                    if b > 0.0 && u / b > 0.9 {
+                        add("warn", "-", format!("VRAM {} dùng {u:.0}/{b:.0} MB (>90%) -> game có thể bị tràn VRAM.", s(a, &["adapter"]).unwrap_or("?")));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- capture path / encode time
+    if let Some(p) = phases.iter().find(|p| s(p, &["capture", "path"]) == Some("BGRA copy") && s(p, &["variant"]).unwrap_or("A") == "A") {
+        add("info", "OPT-01", format!("Phase `{}` chạy đường BGRA copy (không phải VideoProcessor NV12).", s(p, &["name"]).unwrap_or("?")));
+    }
+    let fps_target = num(rep, &["static", "stream.fps"]).or_else(|| num(rep, &["static", "stream_fps"])).unwrap_or(60.0).max(1.0);
+    if let Some(p99) = max_of(&motion, &["encode", "encode_ms", "p99"]) {
+        let budget = 1000.0 / fps_target;
+        if p99 > budget * 0.8 {
+            add("warn", "-", format!("Encode p99={p99:.1} ms > 80% ngân sách khung ({budget:.1} ms): encoder là nút thắt."));
+        } else {
+            add("ok", "-", format!("Encode p99={p99:.1} ms (ngân sách {budget:.1} ms): ổn."));
+        }
+    }
+    if let Some(dp) = max_of(&motion, &["send", "drop_pct"]) {
+        if dp > 1.0 {
+            add("warn", "-", format!("Rớt {dp:.1}% khung (hàng đợi/gửi lỗi) trong pha chuyển động."));
+        }
+    }
+    if let (Some(low1), Some(avg)) = (max_of(&motion, &["send", "fps_low1"]), max_of(&motion, &["send", "fps_avg"])) {
+        if avg > 0.0 && low1 < avg * 0.6 {
+            add("warn", "-", format!("1% low {low1:.0} fps << trung bình {avg:.0} fps: giật cục bộ (xem frame_ms_std)."));
+        }
+    }
+    if let Some(cpu) = motion.iter().filter_map(|p| num(p, &["system", "cpu_process_pct", "mean"])).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x)))) {
+        if cpu > 25.0 {
+            add("warn", "OPT-09", format!("CPU của RemoteView {cpu:.0}% tổng máy (>25%): xem lại mã hoá/AEAD/FEC."));
+        }
+    }
+
+    // ---- LAN (OPT-03b / OPT-06 / OPT-07)
+    let lan: Vec<&Value> = phases.iter().copied().filter(|p| p.get("links").and_then(|l| l.get("lan")).is_some_and(|x| !x.is_null())).collect();
+    if !lan.is_empty() {
+        if let Some(loss) = max_of(&lan, &["links", "lan", "loss_permille", "mean"]) {
+            if loss > 10.0 {
+                add("warn", "OPT-07", format!("Mất gói Wi-Fi trung bình {:.1}% (>1%): FEC/NACK/phản hồi nhanh hơn đáng cân nhắc (OPT-07).", loss / 10.0));
+            } else {
+                add("ok", "OPT-07", format!("Mất gói Wi-Fi {:.2}%: FEC hiện tại đủ.", loss / 10.0));
+            }
+        }
+        if let Some(rtt) = max_of(&lan, &["links", "lan", "rtt_ms", "p95"]) {
+            if rtt > 20.0 {
+                add("warn", "OPT-03b", format!("RTT Wi-Fi p95={rtt:.1} ms (>20 ms): jitter cao; thử A/B DSCP (OPT-03b) + kiểm tra WMM/AP."));
+            } else {
+                add("ok", "OPT-03b", format!("RTT Wi-Fi p95={rtt:.1} ms: tốt; DSCP khác EF khó cải thiện thêm."));
+            }
+        }
+        if let Some(rate) = lan.iter().filter_map(|p| num(p, &["links", "lan", "aimd_rate_pct", "mean"])).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.min(x)))) {
+            if rate < 90.0 {
+                add("warn", "-", format!("AIMD hạ bitrate xuống trung bình {rate:.0}% của mức chọn: đường Wi-Fi không chịu nổi bitrate đặt."));
+            }
+        }
+        if let Some(pps) = max_of(&lan, &["links", "lan", "packets_per_s"]) {
+            add("info", "OPT-06", format!("Wi-Fi gửi tối đa {pps:.0} gói/s (payload 1150 B): nếu CPU thấp, tăng payload/USO (OPT-06) lợi ích nhỏ."));
+        }
+        let errs: f64 = lan.iter().filter_map(|p| num(p, &["lan_udp", "send_errors"])).sum();
+        let wb: f64 = lan.iter().filter_map(|p| num(p, &["lan_udp", "send_would_block"])).sum();
+        if errs > 0.0 {
+            add("warn", "OPT-06", format!("Lỗi gửi socket UDP: {errs:.0} (mạng/kích thước gói)."));
+        }
+        if wb > 0.0 {
+            add("warn", "OPT-06", format!("Socket UDP đầy (WouldBlock) {wb:.0} lần: gói bị bỏ ở host; tăng SO_SNDBUF hoặc giảm burst."));
+        }
+    }
+    match s(rep, &["static", "lan.dscp"]) {
+        Some(d) if d.contains("set=false") => add("info", "OPT-03b", format!("DSCP: {d} - Windows không áp dụng IP_TOS nếu không có chính sách QoS; kết luận cần Wireshark.")),
+        Some(d) => add("info", "OPT-03b", format!("DSCP: {d} (Windows có thể bỏ qua nếu không có chính sách QoS)")),
+        None => {}
+    }
+
+    // ---- AMF read-back (OPT-02)
+    if let Some(l) = s(rep, &["static", "amf.profile_level"]) {
+        let tier = s(rep, &["static", "amf.tier"]).unwrap_or("?");
+        if l == "186" {
+            add("info", "OPT-02b", format!("AMF tự chọn profile level 6.2 (tier={tier}): cân nhắc chỉ nếu Android decoder bị ảnh hưởng (DPB); đổi level đụng giới hạn bitrate -> rủi ro."));
+        } else {
+            add("ok", "OPT-02b", format!("AMF profile_level={l} tier={tier}: không phải 6.2, bỏ OPT-02b."));
+        }
+    }
+    if let Some(sk) = s(rep, &["static", "amf.rc_skip_frame"]) {
+        if sk != "0" && sk != "?" {
+            add("warn", "OPT-02a", format!("rc_skip_frame={sk}: AMF vẫn có thể bỏ khung!"));
+        } else {
+            add("ok", "OPT-02a", format!("rc_skip_frame={sk}: skip-frame đã tắt thật."));
+        }
+    }
+    if let Some(t) = rep.get("host").and_then(|h| h.get("timer_resolution_in_effect")).and_then(|t| num(t, &["current_ms"])) {
+        if t > 1.6 {
+            add("warn", "-", format!("Độ phân giải timer hiệu lực {t:.2} ms (không phải ~1 ms): pacing 120 Hz sẽ lệch (kiểm tra PowerThrottling/timeBeginPeriod)."));
+        } else {
+            add("ok", "-", format!("Timer resolution hiệu lực {t:.2} ms."));
+        }
+    }
+
+    // ---- A/B (OPT-01 / OPT-14)
+    for b in phases.iter().filter(|p| s(p, &["variant"]).unwrap_or("A") != "A") {
+        let name = s(b, &["name"]).unwrap_or("?");
+        let Some(a) = phases.iter().find(|p| s(p, &["name"]) == Some(name) && s(p, &["variant"]).unwrap_or("A") == "A") else { continue };
+        let ov = s(b, &["overrides"]).unwrap_or("");
+        let d = |path: &[&str]| num(b, path).zip(num(a, path)).map(|(x, y)| x - y);
+        let mut parts = Vec::new();
+        for (label, path) in [
+            ("encode p95 (ms)", &["encode", "encode_ms", "p95"][..]),
+            ("VideoProcessing own %", &["system", "gpu_engine_own", "VideoProcessing", "mean"][..]),
+            ("3D own %", &["system", "gpu_engine_own", "3D", "mean"][..]),
+            ("Copy own %", &["system", "gpu_engine_own", "Copy", "mean"][..]),
+            ("CPU process %", &["system", "cpu_process_pct", "mean"][..]),
+            ("bitrate kbps", &["encode", "bitrate_kbps"][..]),
+            ("fps 1% low", &["send", "fps_low1"][..]),
+        ] {
+            if let Some(x) = d(path) {
+                parts.push(format!("{label} {x:+.2}"));
+            }
+        }
+        let item = if ov.contains("amf_input") { "OPT-01" } else { "OPT-14" };
+        add("info", item, format!("A/B `{name}` [{ov}] so với baseline: {}", if parts.is_empty() { "không có số liệu".into() } else { parts.join(", ") }));
+    }
+
+    // ---- Android
+    if let Some(aps) = rep.get("android").and_then(|a| a.get("phases")).and_then(Value::as_array) {
+        let amot: Vec<&Value> = aps.iter().filter(|p| num(p, &["idx"]).is_some_and(|i| i >= 1.0)).collect();
+        if let Some(d) = amot.iter().filter_map(|p| num(p, &["decode_ms", "p95"])).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x)))) {
+            if d > 8.0 {
+                add("warn", "OPT-04", format!("Decode p95={d:.1} ms trên Android (>8 ms): decoder/tier cần xem lại."));
+            } else {
+                add("ok", "OPT-04", format!("Decode p95={d:.1} ms trên Android: tốt."));
+            }
+        }
+        if let Some(t) = aps.iter().filter_map(|p| num(p, &["thermal", "status"])).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x)))) {
+            if t >= 2.0 {
+                add("warn", "OPT-10", format!("Android thermal status={t:.0} (>= moderate): thiết bị bị throttling trong lúc đo."));
+            }
+        }
+        if let Some(pw) = aps.iter().filter_map(|p| num(p, &["battery", "power_mw_mean"])).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x)))) {
+            if pw > 0.0 {
+                add("info", "OPT-10", format!("Công suất pin Android cao nhất ~{pw:.0} mW (đọc BATTERY_PROPERTY_CURRENT_NOW; nhiễu khi đang sạc): dùng so sánh static vs motion để quyết setPreferPowerEfficiency."));
+            }
+        }
+        if let (Some(st), Some(mo)) = (
+            aps.iter().find(|p| num(p, &["idx"]) == Some(0.0)).and_then(|p| num(p, &["display_hz"])),
+            amot.iter().filter_map(|p| num(p, &["display_hz"])).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x)))),
+        ) {
+            if mo > 0.0 && (st - mo).abs() < 1.0 {
+                add("info", "OPT-13b", format!("Màn hình giữ {st:.0} Hz cả lúc tĩnh lẫn chuyển động (không hạ LTPO khi tĩnh): ARR/bỏ ghim mode có thể tiết kiệm pin."));
+            } else if mo > 0.0 {
+                add("ok", "OPT-13b", format!("Màn hình hạ tần số khi tĩnh ({st:.0} Hz) so với chuyển động ({mo:.0} Hz): LTPO đang làm việc."));
+            }
+        }
+    }
+    if let Some(w) = rep.get("android").and_then(|a| a.get("wifi")).filter(|w| !w.is_null()) {
+        if let Some(ls) = num(w, &["link_mbps"]) {
+            if ls > 0.0 && ls < 400.0 {
+                add("warn", "OPT-06", format!("Wi-Fi link speed Android chỉ {ls:.0} Mbps ({}): thấp cho stream bitrate cao.", s(w, &["standard"]).unwrap_or("?")));
+            }
+        }
+        if let Some(r) = num(w, &["rssi"]) {
+            if r < -65.0 {
+                add("warn", "OPT-03b", format!("RSSI Wi-Fi {r:.0} dBm (yếu < -65): đứng gần AP/dùng 5-6 GHz."));
+            }
+        }
+    }
+    if rep.get("android").is_none_or(Value::is_null) {
+        add("info", "-", "Không nhận được số liệu từ Android (APK cũ chưa hỗ trợ bench, hoặc chưa kết nối).".into());
+    }
+    out
+}
+
+// ------------------------------------------------------------------ markdown
+
+fn f(v: &Value, path: &[&str]) -> String {
+    num(v, path).map_or("-".into(), |x| if x.abs() >= 100.0 { format!("{x:.0}") } else { format!("{x:.2}") })
+}
+
+fn md_table(out: &mut String, header: &[String], rows: &[(String, Vec<String>)]) {
+    out.push_str(&format!("| Chỉ số | {} |\n", header.join(" | ")));
+    out.push_str(&format!("|---|{}|\n", header.iter().map(|_| "---").collect::<Vec<_>>().join("|")));
+    for (label, cells) in rows {
+        out.push_str(&format!("| {label} | {} |\n", cells.join(" | ")));
+    }
+    out.push('\n');
+}
+
+/// Renders the report (JSON from [`build_report`]) as Markdown.
+pub fn to_markdown(rep: &Value) -> String {
+    let mut o = String::new();
+    o.push_str(&format!("# RemoteView benchmark {}\n\n", s(rep, &["id"]).unwrap_or("")));
+    o.push_str(&format!(
+        "- Bắt đầu: {}  |  thời lượng: {} s{}\n- Host: build `{}`, {}, {} CPU logic\n- Timer resolution hiệu lực: {} ms (lúc bắt đầu {} ms)\n\n",
+        s(rep, &["started"]).unwrap_or("?"),
+        f(rep, &["duration_s"]),
+        if rep.get("cancelled").and_then(Value::as_bool) == Some(true) { "  (ĐÃ HUỶ - số liệu một phần)" } else { "" },
+        s(rep, &["host", "build"]).unwrap_or("?"),
+        s(rep, &["host", "os"]).unwrap_or("?"),
+        f(rep, &["host", "logical_cpus"]),
+        f(rep, &["host", "timer_resolution_in_effect", "current_ms"]),
+        f(rep, &["host", "timer_resolution_at_start", "current_ms"]),
+    ));
+    if let Some(h) = rep.get("hints").and_then(Value::as_array) {
+        o.push_str("## Gợi ý quyết định\n\n");
+        for x in h {
+            let tag = match s(x, &["level"]) {
+                Some("warn") => "CẢNH BÁO",
+                Some("ok") => "OK",
+                _ => "INFO",
+            };
+            o.push_str(&format!("- **{tag}** [{}] {}\n", s(x, &["item"]).unwrap_or("-"), s(x, &["text"]).unwrap_or("")));
+        }
+        o.push('\n');
+    }
+    if let Some(st) = rep.get("static").and_then(Value::as_object) {
+        o.push_str("## Cấu hình thực tế (đọc ngược)\n\n");
+        for (k, v) in st {
+            o.push_str(&format!("- `{k}` = {}\n", v.as_str().unwrap_or("")));
+        }
+        o.push('\n');
+    }
+    let phases: Vec<&Value> = rep.get("phases").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+    if !phases.is_empty() {
+        o.push_str("## Host theo phase\n\n");
+        let hdr: Vec<String> = phases.iter().map(|p| format!("{}/{}", s(p, &["name"]).unwrap_or("?"), s(p, &["variant"]).unwrap_or("A"))).collect();
+        let row = |label: &str, path: &[&str]| (label.to_string(), phases.iter().map(|p| f(p, path)).collect::<Vec<_>>());
+        let rows = vec![
+            ("Thời lượng (s)".to_string(), phases.iter().map(|p| f(p, &["secs"])).collect()),
+            ("Đường capture".to_string(), phases.iter().map(|p| s(p, &["capture", "path"]).unwrap_or("-").to_string()).collect()),
+            ("AMF input (đọc ngược)".to_string(), phases.iter().map(|p| s(p, &["notes", "amf.input_path"]).unwrap_or("-").to_string()).collect()),
+            ("Override A/B".to_string(), phases.iter().map(|p| s(p, &["overrides"]).filter(|x| !x.is_empty()).unwrap_or("-").to_string()).collect()),
+            row("Capture CPU ms p50", &["capture", "capture_ms", "p50"]),
+            row("Capture CPU ms p95", &["capture", "capture_ms", "p95"]),
+            row("Convert (submit) ms p50", &["capture", "convert_ms", "p50"]),
+            row("Convert (submit) ms p95", &["capture", "convert_ms", "p95"]),
+            row("Encode ms p50", &["encode", "encode_ms", "p50"]),
+            row("Encode ms p95", &["encode", "encode_ms", "p95"]),
+            row("Encode ms p99", &["encode", "encode_ms", "p99"]),
+            row("Bitrate kbps", &["encode", "bitrate_kbps"]),
+            row("Khung delta KB (mean)", &["encode", "delta_kb", "mean"]),
+            row("Số IDR", &["encode", "idr_count"]),
+            row("IDR KB (p50)", &["encode", "idr_kb", "p50"]),
+            row("IDR KB (max)", &["encode", "idr_kb", "max"]),
+            row("FPS gửi", &["send", "fps_sent"]),
+            row("FPS trung bình", &["send", "fps_avg"]),
+            row("FPS 1% low", &["send", "fps_low1"]),
+            row("Frame ms std", &["send", "frame_ms_std"]),
+            row("Frame ms variance", &["send", "frame_ms_var"]),
+            row("Rớt hàng đợi + lỗi gửi (%)", &["send", "drop_pct"]),
+            row("CPU process % (mean)", &["system", "cpu_process_pct", "mean"]),
+            row("CPU hệ thống % (mean)", &["system", "cpu_system_pct", "mean"]),
+            row("RAM dùng MB", &["system", "ram_used_mb", "mean"]),
+            row("RAM process MB", &["system", "process_working_set_mb", "mean"]),
+        ];
+        md_table(&mut o, &hdr, &rows);
+        // GPU engines: union of engine types.
+        for (title, key) in [("GPU engine - riêng RemoteView (% mean / max)", "gpu_engine_own"), ("GPU engine - tổng toàn máy (% mean / max)", "gpu_engine_total")] {
+            let mut types: Vec<String> = Vec::new();
+            for p in &phases {
+                if let Some(m) = p.get("system").and_then(|s| s.get(key)).and_then(Value::as_object) {
+                    for k in m.keys() {
+                        if !types.contains(k) {
+                            types.push(k.clone());
+                        }
+                    }
+                }
+            }
+            if types.is_empty() {
+                continue;
+            }
+            o.push_str(&format!("### {title}\n\n"));
+            let rows: Vec<(String, Vec<String>)> = types
+                .iter()
+                .map(|t| (t.clone(), phases.iter().map(|p| format!("{} / {}", f(p, &["system", key, t, "mean"]), f(p, &["system", key, t, "max"]))).collect()))
+                .collect();
+            md_table(&mut o, &hdr, &rows);
+        }
+        if let Some(v) = phases.last().and_then(|p| p.get("system")).and_then(|s| s.get("vram")).and_then(Value::as_array) {
+            if !v.is_empty() {
+                o.push_str("### VRAM (DXGI QueryVideoMemoryInfo, phase cuối)\n\n");
+                for a in v {
+                    o.push_str(&format!("- {}: {} / {} MB\n", s(a, &["adapter"]).unwrap_or("?"), f(a, &["used_mb"]), f(a, &["budget_mb"])));
+                }
+                o.push('\n');
+            }
+        }
+        for link in ["usb", "lan"] {
+            if !phases.iter().any(|p| p.get("links").and_then(|l| l.get(link)).is_some_and(|x| !x.is_null())) {
+                continue;
+            }
+            o.push_str(&format!("## Liên kết {}\n\n", link.to_uppercase()));
+            let row = |label: &str, path: &[&str]| (label.to_string(), phases.iter().map(|p| f(p, path)).collect::<Vec<_>>());
+            let mut rows = vec![
+                row("RTT ms p50", &["links", link, "rtt_ms", "p50"]),
+                row("RTT ms p95", &["links", link, "rtt_ms", "p95"]),
+                row("Decode ms (client báo) p95", &["links", link, "decode_ms_client", "p95"]),
+                row("Gói/s", &["links", link, "packets_per_s"]),
+                row("Mbps gửi", &["links", link, "mbps_out"]),
+            ];
+            if link == "usb" {
+                rows.push(("Tốc độ liên kết".into(), phases.iter().map(|p| s(p, &["links", "usb", "usb", "link_speed"]).unwrap_or("-").to_string()).collect()));
+                rows.push(row("bulk OUT wMaxPacketSize", &["links", "usb", "usb", "bulk_out_max_packet"]));
+                rows.push(row("Thông lượng USB Mbps", &["links", "usb", "usb", "throughput_mbps"]));
+                rows.push(row("Ghi bulk ms mean", &["links", "usb", "usb", "write_ms_mean"]));
+                rows.push(row("Ghi bulk ms p50", &["links", "usb", "usb", "write_ms_p50"]));
+                rows.push(row("Ghi bulk ms p95", &["links", "usb", "usb", "write_ms_p95"]));
+                rows.push(row("Ghi bulk ms p99", &["links", "usb", "usb", "write_ms_p99"]));
+                rows.push(row("Lỗi ghi", &["links", "usb", "usb", "write_errors"]));
+            } else {
+                rows.push(row("Mất gói (‰) mean", &["links", "lan", "loss_permille", "mean"]));
+                rows.push(row("AIMD rate % mean", &["links", "lan", "aimd_rate_pct", "mean"]));
+                rows.push(row("FEC floor mean", &["links", "lan", "fec_floor", "mean"]));
+                rows.push(row("Socket gửi lỗi", &["lan_udp", "send_errors"]));
+                rows.push(row("Socket đầy (WouldBlock)", &["lan_udp", "send_would_block"]));
+            }
+            md_table(&mut o, &hdr, &rows);
+        }
+    }
+    if let Some(a) = rep.get("android").filter(|a| !a.is_null()) {
+        o.push_str("## Android\n\n");
+        o.push_str(&format!(
+            "- Thiết bị: {} (SDK {})\n- Decoder: `{}` tier `{}` keys [{}]\n- Màn hình: mode {} , hỗ trợ {} Hz\n- ADPF: {}\n",
+            s(a, &["device", "model"]).unwrap_or("?"),
+            f(a, &["device", "sdk"]),
+            s(a, &["decoder", "name"]).unwrap_or("?"),
+            s(a, &["decoder", "tier"]).unwrap_or("?"),
+            a.get("decoder").and_then(|d| d.get("applied")).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default(),
+            s(a, &["display", "mode"]).unwrap_or("?"),
+            a.get("display").and_then(|d| d.get("supported_hz")).map(|v| v.to_string()).unwrap_or_default(),
+            a.get("adpf").map(|v| v.to_string()).unwrap_or_default(),
+        ));
+        if let Some(w) = a.get("wifi").filter(|w| !w.is_null()) {
+            o.push_str(&format!("- Wi-Fi: link {} Mbps (rx {} / tx {}), RSSI {} dBm, chuẩn {}, {} MHz\n", f(w, &["link_mbps"]), f(w, &["rx_mbps"]), f(w, &["tx_mbps"]), f(w, &["rssi"]), s(w, &["standard"]).unwrap_or("?"), f(w, &["freq_mhz"])));
+        }
+        o.push('\n');
+        if let Some(aps) = a.get("phases").and_then(Value::as_array) {
+            let hdr: Vec<String> = aps.iter().map(|p| format!("#{}", f(p, &["idx"]))).collect();
+            let row = |label: &str, path: &[&str]| (label.to_string(), aps.iter().map(|p| f(p, path)).collect::<Vec<_>>());
+            let rows = vec![
+                row("Thời lượng (s)", &["secs"]),
+                row("Decode ms p50", &["decode_ms", "p50"]),
+                row("Decode ms p95", &["decode_ms", "p95"]),
+                row("Decode ms p99", &["decode_ms", "p99"]),
+                row("Present ms p50", &["present_ms", "p50"]),
+                row("Present ms p95", &["present_ms", "p95"]),
+                row("Present ms p99", &["present_ms", "p99"]),
+                row("Khung trình chiếu", &["presented"]),
+                row("Khung bị bỏ (stale)", &["dropped"]),
+                row("Tần số quét (Hz)", &["display_hz"]),
+                row("Thermal status", &["thermal", "status"]),
+                row("Thermal headroom", &["thermal", "headroom"]),
+                row("Pin dòng TB (mA)", &["battery", "current_ma_mean"]),
+                row("Pin công suất TB (mW)", &["battery", "power_mw_mean"]),
+                row("CPU app %", &["app_cpu_pct"]),
+                row("RTT ms (client)", &["rtt_ms"]),
+                row("Mất gói % (client)", &["loss_pct"]),
+            ];
+            md_table(&mut o, &hdr, &rows);
+        }
+    }
+    o
+}
+
+// ------------------------------------------------------------------ run control
+
+pub fn bench_dir() -> PathBuf {
+    crate::logfile::logs_dir().parent().map(|p| p.join("bench")).unwrap_or_else(|| PathBuf::from("bench"))
+}
+
+/// Newest `count` report files (`bench-*.md` / `.json`) for the "Xuất log" zip, oldest first.
+pub fn recent_reports(dir: &std::path::Path, count: usize) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("bench-") && (n.ends_with(".md") || n.ends_with(".json")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    let skip = v.len().saturating_sub(count * 2);
+    v.split_off(skip)
+}
+
+fn emit(v: Value) {
+    if crate::control::json_mode() {
+        crate::control::emit(&v);
+    }
+}
+
+fn event(state: &str, extra: Value) -> Value {
+    let mut v = json!({"event": "bench", "state": state});
+    if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, x) in e {
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    v
+}
+
+fn queue_android(action: u8, phase: u8, secs: u16) {
+    lock(&OUTBOX).push((action, phase, secs));
+}
+
+fn sampler_thread(id: String) {
+    let _ = std::thread::Builder::new().name("rv-bench-sampler".into()).spawn(move || {
+        let mut s = Sampler::new();
+        let mut next = Instant::now() + Duration::from_millis(1000);
+        loop {
+            while Instant::now() < next {
+                std::thread::sleep(Duration::from_millis(50));
+                if !still_running(&id) {
+                    return;
+                }
+            }
+            next += Duration::from_millis(1000);
+            let sample = s.sample();
+            if let Some(run) = lock(&RUN).as_mut().filter(|r| r.id == id) {
+                if let Some(p) = run.phases.last_mut().filter(|p| p.end.is_none()) {
+                    add_sys(p, &sample);
+                }
+            } else {
+                return;
+            }
+        }
+    });
+}
+
+fn still_running(id: &str) -> bool {
+    active() && lock(&RUN).as_ref().is_some_and(|r| r.id == id)
+}
+
+fn close_phase(run: &mut Run) {
+    if let Some(p) = run.phases.last_mut().filter(|p| p.end.is_none()) {
+        p.end = Some(Instant::now());
+        p.notes = lock(&NOTES).clone();
+        // The last tick of the phase is the baseline of the next one.
+    }
+}
+
+/// Handles one GUI command. `rect` = captured desktop rectangle (for the test-pattern window).
+pub fn handle(cmd: BenchCmd, rect: [i32; 4], link_hint: &str) {
+    match cmd {
+        BenchCmd::Start => start(rect, link_hint),
+        BenchCmd::Phase { name, variant, amf_input, game_priority } => phase(&name, &variant, amf_input.as_deref(), game_priority),
+        BenchCmd::Stop => stop(false),
+        BenchCmd::Cancel => stop(true),
+    }
+}
+
+fn start(rect: [i32; 4], link_hint: &str) {
+    if active() {
+        emit(event("error", json!({"message": "benchmark đang chạy"})));
+        return;
+    }
+    let now = crate::logfile::now();
+    let id = now.file_stamp();
+    *lock(&ANDROID_JSON) = None;
+    ANDROID_SENT.store(0, Ordering::SeqCst);
+    lock(&OUTBOX).clear();
+    let timer = crate::bench_sys::timer_resolution();
+    *lock(&RUN) = Some(Run {
+        id: id.clone(),
+        started_wall: now.line_stamp(),
+        started: Instant::now(),
+        rect,
+        phases: Vec::new(),
+        last_ticks: BTreeMap::new(),
+        timer,
+        timer_before: timer,
+        android_expected: true,
+    });
+    ACTIVE.store(true, Ordering::SeqCst);
+    queue_android(rv_proto::bench_action::START, 0, 0);
+    sampler_thread(id.clone());
+    crate::control::log(crate::control::Level::Info, &format!("bench: bắt đầu {id} (link={link_hint}, rect={rect:?})"));
+    emit(event("started", json!({"id": id, "rect": rect})));
+}
+
+fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>) {
+    if !active() {
+        emit(event("error", json!({"message": "phase: benchmark chưa bắt đầu"})));
+        return;
+    }
+    let mut overrides = Vec::new();
+    let new_amf = match amf_input {
+        Some("bgra") => 2u8,
+        Some("nv12") => 1,
+        _ => 0,
+    };
+    let new_gp = match game_priority {
+        Some(true) => 1u8,
+        Some(false) => 2,
+        None => 0,
+    };
+    if new_amf != 0 {
+        overrides.push(format!("amf_input={}", amf_input.unwrap_or("")));
+    }
+    if let Some(g) = game_priority {
+        overrides.push(format!("game_priority={}", if g { "on" } else { "off" }));
+    }
+    AMF_INPUT_OVERRIDE.store(new_amf, Ordering::SeqCst);
+    GAME_PRIORITY_OVERRIDE.store(new_gp, Ordering::SeqCst);
+    let idx;
+    {
+        let mut g = lock(&RUN);
+        let Some(run) = g.as_mut() else { return };
+        close_phase(run);
+        idx = run.phases.len();
+        let prev_ov = run.phases.last().map(|p| p.overrides.clone()).unwrap_or_default();
+        let ov = overrides.join(",");
+        if prev_ov != ov {
+            REBUILD.store(true, Ordering::SeqCst);
+        }
+        let baseline = run.last_ticks.clone();
+        run.phases.push(Phase::new(name, variant, ov, Instant::now(), &baseline));
+        run.timer = crate::bench_sys::timer_resolution();
+    }
+    queue_android(rv_proto::bench_action::PHASE, idx as u8, 0);
+    crate::control::log(crate::control::Level::Info, &format!("bench: phase #{idx} {name}/{variant} {}", overrides.join(",")));
+    emit(event("phase", json!({"index": idx, "name": name, "variant": variant})));
+}
+
+fn stop(cancel: bool) {
+    if !active() {
+        if cancel {
+            reset_overrides();
+        }
+        return;
+    }
+    let (android_expected, last_idx) = {
+        let mut g = lock(&RUN);
+        let Some(run) = g.as_mut() else { return };
+        close_phase(run);
+        (run.android_expected, run.phases.len().saturating_sub(1))
+    };
+    ACTIVE.store(false, Ordering::SeqCst);
+    let rebuild = AMF_INPUT_OVERRIDE.load(Ordering::SeqCst) != 0 || GAME_PRIORITY_OVERRIDE.load(Ordering::SeqCst) != 0;
+    reset_overrides();
+    if rebuild {
+        REBUILD.store(true, Ordering::SeqCst); // back to the user's settings
+    }
+    queue_android(if cancel { rv_proto::bench_action::CANCEL } else { rv_proto::bench_action::STOP }, last_idx as u8, 0);
+    if cancel {
+        *lock(&RUN) = None;
+        crate::control::log(crate::control::Level::Info, "bench: đã huỷ, trả lại cài đặt người dùng");
+        emit(event("cancelled", json!({})));
+        return;
+    }
+    emit(event("finalizing", json!({})));
+    let _ = std::thread::Builder::new().name("rv-bench-final".into()).spawn(move || {
+        let t0 = Instant::now();
+        // Wait for the Android results only if a client actually received the command.
+        while android_expected && t0.elapsed() < ANDROID_WAIT {
+            if lock(&ANDROID_JSON).is_some() {
+                break;
+            }
+            if ANDROID_SENT.load(Ordering::SeqCst) == 0 && t0.elapsed() > Duration::from_millis(1500) {
+                break; // nobody got it (old client / not connected)
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let android = lock(&ANDROID_JSON).take().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let Some(run) = lock(&RUN).take() else { return };
+        let rep = build_report(&run, android, false);
+        let md = to_markdown(&rep);
+        let (jp, mp) = write_report(&run.id, &rep, &md);
+        crate::control::log(crate::control::Level::Info, &format!("bench: xong, báo cáo {}", mp.display()));
+        emit(event("done", json!({"id": run.id, "json_path": jp.display().to_string(), "md_path": mp.display().to_string(), "report": rep})));
+    });
+}
+
+fn write_report(id: &str, rep: &Value, md: &str) -> (PathBuf, PathBuf) {
+    let dir = bench_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let jp = dir.join(format!("bench-{id}.json"));
+    let mp = dir.join(format!("bench-{id}.md"));
+    let _ = std::fs::write(&jp, serde_json::to_vec_pretty(rep).unwrap_or_default());
+    let _ = std::fs::write(&mp, md.as_bytes());
+    (jp, mp)
+}
+
+/// Worker shutting down: never leave overrides / recording behind.
+pub fn shutdown() {
+    if active() {
+        ACTIVE.store(false, Ordering::SeqCst);
+    }
+    reset_overrides();
+    *lock(&RUN) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentiles_nearest_rank() {
+        let v: Vec<f32> = (1..=100).map(|x| x as f32).collect();
+        let d = dist(&v);
+        assert_eq!(d.n, 100);
+        assert_eq!(d.p50, 50.0);
+        assert_eq!(d.p95, 95.0);
+        assert_eq!(d.p99, 99.0);
+        assert_eq!(d.max, 100.0);
+        assert!((d.mean - 50.5).abs() < 1e-9);
+        assert_eq!(dist(&[]), Dist::default());
+        assert_eq!(dist(&[7.0]).p99, 7.0);
+    }
+
+    #[test]
+    fn frame_summary_excludes_idle_gaps() {
+        let mut v = vec![10.0f32; 99];
+        v.push(40.0);
+        v.push(2000.0); // static screen keepalive gap: ignored
+        let (avg, low1, mean, std, var) = frame_summary(&v);
+        assert!((mean - 10.3).abs() < 1e-6);
+        assert!((avg - 1000.0 / 10.3).abs() < 1e-3);
+        assert!((low1 - 25.0).abs() < 1e-6);
+        assert!(std > 0.0 && (std * std - var).abs() < 1e-9);
+        assert_eq!(frame_summary(&[]), (0.0, 0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn histogram_percentiles() {
+        let edges = [100u64, 200, 300];
+        assert_eq!(hist_percentile_us(&[0, 0, 0, 0], &edges, 95.0), 0.0);
+        assert_eq!(hist_percentile_us(&[90, 10, 0, 0], &edges, 50.0), 100.0);
+        assert_eq!(hist_percentile_us(&[90, 10, 0, 0], &edges, 95.0), 200.0);
+        assert_eq!(hist_percentile_us(&[1, 0, 0, 9], &edges, 99.0), 600.0); // open-ended bucket
+    }
+
+    #[test]
+    fn parses_commands() {
+        let p = |s: &str| parse_cmd(&serde_json::from_str::<Value>(s).unwrap());
+        assert_eq!(p(r#"{"action":"start"}"#), Ok(BenchCmd::Start));
+        assert_eq!(p(r#"{"action":"stop"}"#), Ok(BenchCmd::Stop));
+        assert_eq!(p(r#"{"action":"cancel"}"#), Ok(BenchCmd::Cancel));
+        assert_eq!(
+            p(r#"{"action":"phase","name":"scroll","variant":"B","amf_input":"BGRA","game_priority":false}"#),
+            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false) })
+        );
+        assert_eq!(
+            p(r#"{"action":"phase","name":"static"}"#),
+            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None })
+        );
+        assert!(p(r#"{"action":"phase"}"#).is_err());
+        assert!(p(r#"{"action":"phase","name":"x","amf_input":"rgb"}"#).is_err());
+        assert!(p(r#"{"action":"nope"}"#).is_err());
+    }
+
+    fn sample_report() -> Value {
+        json!({
+            "id": "t", "started": "x", "duration_s": 60.0, "host": {"timer_resolution_in_effect": {"current_ms": 1.0}},
+            "static": {"amf.profile_level": "186", "amf.tier": "0", "amf.rc_skip_frame": "0", "lan.dscp": "EF 0xB8 set=false"},
+            "phases": [
+              {"name":"static","variant":"A","secs":10.0,"system":{"samples":10,"gpu_engine_own":{"VideoProcessing":{"mean":1.0,"max":2.0}}},"links":{}},
+              {"name":"scroll","variant":"A","secs":15.0,"capture":{"path":"VideoProcessor NV12"},
+               "encode":{"encode_ms":{"p99":4.0,"p95":3.0},"bitrate_kbps":30000.0},
+               "send":{"fps_avg":60.0,"fps_low1":55.0,"drop_pct":0.0},
+               "system":{"samples":15,"cpu_process_pct":{"mean":3.0},"gpu_engine_own":{"VideoProcessing":{"mean":22.0,"max":30.0},"3D":{"mean":2.0,"max":3.0}},"gpu_engine_total":{"3D":{"mean":50.0,"max":60.0}}},
+               "links":{"usb":{"usb":{"link_speed":"high","write_ms_p95":6.0}},"lan":{"loss_permille":{"mean":20.0},"rtt_ms":{"p95":30.0},"aimd_rate_pct":{"mean":70.0},"packets_per_s":9000.0}},
+               "lan_udp":{"send_errors":2,"send_would_block":5}},
+              {"name":"scroll","variant":"B","overrides":"amf_input=bgra","secs":15.0,"encode":{"encode_ms":{"p95":2.5},"bitrate_kbps":30500.0},"system":{"gpu_engine_own":{"VideoProcessing":{"mean":0.5}}},"links":{}}
+            ],
+            "android": {"phases":[{"idx":0,"display_hz":60.0,"thermal":{"status":0}},{"idx":1,"display_hz":120.0,"decode_ms":{"p95":9.5},"thermal":{"status":2},"battery":{"power_mw_mean":3500.0}}],
+                        "wifi":{"link_mbps":286.0,"rssi":-70.0,"standard":"wifi5"}}
+        })
+    }
+
+    #[test]
+    fn hints_map_measurements_to_decisions() {
+        let h = hints(&sample_report());
+        let has = |item: &str, level: &str, needle: &str| h.iter().any(|x| x.item == item && x.level == level && x.text.contains(needle));
+        assert!(has("OPT-05", "warn", "USB link speed=high"), "{h:#?}");
+        assert!(has("OPT-05", "warn", "p95=6.0"));
+        assert!(has("OPT-01", "warn", "VideoProcessing"));
+        assert!(has("OPT-02b", "info", "6.2"));
+        assert!(has("OPT-02a", "ok", "rc_skip_frame=0"));
+        assert!(has("OPT-07", "warn", "2.0%"));
+        assert!(has("OPT-03b", "warn", "30.0 ms"));
+        assert!(has("OPT-06", "warn", "WouldBlock"));
+        assert!(has("OPT-06", "warn", "286"));
+        assert!(has("OPT-04", "warn", "9.5"));
+        assert!(has("OPT-10", "warn", "thermal"));
+        assert!(has("OPT-01", "info", "A/B `scroll`"));
+        assert!(has("OPT-03b", "info", "DSCP"));
+        assert!(h.iter().any(|x| x.text.contains("Timer resolution hiệu lực 1.00")));
+    }
+
+    #[test]
+    fn hints_empty_report() {
+        let h = hints(&json!({"phases": []}));
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].level, "warn");
+    }
+
+    #[test]
+    fn markdown_has_tables_and_hints() {
+        let mut r = sample_report();
+        r["hints"] = json!([{"level":"warn","item":"OPT-05","text":"cáp"}]);
+        let md = to_markdown(&r);
+        assert!(md.contains("# RemoteView benchmark t"));
+        assert!(md.contains("| Chỉ số | static/A | scroll/A | scroll/B |"));
+        assert!(md.contains("**CẢNH BÁO** [OPT-05] cáp"));
+        assert!(md.contains("VideoProcessing"));
+        assert!(md.contains("## Android"));
+        assert!(md.contains("Liên kết USB"));
+    }
+
+    #[test]
+    fn phase_lifecycle_records_and_restores_overrides() {
+        // One test owns the global recorder (statics are process-wide).
+        shutdown();
+        assert!(!active());
+        on_encode(1.0, 100, false); // inactive: ignored
+        start([0, 0, 1920, 1080], "test");
+        assert!(active());
+        phase("static", "A", None, None);
+        on_capture(0.5, Some(0.2), true);
+        on_encode(2.0, 1000, false);
+        on_encode(4.0, 9000, true);
+        on_frame_sent(true);
+        std::thread::sleep(Duration::from_millis(5));
+        on_frame_sent(true);
+        on_queue_drop();
+        phase("scroll", "B", Some("bgra"), Some(false));
+        assert_eq!(amf_input_override(), Some(true));
+        assert_eq!(game_priority_override(), Some(false));
+        assert!(take_rebuild());
+        assert!(!take_rebuild());
+        on_encode(3.0, 2000, false);
+        {
+            let g = lock(&RUN);
+            let run = g.as_ref().unwrap();
+            assert_eq!(run.phases.len(), 2);
+            let rep = build_report(run, None, false);
+            let p0 = &rep["phases"][0];
+            assert_eq!(p0["capture"]["path"], "VideoProcessor NV12");
+            assert_eq!(p0["encode"]["idr_count"], 1);
+            assert_eq!(p0["encode"]["frames"], 2);
+            assert_eq!(p0["send"]["queue_drops"], 1);
+            assert_eq!(rep["phases"][1]["overrides"], "amf_input=bgra,game_priority=off");
+        }
+        let out = take_outbox();
+        assert_eq!(out[0].0, rv_proto::bench_action::START);
+        assert_eq!(out[1], (rv_proto::bench_action::PHASE, 0, 0));
+        stop(true); // cancel: everything reverted
+        assert!(!active());
+        assert_eq!(amf_input_override(), None);
+        assert_eq!(game_priority_override(), None);
+        assert!(take_rebuild(), "cancel restores the user's settings by rebuilding once");
+        assert!(lock(&RUN).is_none());
+        assert_eq!(take_outbox().last().map(|x| x.0), Some(rv_proto::bench_action::CANCEL));
+        shutdown();
+    }
+}

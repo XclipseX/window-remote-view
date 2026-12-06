@@ -165,6 +165,20 @@ impl Client {
         }
     }
 
+    /// Cumulative counters for the benchmark.
+    fn bench_tick(&self) -> crate::bench::LinkTick {
+        bench_link_tick(
+            self.link,
+            &self.io_stats,
+            self.usb_stats.as_ref(),
+            self.rtt_us,
+            self.decode_us,
+            self.loss_permille,
+            self.fec.floor(),
+            if self.reliable { 100 } else { self.rate.pct() },
+        )
+    }
+
     fn lan_addr(&self) -> Option<String> {
         self.lan_peer.as_ref().and_then(|p| p.lock().unwrap().map(|a| a.to_string()))
     }
@@ -698,6 +712,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
     let mut pending_video: Option<VideoOut> = None;
     let mut last_activity = Instant::now();
     let mut last_stats_emit = Instant::now();
+    let mut last_bench_tick = Instant::now();
     let mut last_stats: Option<(f64, u64, f64)> = None;
     let stats_epoch = Instant::now();
     let mut frame_stats = crate::frame_stats::FrameStats::new();
@@ -913,6 +928,25 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             }
         }
 
+        // ---- benchmark: control commands towards the clients + 1 s link counters ----
+        {
+            let mut sent_to = 0usize;
+            for (action, phase, secs) in crate::bench::take_outbox() {
+                for c in usb.iter_mut().chain(lan.iter_mut()) {
+                    if c.established && c.session.send_control(ControlMessage::BenchCommand { action, phase, secs }).is_ok() {
+                        sent_to += 1;
+                    }
+                }
+            }
+            crate::bench::delivered(sent_to);
+            if crate::bench::active() && last_bench_tick.elapsed() >= Duration::from_secs(1) {
+                last_bench_tick = Instant::now();
+                for c in usb.iter().chain(lan.iter()).filter(|c| c.established) {
+                    crate::bench::link_tick(c.bench_tick());
+                }
+            }
+        }
+
         // ---- fan-out: cursor, video, audio ----
         let mut did_work = false;
         while let Ok(u) = ctx.curx.try_recv() {
@@ -945,6 +979,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                             any = true;
                         }
                     }
+                    crate::bench::on_frame_sent(any);
                     if any {
                         frame_stats.record(stats_epoch.elapsed().as_secs_f64());
                     }

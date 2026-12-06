@@ -91,6 +91,9 @@ Protocol differences (all additive):
 {"cmd":"new_otp"}
 {"cmd":"reset_display"}
 {"cmd":"connect","serial":"1-5"}
+{"cmd":"bench","action":"start"}
+{"cmd":"bench","action":"phase","name":"gradient","variant":"B","amf_input":"bgra","game_priority":false}
+{"cmd":"bench","action":"stop"}
 {"cmd":"stop"}
 ```
 
@@ -116,6 +119,51 @@ resets to native / client-matched capture resolution ("theo thiết bị nhận"
 `reset_display` (sent by the GUI once on every launch) deletes the stale `%ProgramData%\RemoteView\client_mode.txt` and arms a one-shot flag: at the next client `Hello` the worker rewrites the file with that client's size and restarts once, so SudoVDA drops and recreates the monitor at the size/refresh of the device plugged in now (even if the remembered size already matches). No effect when an explicit `--width/--height` is set.
 `new_otp` re-emits `status` with the new OTP; if a client is already connected it applies to the
 next connection. `stop` shuts down (process exits within 2 s at most).
+
+## Benchmark (in-app, 2026-12-06)
+
+One-click scripted run (~60-90 s) driven by the GUI "Benchmark" page while a client streams.
+Everything is additive: older GUIs never send `bench`, older hosts answer `log` warn `unknown cmd`
+(the GUI then cancels after 6 s). Nothing is written to saved settings.
+
+**stdin** `{"cmd":"bench","action":...}`:
+* `start` - begin recording (also tells the Android client; emits `bench started`).
+* `phase` - close the current phase and open a new one: `name` (<= 40 chars), `variant` (`A` = baseline
+  with the user's settings, `B`/`C` = A/B variants compared with the `A` phase of the same `name`),
+  optional `amf_input` (`nv12`|`bgra`) and `game_priority` (bool). Any override makes the worker rebuild the
+  capture + encoder once (new D3D device, IDR) and the next `phase` without overrides rebuilds it back.
+  Overrides are process-local statics (never env, never saved) reverted on `stop` / `cancel` / worker exit.
+* `stop` - close the last phase, ask Android for its results, write the report. `cancel` - discard everything
+  and restore the user's settings.
+
+**stdout** `{"event":"bench","state":...}`: `started` (`id`, `rect` = captured desktop `[l,t,r,b]`, used by
+the GUI to place the test-pattern window), `phase` (`index`,`name`,`variant`), `finalizing`, `cancelled`,
+`error` (`message`) and `done` (`id`, `md_path`, `json_path`, `report` = the full JSON report below).
+
+**Report** (`bench-<yyyymmdd-hhmmss>.json` + `.md` in `%LOCALAPPDATA%\RemoteView\bench\`, written by the
+worker and again by the GUI; the newest 3 are added to the "Xuất log" zip under `bench/`):
+`host` (build, OS, CPUs, `timer_resolution_in_effect` from `NtQueryTimerResolution`), `static` (read-back
+facts: `amf.profile_level|tier|rc_skip_frame|rc_method|input_path|range`, `usb.link_speed`,
+`usb.bulk_out_wMaxPacketSize`, `lan.dscp`, `lan.socket_buffers`, `stream.*`), `phases[]`, `android`, `hints[]`.
+Per phase: `capture` (path `VideoProcessor NV12`|`BGRA copy`, `capture_ms` = CPU time after AcquireNextFrame
+incl. copy/release, `convert_ms` = CPU time to submit the BGRA->NV12 VideoProcessor blit; GPU time is in the
+engine counters), `encode` (`encode_ms` p50/p95/p99, `bitrate_kbps`, `frame_kb`, `delta_kb`, IDR count and size),
+`send` (fps sent/avg/1% low, frame ms mean/std/variance, queue drops, send failures), `system` (process /
+system CPU %, RAM, process working set, DXGI `QueryVideoMemoryInfo` per adapter, PDH
+`\GPU Engine(*)\Utilization Percentage` per engine type for RemoteView's own pid and for the whole machine),
+`links.usb|lan` (RTT, client decode ms, loss, AIMD rate, FEC floor, packets/s, Mbps; USB: link speed,
+wMaxPacketSize, throughput, bulk-write latency p50/p95/p99 from a histogram, write errors; LAN socket
+`send_errors` / `send_would_block`), `notes` (AMF read-back at the end of the phase).
+`hints[]` = `{level: ok|info|warn, item: "OPT-xx", text}` (rules in `bench::hints`, unit-tested).
+
+**Wire (host -> client)** `0x15 BenchCommand` (4 bytes): `action u8` (1 start, 2 phase, 3 stop, 4 cancel),
+`phase u8` (index), `secs u16` (informational). Clients that predate it fail to decode the op and ignore the
+datagram (the report then has `android: null`). Android surfaces it as `STATE_BENCH (15)` with message
+`"<action> <phase> <secs>"`; on stop it uploads `bench-android.json` through the existing `LogChunk` path (the
+host consumes that file name instead of saving it as a log). Android JSON: `device`, `decoder` (name, tier,
+applied keys), `adpf`, `display` (mode, supported Hz), `wifi` (link/rx/tx Mbps, RSSI, standard, frequency)
+and `phases[]` with `decode_ms`, `present_ms` (p50/p95/p99), `presented`, `dropped`, `display_hz`, `thermal`
+(status, headroom), `battery` (mA, mW, voltage, charging), `app_cpu_pct`, `rtt_ms`, `loss_pct`.
 
 ## Service maintenance op (in-band on the attached pipe)
 

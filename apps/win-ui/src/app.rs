@@ -21,6 +21,7 @@ enum Page {
     Settings,
     Guide,
     Logs,
+    Bench,
 }
 
 /// What the big status card shows.
@@ -115,6 +116,8 @@ pub struct App {
     started_during_install: bool,
     /// Launched with `--minimized` (autostart): minimize the window on the first frame.
     minimize_first_frame: bool,
+    /// "Benchmark" page state (scripted run, test pattern window, last result).
+    bench: crate::bench::BenchUi,
 }
 
 /// Coalesces rapid quality-slider drags into a single `SetQuality` command
@@ -313,6 +316,7 @@ impl App {
             pending_auto_share,
             started_during_install: false,
             minimize_first_frame: minimized && !demo,
+            bench: Default::default(),
         };
         if !demo {
             app.refresh_outputs();
@@ -727,6 +731,24 @@ impl App {
             }
             HostEvent::Devices { items } => self.set_devices(items),
             HostEvent::Log { level, msg } => self.log(level, msg),
+            HostEvent::Bench(b) => {
+                for c in self.bench.on_event(&b, Instant::now()) {
+                    self.send(c);
+                }
+                if b.state == "done" {
+                    if let Some(res) = self.bench.result.as_ref() {
+                        let saved = crate::bench::persist(res);
+                        let msg = format!(
+                            "Benchmark xong: {}",
+                            saved.map(|p| p.display().to_string()).or_else(|| res.md_path.clone()).unwrap_or_else(|| "(chưa ghi được file)".into())
+                        );
+                        self.log(LogLevel::Info, msg);
+                    }
+                } else if b.state != "phase" {
+                    let m = format!("bench: {} {}", b.state, b.message.clone().unwrap_or_default());
+                    self.log(LogLevel::Info, m);
+                }
+            }
         }
     }
 
@@ -879,6 +901,7 @@ impl App {
             match m {
                 UiMsg::Event(e) => self.handle_event(e),
                 UiMsg::Exited { code, detail, restart_in } => {
+                    let _ = self.bench.cancel("tiến trình host dừng");
                     let why = match (code, detail) {
                         (Some(c), Some(d)) => format!("mã {c}: {d}"),
                         (Some(c), None) => format!("mã {c}"),
@@ -1164,6 +1187,7 @@ impl App {
             (Page::Settings, "Cài đặt"),
             (Page::Guide, "Hướng dẫn USB"),
             (Page::Logs, "Nhật ký"),
+            (Page::Bench, "Benchmark"),
         ] {
             let sel = self.page == p;
             let b = egui::Button::new(RichText::new(label).size(16.0).color(if sel { Color32::WHITE } else { ui.visuals().text_color() }))
@@ -1830,6 +1854,89 @@ impl App {
         });
     }
 
+    /// Advances the benchmark script and draws its test-pattern window (called every frame).
+    fn bench_step(&mut self, ctx: &egui::Context) {
+        if !self.bench.running() {
+            return;
+        }
+        let streaming = self.running && self.status.as_ref().is_some_and(|s| s.state == State::Streaming);
+        for c in self.bench.tick(streaming, Instant::now()) {
+            self.send(c);
+        }
+        if self.bench.pattern_window(ctx) {
+            for c in self.bench.cancel("đã đóng cửa sổ mẫu thử") {
+                self.send(c);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn page_bench(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            heading(ui, "Benchmark");
+            card(ui, |ui| {
+                ui.label("Chạy một kịch bản ~60-90 giây trong lúc thiết bị Android đang nhận hình (USB và/hoặc Wi-Fi). Host mở một cửa sổ mẫu chuyển động trên màn hình đang được chia sẻ, đo từng pha (màn hình tĩnh, chữ cuộn, gradient chuyển động, \"game\") và gom số liệu từ cả máy tính lẫn Android vào một báo cáo.");
+                ui.add_space(6.0);
+                ui.weak("An toàn: không đổi cài đặt đã lưu; mọi A/B chỉ tạm thời trong tiến trình host và được trả lại khi xong/huỷ. Đừng chơi game hay dùng máy trong lúc đo.");
+                ui.add_space(8.0);
+                let busy = self.bench.running();
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.checkbox(&mut self.bench.opts.game, "Thêm pha \"game\" (chuyển động toàn khung, +15 s)");
+                    ui.checkbox(&mut self.bench.opts.ab_amf, "A/B: AMF nhận BGRA thay vì NV12 (OPT-01, +15 s)");
+                    ui.checkbox(&mut self.bench.opts.ab_prio, "A/B: tắt ưu tiên GPU cho game (+15 s)");
+                });
+                let total = crate::bench::total_secs(&crate::bench::plan(self.bench.opts));
+                ui.weak(format!("Tổng thời gian dự kiến: ~{total} giây."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if busy {
+                        if ui.add(egui::Button::new(RichText::new("Huỷ").strong().color(Color32::WHITE)).fill(Color32::from_rgb(214, 62, 62))).clicked() {
+                            for c in self.bench.cancel("người dùng huỷ") {
+                                self.send(c);
+                            }
+                        }
+                    } else {
+                        let streaming = self.running && self.status.as_ref().is_some_and(|s| s.state == State::Streaming);
+                        let b = egui::Button::new(RichText::new("Bắt đầu đo").size(17.0).strong().color(Color32::WHITE)).fill(accent());
+                        if ui.add_enabled(streaming, b).on_disabled_hover_text("Cần một thiết bị Android đang nhận hình").clicked() {
+                            for c in self.bench.start(streaming, Instant::now()) {
+                                self.send(c);
+                            }
+                        }
+                        if !streaming {
+                            ui.weak("Chưa có thiết bị đang nhận hình.");
+                        }
+                    }
+                });
+                if busy {
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(self.bench.progress()).show_percentage().text(self.bench.stage_text()));
+                }
+                if let Some((ok, note)) = &self.bench.note {
+                    ui.colored_label(if *ok { Color32::from_rgb(60, 170, 90) } else { Color32::from_rgb(230, 70, 70) }, note);
+                }
+            });
+            ui.add_space(10.0);
+            if let Some(res) = self.bench.result.as_ref() {
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("Kết quả {}", res.id)).strong());
+                        if let Some(p) = res.md_path.clone().or_else(|| res.json_path.clone()) {
+                            ui.weak(p.clone());
+                            if ui.button("Mở thư mục").clicked() {
+                                crate::logexport::reveal(std::path::Path::new(&p));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    crate::bench::show_result(ui, res);
+                    ui.add_space(8.0);
+                    ui.weak("Gửi lại file bench-*.md (hoặc gói \"Xuất log\" ở trang Nhật ký - đã gồm báo cáo) để đối chiếu các quyết định (c).");
+                });
+            }
+        });
+    }
+
     fn page_logs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             heading(ui, "Nhật ký");
@@ -1896,6 +2003,7 @@ fn draw_qr(ui: &mut egui::Ui, data: &str, size: f32) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.bench_step(ctx);
         self.poll_tray(ctx);
         self.update_tray_tooltip();
         if std::mem::take(&mut self.minimize_first_frame) {
@@ -1924,6 +2032,7 @@ impl eframe::App for App {
             Page::Settings => self.page_settings(ui),
             Page::Guide => self.page_guide(ui),
             Page::Logs => self.page_logs(ui),
+            Page::Bench => self.page_bench(ui),
         });
     }
 

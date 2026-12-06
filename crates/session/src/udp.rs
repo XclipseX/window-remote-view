@@ -6,6 +6,7 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::UdpSocket;
@@ -20,6 +21,18 @@ pub type SharedPeer = Arc<Mutex<Option<SocketAddr>>>;
 pub struct UdpIo {
     socket: StdUdpSocket,
     peer: SharedPeer,
+    counters: Arc<UdpCounters>,
+}
+
+/// Send-side counters (benchmark / diagnostics).
+#[derive(Debug, Default)]
+pub struct UdpCounters {
+    /// Datagrams handed to the socket successfully.
+    pub sent: AtomicU64,
+    /// `send_to` failed with `WouldBlock` (socket buffer full: datagram dropped).
+    pub would_block: AtomicU64,
+    /// Any other `send_to` error (e.g. network unreachable, message too long).
+    pub errors: AtomicU64,
 }
 
 impl UdpIo {
@@ -35,6 +48,7 @@ impl UdpIo {
             Self {
                 socket: std_sock,
                 peer: Arc::new(Mutex::new(peer)),
+                counters: Arc::new(UdpCounters::default()),
             },
             recv,
         ))
@@ -42,6 +56,11 @@ impl UdpIo {
 
     pub fn peer_handle(&self) -> SharedPeer {
         self.peer.clone()
+    }
+
+    /// Shared send counters.
+    pub fn counters(&self) -> Arc<UdpCounters> {
+        self.counters.clone()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -53,7 +72,17 @@ impl DatagramIo for UdpIo {
     fn send(&mut self, buf: &[u8]) {
         let peer = *self.peer.lock().unwrap();
         if let Some(p) = peer {
-            let _ = self.socket.send_to(buf, p);
+            match self.socket.send_to(buf, p) {
+                Ok(_) => {
+                    self.counters.sent.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.counters.would_block.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 }

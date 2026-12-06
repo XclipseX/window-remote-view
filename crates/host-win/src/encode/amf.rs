@@ -1189,7 +1189,9 @@ impl AmfEncoder {
             return Ok((InputPath::Nv12(n), AMF_SURFACE_NV12));
         }
         let bgra_ok = in_size == out_size && is_8bit_sdr_bgra(sample_tex);
-        let force_bgra = std::env::var("RV_AMF_INPUT").is_ok_and(|v| v.eq_ignore_ascii_case("bgra"));
+        // The in-app benchmark may force either path for an A/B phase (process-local, never saved).
+        let force_bgra = crate::bench::amf_input_override()
+            .unwrap_or_else(|| std::env::var("RV_AMF_INPUT").is_ok_and(|v| v.eq_ignore_ascii_case("bgra")));
         if force_bgra && bgra_ok && codec == AmfCodec::Hevc {
             match Self::setup_bgra_path(context, device, sample_tex, out_size) {
                 Ok(p) => return Ok((p, AMF_SURFACE_BGRA)),
@@ -1430,6 +1432,17 @@ impl AmfEncoder {
             AmfCodec::Hevc => ("HevcRateControlSkipFrameEnable", "HevcProfileLevel", "HevcTier"),
             AmfCodec::H264 => ("RateControlSkipFrameEnable", "ProfileLevel", ""),
         };
+        let rcm = match self.codec {
+            AmfCodec::Hevc => HEVC_RATE_CONTROL_METHOD,
+            AmfCodec::H264 => AVC_RATE_CONTROL_METHOD,
+        };
+        crate::bench::note("amf.codec", self.codec.as_str());
+        crate::bench::note("amf.input_path", if surface_fmt == AMF_SURFACE_BGRA { "bgra" } else { "nv12" });
+        crate::bench::note("amf.range", range);
+        crate::bench::note("amf.rc_method", g(rcm));
+        crate::bench::note("amf.rc_skip_frame", g(skip));
+        crate::bench::note("amf.profile_level", g(level));
+        crate::bench::note("amf.tier", if tier.is_empty() { "-".to_string() } else { g(tier) });
         log(
             crate::control::Level::Info,
             &format!(

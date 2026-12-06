@@ -2,6 +2,7 @@
 //! RemoteView - giao diện Windows (host) cho ứng dụng chia sẻ màn hình độ trễ thấp.
 
 mod app;
+mod bench;
 mod config;
 mod control;
 #[cfg_attr(not(windows), allow(dead_code))]

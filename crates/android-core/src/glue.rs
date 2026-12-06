@@ -29,6 +29,9 @@ pub mod state {
     /// Host reports a detached keyboard attached/removed (`ControlMessage::ExternalKeyboard`);
     /// message = "1" or "0".
     pub const EXTERNAL_KEYBOARD: i32 = 14;
+    /// Host benchmark command (`ControlMessage::BenchCommand`); message = "<action> <phase> <secs>"
+    /// (action 1=start 2=phase 3=stop 4=cancel, see `rv_proto::bench_action`).
+    pub const BENCH: i32 = 15;
     /// Host went silent for 5 s (or restarted). The worker keeps retrying the
     /// handshake by itself; `ESTABLISHED` follows when the host is back.
     pub const DISCONNECTED: i32 = 4;
@@ -426,6 +429,10 @@ pub fn translate_event(ev: ClientEvent) -> Vec<Outgoing> {
             state: state::LOG_REQUEST,
             message: None,
         }],
+        ClientEvent::Control(ControlMessage::BenchCommand { action, phase, secs }) => vec![Outgoing::State {
+            state: state::BENCH,
+            message: Some(format!("{action} {phase} {secs}")),
+        }],
         ClientEvent::Control(_) => Vec::new(),
         ClientEvent::Disconnected => vec![Outgoing::State {
             state: state::DISCONNECTED,
@@ -651,6 +658,11 @@ mod tests {
             vec![Outgoing::State { state: state::LOG_REQUEST, message: None }]
         );
         assert_eq!(state::LOG_REQUEST, 12);
+        assert_eq!(
+            translate_event(ClientEvent::Control(ControlMessage::BenchCommand { action: 2, phase: 3, secs: 15 })),
+            vec![Outgoing::State { state: state::BENCH, message: Some("2 3 15".into()) }]
+        );
+        assert_eq!(state::BENCH, 15);
     }
 
     #[test]

@@ -93,6 +93,8 @@ pub enum Command {
     /// Retry the USB link now (clears the LAN fallback backoff), for the
     /// device card the user clicked. `serial` is the item's `serial` (may be empty).
     Connect { serial: String },
+    /// In-app benchmark control (`{"cmd":"bench","action":"start|phase|stop|cancel",...}`).
+    Bench(crate::bench::BenchCmd),
     Stop,
 }
 
@@ -155,6 +157,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "connect" => Ok(Command::Connect {
             serial: v.get("serial").and_then(Value::as_str).unwrap_or("").to_string(),
         }),
+        "bench" => crate::bench::parse_cmd(&v).map(Command::Bench),
         "stop" => Ok(Command::Stop),
         other => Err(format!("unknown cmd `{other}`")),
     }
@@ -392,6 +395,8 @@ mod tests {
         assert_eq!(parse_command(r#"{"cmd":"new_otp"}"#), Ok(Command::NewOtp));
         assert_eq!(parse_command(r#"{"cmd":"reset_display"}"#), Ok(Command::ResetDisplay));
         assert_eq!(parse_command(r#"{"cmd":"stop"}"#), Ok(Command::Stop));
+        assert_eq!(parse_command(r#"{"cmd":"bench","action":"start"}"#), Ok(Command::Bench(crate::bench::BenchCmd::Start)));
+        assert!(parse_command(r#"{"cmd":"bench","action":"zzz"}"#).is_err());
         assert_eq!(
             parse_command(r#"{"cmd":"connect","serial":"1-5"}"#),
             Ok(Command::Connect { serial: "1-5".into() })

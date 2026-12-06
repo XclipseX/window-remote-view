@@ -137,6 +137,28 @@ pub enum LogLevel {
     Error,
 }
 
+/// `{"event":"bench",...}`: benchmark progress / result from the worker (additive; see `bench.rs`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct BenchEvent {
+    /// `started`, `phase`, `finalizing`, `done`, `cancelled` or `error`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Desktop rectangle being captured `[left, top, right, bottom]` (virtual-desktop pixels).
+    #[serde(default)]
+    pub rect: Option<[i32; 4]>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub md_path: Option<String>,
+    #[serde(default)]
+    pub json_path: Option<String>,
+    /// Whole report on `done`.
+    #[serde(default)]
+    pub report: Option<serde_json::Value>,
+}
+
 /// Events emitted by the host on stdout.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
@@ -145,6 +167,7 @@ pub enum HostEvent {
     Stats(StatsEvent),
     Devices { items: Vec<DeviceItem> },
     Log { level: LogLevel, msg: String },
+    Bench(BenchEvent),
 }
 
 /// Commands sent to the host on stdin.
@@ -163,7 +186,25 @@ pub enum HostCmd {
     ResetDisplay,
     /// Retry the USB link now for this device card.
     Connect { serial: String },
+    /// Benchmark control: `action` = `start`, `phase`, `stop` or `cancel`.
+    Bench {
+        action: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        variant: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        amf_input: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        game_priority: Option<bool>,
+    },
     Stop,
+}
+
+impl HostCmd {
+    pub fn bench(action: &'static str) -> Self {
+        HostCmd::Bench { action, name: None, variant: None, amf_input: None, game_priority: None }
+    }
 }
 
 impl HostCmd {
@@ -247,6 +288,26 @@ mod tests {
         assert!(matches!(parse_event(l), Some(HostEvent::Log { level: LogLevel::Warn, .. })));
         assert!(parse_event("garbage").is_none());
         assert!(parse_event(r#"{"event":"future"}"#).is_none());
+    }
+
+    #[test]
+    fn bench_event_and_cmd() {
+        let l = r#"{"event":"bench","state":"started","id":"20261206-101500","rect":[0,0,2800,1752]}"#;
+        match parse_event(l) {
+            Some(HostEvent::Bench(b)) => {
+                assert_eq!(b.state, "started");
+                assert_eq!(b.rect, Some([0, 0, 2800, 1752]));
+                assert!(b.report.is_none());
+            }
+            o => panic!("{o:?}"),
+        }
+        let l = r#"{"event":"bench","state":"done","md_path":"C:/x.md","report":{"phases":[]}}"#;
+        assert!(matches!(parse_event(l), Some(HostEvent::Bench(b)) if b.report.is_some() && b.md_path.is_some()));
+        assert_eq!(HostCmd::bench("start").to_line(), "{\"cmd\":\"bench\",\"action\":\"start\"}\n");
+        assert_eq!(
+            HostCmd::Bench { action: "phase", name: Some("scroll".into()), variant: Some("B".into()), amf_input: Some("bgra"), game_priority: Some(false) }.to_line(),
+            "{\"cmd\":\"bench\",\"action\":\"phase\",\"name\":\"scroll\",\"variant\":\"B\",\"amf_input\":\"bgra\",\"game_priority\":false}\n"
+        );
     }
 
     #[test]

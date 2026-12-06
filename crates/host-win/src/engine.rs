@@ -307,6 +307,54 @@ struct IoStats {
     bytes_out: AtomicU64,
 }
 
+/// Snapshot of one link's cumulative counters for the benchmark (`bench::link_tick`).
+#[allow(clippy::too_many_arguments)]
+fn bench_link_tick(
+    link: &'static str,
+    io: &IoStats,
+    usb: Option<&Arc<rv_usb_link::LinkStats>>,
+    rtt_us: Option<u32>,
+    decode_us: Option<u32>,
+    loss_permille: u16,
+    fec_floor: f32,
+    rate_pct: u32,
+) -> crate::bench::LinkTick {
+    crate::bench::LinkTick {
+        at: Instant::now(),
+        link,
+        rtt_us,
+        loss_permille,
+        decode_us,
+        fec_floor,
+        rate_pct,
+        dg_out: io.dg_out.load(Ordering::Relaxed),
+        bytes_out: io.bytes_out.load(Ordering::Relaxed),
+        dg_in: io.dg_in.load(Ordering::Relaxed),
+        usb: usb.map(|u| {
+            let loc = u.location();
+            crate::bench::UsbTick {
+                speed: loc.speed,
+                max_packet_out: loc.max_packet_out,
+                raw_out_bytes: u.raw_out_bytes.load(Ordering::Relaxed),
+                raw_in_bytes: u.raw_in_bytes.load(Ordering::Relaxed),
+                write_errors: u.write_errors.load(Ordering::Relaxed),
+                write_lat: u.write_lat_snapshot().to_vec(),
+                write_us_total: u.write_us_total.load(Ordering::Relaxed),
+                write_us_max: u.write_us_max.load(Ordering::Relaxed),
+            }
+        }),
+    }
+}
+
+/// Sends the queued benchmark commands to every established client (`send` is called per client).
+fn bench_drain_outbox(mut send: impl FnMut(ControlMessage) -> bool) {
+    for (action, phase, secs) in crate::bench::take_outbox() {
+        if send(ControlMessage::BenchCommand { action, phase, secs }) {
+            crate::bench::delivered(1);
+        }
+    }
+}
+
 enum TransportKind {
     Stream(UsbDatagramLink),
     Lan(LanHandle),
@@ -553,6 +601,12 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
                     }
                     let tuned = rv_transport::sockopt::tune_udp(&sock, 2 * 1024 * 1024);
                     info!("LAN: socket buffers send={} recv={} bytes, DSCP EF set={}", tuned.send_buf, tuned.recv_buf, tuned.tos_ok);
+                    crate::bench::note(
+                        "lan.dscp",
+                        format!("EF tos=0x{:02X} IP_TOS set={} (Windows ignores IP_TOS without a QoS policy)", rv_transport::sockopt::DSCP_EF_TOS, tuned.tos_ok),
+                    );
+                    crate::bench::note("lan.socket_buffers", format!("send={} recv={}", tuned.send_buf, tuned.recv_buf));
+                    crate::bench::register_lan_counters(io.counters());
                     let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(bind.port());
                     let peer = io.peer_handle();
                     let _ = ready_tx.send(Ok(io));
@@ -707,6 +761,8 @@ fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str) -> Result<(Transpo
                         ""
                     }
                 );
+                crate::bench::note("usb.link_speed", loc.speed);
+                crate::bench::note("usb.bulk_out_wMaxPacketSize", loc.max_packet_out.to_string());
                 info!("USB: AOA accessory open (identity {}/{} v{}, description \"{}\")", info.manufacturer, info.model, info.version, info.description);
                 return Ok((Transport::stream(UsbDatagramLink::from_aoa(dev)), "usb"));
             }
@@ -1086,6 +1142,18 @@ fn video_thread(
             continue;
         }
         let rs = *ready_since.get_or_insert_with(Instant::now);
+        if crate::bench::take_rebuild() {
+            // Benchmark A/B override (or its removal) changed: rebuild capture + encoder from scratch.
+            info!("bench: rebuilding capture + encoder (A/B override changed)");
+            drop(enc.take());
+            active = None;
+            cap.set_nv12_target(None);
+            cap.reopen();
+            last_frame = None;
+            dirty = false;
+            sh.idr.store(true, Ordering::Relaxed);
+            continue;
+        }
         // Compute target cadence and minimum floor FPS before acquire so wait timeout stays aligned.
         let sw_mode = force_sw
             || prefs.encoder == EncoderPref::Sw
@@ -1321,6 +1389,7 @@ fn video_thread(
                 w_bytes += data.len() as u64;
                 w_enc += dt;
                 let codec_flag = e.codec();
+                crate::bench::on_encode(dt.as_secs_f64() * 1000.0, data.len(), force);
                 let out = VideoOut { frame_id, ts_us: start.elapsed().as_micros() as u32, key: force, codec_flag, data };
                 frame_id = frame_id.wrapping_add(1);
                 last_sent = Instant::now();
@@ -1335,10 +1404,12 @@ fn video_thread(
                     }
                 }
                 if tx.try_send(out).is_err() {
+                    crate::bench::on_queue_drop();
                     sh.idr.store(true, Ordering::Relaxed); // dropped a delta: resync
                 }
             }
             Ok(_) => {
+                crate::bench::on_encode(dt.as_secs_f64() * 1000.0, 0, force);
                 if force {
                     sh.idr.store(true, Ordering::Relaxed);
                 }
@@ -1925,6 +1996,17 @@ impl Ctx {
             Command::RequestLog => {
                 sh.log_request.store(true, Ordering::SeqCst);
             }
+            Command::Bench(b) => {
+                if let Some(a) = self.active {
+                    crate::bench::note("stream.encoder", a.kind.name());
+                    crate::bench::note("stream.size", format!("{}x{}", a.width, a.height));
+                    crate::bench::note("stream.fps", a.fps.to_string());
+                    crate::bench::note("stream.target_kbps", (a.bitrate_bps / 1000).to_string());
+                }
+                crate::bench::note("settings.game_priority", crate::winperf::game_priority().to_string());
+                let r = sh.cap_rect.lock().map(|g| *g).unwrap_or_default();
+                crate::bench::handle(b, [r.left, r.top, r.right, r.bottom], self.link);
+            }
             Command::NewOtp => {
                 self.otp = control::random_otp();
                 self.emit_status();
@@ -2043,6 +2125,12 @@ impl Drop for LinkGuard {
 
 /// Writes a received Android log to the logs folder and notes it in the log.
 fn save_android_log(done: &crate::logfile::FinishedLog) {
+    if done.name == crate::bench::ANDROID_REPORT_NAME {
+        // Benchmark results of the client: merged into the host report, not a log file.
+        crate::bench::set_android_json(&done.data);
+        info!("bench: nhận kết quả Android ({} byte)", done.data.len());
+        return;
+    }
     match crate::logfile::save_android_log(&crate::logfile::logs_dir(), &done.name, &done.data) {
         Ok(p) => info!(
             "đã nhận log Android \"{}\" ({} byte{}) -> {}",
@@ -2098,6 +2186,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     let (mut established, mut streaming, mut connecting) = (false, false, false);
     let mut last_tick = Instant::now();
     let mut last_stats_emit = Instant::now();
+    let mut last_bench_tick = Instant::now();
     let mut last_stats: Option<(f64, u64, f64)> = None;
     let stats_epoch = Instant::now();
     let mut frame_stats = crate::frame_stats::FrameStats::new();
@@ -2467,6 +2556,20 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
             let _ = session.send_control(ControlMessage::RequestLog);
             info!("đã gửi yêu cầu lấy log từ thiết bị Android");
         }
+        bench_drain_outbox(|m| session.send_control(m).is_ok());
+        if crate::bench::active() && last_bench_tick.elapsed() >= Duration::from_secs(1) {
+            last_bench_tick = Instant::now();
+            crate::bench::link_tick(bench_link_tick(
+                link,
+                &io_stats,
+                usb_stats.as_ref(),
+                ctx.rtt_us,
+                ctx.decode_us,
+                0,
+                if reliable { 0.0 } else { 0.02 },
+                ctx.sh.lan_rate_pct.load(Ordering::Relaxed),
+            ));
+        }
         let mut did_work = got_rx;
         while let Ok(u) = ctx.curx.try_recv() {
             did_work = true;
@@ -2494,8 +2597,10 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     did_work = true;
                     if let Err(e) = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
                         warn!("video send ({} B, key={}): {e}", v.data.len(), v.key);
+                        crate::bench::on_frame_sent(false);
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                     } else {
+                        crate::bench::on_frame_sent(true);
                         frame_stats.record(stats_epoch.elapsed().as_secs_f64());
                         if !streaming {
                             streaming = true;
@@ -2854,7 +2959,9 @@ fn run(argv: Vec<String>) -> Result<(), String> {
 /// the process exit code; with `--json-status` it speaks the JSON contract of
 /// `CONTROL_PROTOCOL.md` on stdout/stdin.
 pub fn run_cli(argv: Vec<String>) -> i32 {
-    match run(argv) {
+    let res = run(argv);
+    crate::bench::shutdown(); // never leave benchmark overrides / recording behind
+    match res {
         Ok(()) => 0,
         Err(m) => {
             if !m.is_empty() {

@@ -255,6 +255,8 @@ fn all_controls() -> Vec<ControlMessage> {
         ControlMessage::ShowWindowsKeyboard { show: false },
         ControlMessage::ExternalKeyboard { present: true },
         ControlMessage::ExternalKeyboard { present: false },
+        ControlMessage::BenchCommand { action: 1, phase: 0, secs: 90 },
+        ControlMessage::BenchCommand { action: 3, phase: 255, secs: u16::MAX },
     ]
 }
 
@@ -271,6 +273,10 @@ fn control_roundtrip() {
     assert_eq!(op_code::TEXT_INPUT_FOCUS, 0x12);
     assert_eq!(op_code::SHOW_WINDOWS_KEYBOARD, 0x13);
     assert_eq!(op_code::EXTERNAL_KEYBOARD, 0x14);
+    assert_eq!(op_code::BENCH_COMMAND, 0x15);
+    let mut bc = Vec::new();
+    ControlMessage::BenchCommand { action: bench_action::PHASE, phase: 2, secs: 0x0102 }.encode_payload(&mut bc).unwrap();
+    assert_eq!(bc, [2, 2, 1, 2]);
     let mut e = Vec::new();
     ControlMessage::ExternalKeyboard { present: true }.encode_payload(&mut e).unwrap();
     assert_eq!(e, [1]);

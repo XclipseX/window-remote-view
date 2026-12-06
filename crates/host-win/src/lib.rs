@@ -6,6 +6,8 @@
 //! coordinate mapping) is unit-testable anywhere.
 
 pub mod audio;
+pub mod bench;
+pub mod bench_sys;
 pub mod capture;
 pub mod control;
 pub mod cursor;

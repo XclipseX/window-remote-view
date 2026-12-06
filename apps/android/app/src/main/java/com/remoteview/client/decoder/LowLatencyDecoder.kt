@@ -151,7 +151,15 @@ object CodecSelector {
         }.getOrDefault(true)
 }
 
-data class DecoderInfo(val codecName: String, val mime: String, val vendor: Vendor, val tierLabel: String, val tierIndex: Int)
+data class DecoderInfo(
+    val codecName: String,
+    val mime: String,
+    val vendor: Vendor,
+    val tierLabel: String,
+    val tierIndex: Int,
+    /** Khóa MediaFormat thực sự đã áp dụng ở bậc này (cho báo cáo benchmark). */
+    val appliedKeys: List<String> = emptyList(),
+)
 
 /**
  * Bộ giải mã MediaCodec chế độ async, độ trễ thấp, kèm thang fallback theo hãng SoC.
@@ -225,6 +233,8 @@ class LowLatencyDecoder(
     private var handler: Handler? = null
     @Volatile private var codec: MediaCodec? = null
     private var surface: Surface? = null
+    /** Khóa đã áp dụng của bậc vừa khởi động thành công (chỉ ghi trong [tryTier], đọc ngay sau trong [startLocked]). */
+    @Volatile private var lastAppliedKeys: List<String> = emptyList()
     private var minTier = 0 // tăng mỗi lần watchdog buộc recreate -> bỏ qua bậc đã treo
 
     // ---------------------------------------------------------------- vòng đời
@@ -280,7 +290,7 @@ class LowLatencyDecoder(
             }
             if (startedCodec != null && startedTier != null) {
                 codec = startedCodec
-                val di = DecoderInfo(pick.name, pick.mime, pick.vendor, startedTier.label, startedIdx)
+                val di = DecoderInfo(pick.name, pick.mime, pick.vendor, startedTier.label, startedIdx, lastAppliedKeys)
                 info = di
                 val now = SystemClock.elapsedRealtime()
                 lastInputMs = now
@@ -345,6 +355,7 @@ class LowLatencyDecoder(
             // Không bao giờ kéo giãn: giữ tỉ lệ (SurfaceView đã được đặt đúng tỉ lệ luồng, nên vừa khít).
             runCatching { c.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
             c.start()
+            lastAppliedKeys = appliedKeys.toList()
             Log.i(TAG, "Tier '${tier.label}' OK trên ${pick.name} applied=$appliedKeys")
             if (appliedKeys.isNotEmpty()) {
                 RvLog.i("decoder tier='${tier.label}' applied=[${appliedKeys.joinToString(",")}]")

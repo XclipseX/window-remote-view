@@ -62,6 +62,8 @@ object NativeBridge {
     const val STATE_TEXT_FOCUS = 13
     /** Laptop có bàn phím rời (USB/Bluetooth); message = "1" | "0". */
     const val STATE_EXTERNAL_KEYBOARD = 14
+    /** Host điều khiển benchmark; message = "<action> <phase> <secs>" (1=start 2=phase 3=stop 4=cancel). */
+    const val STATE_BENCH = 15
 
     @Volatile var callbacks: Callbacks? = null
 

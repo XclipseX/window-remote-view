@@ -83,6 +83,11 @@ fn target_dir() -> Option<PathBuf> {
 
 /// Collects the logs from `dirs` (deduplicating filenames) and writes the zip into `dest_dir`.
 pub fn export_from_dirs(dirs: &[PathBuf], dest_dir: &Path) -> Result<PathBuf, String> {
+    export_from(dirs, &[], dest_dir)
+}
+
+/// Like [`export_from_dirs`] plus extra files (benchmark reports) stored under `bench/`.
+pub fn export_from(dirs: &[PathBuf], extra: &[PathBuf], dest_dir: &Path) -> Result<PathBuf, String> {
     let now = logfile::now();
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen = std::collections::HashSet::<String>::new();
@@ -99,6 +104,11 @@ pub fn export_from_dirs(dirs: &[PathBuf], dest_dir: &Path) -> Result<PathBuf, St
                     }
                 }
             }
+        }
+    }
+    for p in extra {
+        if let (Some(n), Ok(d)) = (p.file_name().and_then(|n| n.to_str()), std::fs::read(p)) {
+            entries.push((format!("bench/{n}"), d));
         }
     }
     if entries.len() == 1 {
@@ -127,7 +137,9 @@ pub fn export_logs() -> Result<PathBuf, String> {
             dirs.push(shared);
         }
     }
-    export_from_dirs(&dirs, &dest)
+    // The newest benchmark reports travel with the logs.
+    let bench = rv_host_win::bench::recent_reports(&rv_host_win::bench::bench_dir(), 3);
+    export_from(&dirs, &bench, &dest)
 }
 
 /// Opens Explorer with `path` selected (the containing folder elsewhere).
@@ -185,6 +197,18 @@ mod tests {
         assert!(!text.contains("remoteview-20260101-000001.log")); // only current + previous
         assert!(text.contains("android-tab.log") && text.contains("info.txt"));
         assert!(export_to(&base.join("none"), &out).is_err());
+        // benchmark reports are added under bench/
+        let bdir = base.join("bench");
+        std::fs::create_dir_all(&bdir).unwrap();
+        for n in ["bench-20260101-000001.md", "bench-20260101-000001.json", "other.txt"] {
+            std::fs::write(bdir.join(n), n.as_bytes()).unwrap();
+        }
+        let reports = rv_host_win::bench::recent_reports(&bdir, 3);
+        assert_eq!(reports.len(), 2);
+        let zip = export_from(std::slice::from_ref(&logs), &reports, &out).unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&zip).unwrap()).into_owned();
+        assert!(text.contains("bench/bench-20260101-000001.md") && text.contains("bench/bench-20260101-000001.json"));
+        assert!(!text.contains("other.txt"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

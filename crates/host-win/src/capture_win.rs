@@ -424,6 +424,7 @@ impl DesktopDuplicator {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
+            let t_acquired = std::time::Instant::now();
             // On a static desktop (e.g. Winlogon/lock screen immediately after open),
             // DXGI may return AccumulatedFrames == 0 with a valid surface (LastPresentTime != 0).
             // Deliver that very first frame so the screen shows up right away.
@@ -469,9 +470,12 @@ impl DesktopDuplicator {
                 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB};
                 let is_bgra = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
                 if !self.nv12_disabled && is_bgra {
+                    let t_conv = std::time::Instant::now();
                     match self.convert_nv12(&tex, (desc.Width, desc.Height), out) {
                         Ok(nv) => {
+                            let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
                             self.dup.ReleaseFrame()?;
+                            crate::bench::on_capture(t_acquired.elapsed().as_secs_f64() * 1000.0, Some(conv_ms), true);
                             self.delivered_first = true;
                             if self.path_logged != 1 {
                                 self.path_logged = 1;
@@ -528,6 +532,7 @@ impl DesktopDuplicator {
             let copy = self.copies[slot].clone().expect("copy texture");
             self.ctx.CopyResource(&copy, &tex);
             self.dup.ReleaseFrame()?;
+            crate::bench::on_capture(t_acquired.elapsed().as_secs_f64() * 1000.0, None, false);
             self.delivered_first = true;
             if self.path_logged == 0 {
                 self.path_logged = 2;

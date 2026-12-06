@@ -28,6 +28,19 @@ pub mod op_code {
     pub const TEXT_INPUT_FOCUS: u8 = 0x12;
     pub const SHOW_WINDOWS_KEYBOARD: u8 = 0x13;
     pub const EXTERNAL_KEYBOARD: u8 = 0x14;
+    pub const BENCH_COMMAND: u8 = 0x15;
+}
+
+/// `BenchCommand::action` values (host -> client benchmark control).
+pub mod bench_action {
+    /// Start recording (phase 0 begins); the client resets its counters.
+    pub const START: u8 = 1;
+    /// A new phase begins: close the previous phase snapshot.
+    pub const PHASE: u8 = 2;
+    /// Stop: close the last phase and upload the results (`bench-android.json` as `LogChunk`s).
+    pub const STOP: u8 = 3;
+    /// Cancel: discard everything, upload nothing.
+    pub const CANCEL: u8 = 4;
 }
 
 /// Codec capability bits for `Hello::codecs`.
@@ -119,6 +132,10 @@ pub enum ControlMessage {
     /// (`present`), so the client need not auto-open an on-screen keyboard. Sent on change and
     /// to every new client. 1-byte payload.
     ExternalKeyboard { present: bool },
+    /// Host -> client: benchmark control (see [`bench_action`]). `phase` is the phase index the
+    /// action refers to, `secs` the planned phase length (informational). 4-byte payload.
+    /// Clients that predate it fail to decode the op and ignore the datagram.
+    BenchCommand { action: u8, phase: u8, secs: u16 },
 }
 
 /// Longest accepted `DeviceInfo` name in bytes.
@@ -160,6 +177,7 @@ impl ControlMessage {
             Self::TextInputFocus { .. } => TEXT_INPUT_FOCUS,
             Self::ShowWindowsKeyboard { .. } => SHOW_WINDOWS_KEYBOARD,
             Self::ExternalKeyboard { .. } => EXTERNAL_KEYBOARD,
+            Self::BenchCommand { .. } => BENCH_COMMAND,
         }
     }
 
@@ -277,6 +295,11 @@ impl ControlMessage {
                 }
                 Self::ShowWindowsKeyboard { show } => buf.push(u8::from(*show)),
                 Self::ExternalKeyboard { present } => buf.push(u8::from(*present)),
+                Self::BenchCommand { action, phase, secs } => {
+                    buf.push(*action);
+                    buf.push(*phase);
+                    put_u16(buf, *secs);
+                }
             }
             check_max("control payload", buf.len() - start, MAX_CONTROL_PAYLOAD)
         })
@@ -385,6 +408,7 @@ impl ControlMessage {
             },
             SHOW_WINDOWS_KEYBOARD => Self::ShowWindowsKeyboard { show: r.bool()? },
             EXTERNAL_KEYBOARD => Self::ExternalKeyboard { present: r.bool()? },
+            BENCH_COMMAND => Self::BenchCommand { action: r.u8()?, phase: r.u8()?, secs: r.u16()? },
             other => return Err(ProtoError::UnknownOpCode(other)),
         };
         r.finish()?;

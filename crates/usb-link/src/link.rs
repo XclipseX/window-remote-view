@@ -21,6 +21,10 @@ const WRITE_BATCH: usize = 32 * 1024;
 /// (back-pressure, same as the old synchronous write).
 const WRITE_QUEUE: usize = 1024;
 
+/// Upper edges (microseconds) of the write-latency histogram buckets; the last bucket is open-ended.
+pub const WRITE_LAT_EDGES_US: [u64; 11] = [100, 200, 300, 500, 750, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+pub const WRITE_LAT_BUCKETS: usize = WRITE_LAT_EDGES_US.len() + 1;
+
 /// Live counters of a [`UsbDatagramLink`], shared so a monitor thread can
 /// read them while the link is owned by a session (black-screen debugging).
 #[derive(Debug, Default)]
@@ -32,6 +36,12 @@ pub struct LinkStats {
     pub dg_in: AtomicU64,
     pub dg_out: AtomicU64,
     pub write_errors: AtomicU64,
+    /// Bulk-write latency (`write_all` + `flush`) histogram, for the benchmark: bucket i counts writes
+    /// that took `< WRITE_LAT_EDGES_US[i]` microseconds (last bucket = everything slower).
+    pub write_lat: [AtomicU64; WRITE_LAT_BUCKETS],
+    /// Sum of all write latencies in microseconds and the slowest single write.
+    pub write_us_total: AtomicU64,
+    pub write_us_max: AtomicU64,
     /// Why the reader thread ended / last write error, if any.
     pub last_error: Mutex<Option<String>>,
     /// Opened accessory (bus/address/interface/endpoints); default for TCP.
@@ -45,6 +55,21 @@ impl LinkStats {
         if let Ok(mut g) = self.last_error.lock() {
             *g = Some(m);
         }
+    }
+    /// Records one bulk write that took `us` microseconds.
+    pub fn record_write_us(&self, us: u64) {
+        let i = WRITE_LAT_EDGES_US.iter().position(|&e| us < e).unwrap_or(WRITE_LAT_EDGES_US.len());
+        self.write_lat[i].fetch_add(1, Ordering::Relaxed);
+        self.write_us_total.fetch_add(us, Ordering::Relaxed);
+        self.write_us_max.fetch_max(us, Ordering::Relaxed);
+    }
+    /// Snapshot of the histogram counters.
+    pub fn write_lat_snapshot(&self) -> [u64; WRITE_LAT_BUCKETS] {
+        let mut o = [0u64; WRITE_LAT_BUCKETS];
+        for (d, s) in o.iter_mut().zip(self.write_lat.iter()) {
+            *d = s.load(Ordering::Relaxed);
+        }
+        o
     }
     pub fn location(&self) -> crate::aoa::DeviceLocation {
         self.location.lock().map(|g| *g).unwrap_or_default()
@@ -204,12 +229,14 @@ impl UsbDatagramLink {
                     if pad_usb_short_packet && !batch.is_empty() && batch.len().is_multiple_of(512) {
                         batch.extend_from_slice(&[0u8; 4]);
                     }
+                    let t_write = std::time::Instant::now();
                     if let Err(e) = writer.write_all(&batch).and_then(|_| writer.flush()) {
                         st.write_errors.fetch_add(1, Ordering::Relaxed);
                         st.set_err(format!("write: {e}"));
                         br.store(true, Ordering::Release);
                         return; // dropping wrx makes later sends fail
                     }
+                    st.record_write_us(t_write.elapsed().as_micros() as u64);
                     st.dg_out.fetch_add(recs, Ordering::Relaxed);
                     st.raw_out_bytes.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 }

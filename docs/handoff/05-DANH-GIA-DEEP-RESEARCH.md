@@ -58,3 +58,19 @@ Phân loại: **(a)** đã có sẵn, **(b)** đáng làm ngay, **(c)** hợp l�
 
 - Host log: `USB: link speed=`, `amf: applied hevc rc_skip_frame=false`.
 - Android (RvLog) trên S26+: dòng `decoder caps ... applied keys` có `vendor.rtc-ext-dec-low-latency.enable=1(forced)`; theo dõi `decode_ms` và không có "stall/recreate".
+
+
+## Đo bằng benchmark trong ứng dụng (2026-12-06)
+
+GUI -> "Benchmark" -> "Bắt đầu đo" (~80 s, khi Android đang nhận hình). Báo cáo: `%LOCALAPPDATA%\RemoteView\bench\bench-<time>.md/json` (cũng nằm trong gói "Xuất log"). Bảng ánh xạ số đo -> quyết định:
+
+| Mục | Số cần xem trong báo cáo |
+|---|---|
+| OPT-01 / 11 / 12 / 16 | GPU engine `VideoProcessing`/`3D`/`Copy` của RemoteView (mục "GPU engine - riêng") và so pha `gradient/A` với `gradient/B` (AMF BGRA); màu: kiểm bằng mắt thang xám khi chạy B |
+| OPT-02a / 02b | `static`: `amf.rc_skip_frame`, `amf.profile_level`, `amf.tier` |
+| OPT-03b | `static`: `lan.dscp`; Wi-Fi: RTT p95, mất gói, AIMD rate; Android: RSSI, link speed |
+| OPT-05 | USB: tốc độ liên kết, wMaxPacketSize, thông lượng, độ trễ ghi bulk p50/p95/p99 |
+| OPT-06 / 07 | LAN: gói/s, Mbps, mất gói, FEC floor, socket gửi lỗi / WouldBlock; IDR KB max |
+| OPT-10 / 13b | Android: thermal status + headroom, công suất pin (static vs motion), Hz thực theo pha, ADPF |
+| OPT-04 | Android: decoder + tier + khóa áp dụng, decode p50/p95/p99 |
+| Chung | timer resolution hiệu lực (~1 ms?), encode p99 so với ngân sách khung, CPU/RAM/VRAM |

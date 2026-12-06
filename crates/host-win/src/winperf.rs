@@ -21,7 +21,8 @@ pub fn set_game_priority(on: bool) {
 }
 
 pub fn game_priority() -> bool {
-    GAME_PRIORITY.load(Ordering::Relaxed)
+    // A benchmark A/B phase may override the setting temporarily (never persisted).
+    crate::bench::game_priority_override().unwrap_or_else(|| GAME_PRIORITY.load(Ordering::Relaxed))
 }
 
 /// GPU thread priority applied when `game_priority` is on (range -7..=7, 0 = default).

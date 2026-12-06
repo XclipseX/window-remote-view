@@ -15,6 +15,7 @@ import com.remoteview.client.NativeInputSink
 import com.remoteview.client.RvLog
 import com.remoteview.client.StreamSettings
 import com.remoteview.client.audio.AudioPlayer
+import com.remoteview.client.bench.HostBench
 import com.remoteview.client.decoder.DecoderPolicy
 import com.remoteview.client.decoder.EncodedFrame
 import com.remoteview.client.decoder.LowLatencyDecoder
@@ -301,6 +302,17 @@ class SessionController(
     @Volatile private var adpf: AdpfSession? = null
     @Volatile private var adpfLastFrameMs = 0L
     private val adpfReopenPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Benchmark do host điều khiển (STATE_BENCH): ghi decode/present/nhiệt/pin/Wi-Fi theo pha rồi gửi JSON lên host. */
+    private val bench = HostBench(activity, object : HostBench.Env {
+        override val nativeHandle: Long get() = this@SessionController.nativeHandle
+        override fun decoderInfo() = decoder?.info
+        override fun adpfActive() = adpf?.isActive == true
+        override fun rttMs() = this@SessionController.rttMs
+        override fun lossPercent() = this@SessionController.lossPercent
+        override fun presentedCount() = presenter?.presented?.get() ?: 0L
+        override fun droppedCount() = presenter?.droppedStale?.get() ?: 0L
+    })
     private var surface: Surface? = null
     @Volatile private var effectiveFps = baseFps
     @Volatile private var currentQuality = settings.qualityPercent
@@ -796,6 +808,7 @@ class SessionController(
             if (settings.directPresent) FramePresenter.Mode.DIRECT else FramePresenter.Mode.CHOREOGRAPHER,
             onIdleChanged = null,
         )
+        pres.onPresented = { ts -> bench.onPresented(ts) }
         _streaming.value = false
         dec.onOutput = { index, ptsUs ->
             if (!_streaming.value) _streaming.value = true
@@ -805,6 +818,7 @@ class SessionController(
             pres.onOutput(index, ptsUs)
         }
         dec.onDecodeTiming = { decodeUs ->
+            bench.onDecode(decodeUs)
             val handle = nativeHandle
             if (NativeBridge.available && handle != 0L) {
                 NativeBridge.nativeReportDecodeUs(handle, decodeUs)
@@ -935,6 +949,7 @@ class SessionController(
                 if (!same) startVideo(s) // mime/kích thước/fps đổi (hoặc decoder chưa đúng cấu hình): dựng lại
             }
             NativeBridge.STATE_EXTERNAL_KEYBOARD -> onHostExternalKeyboard(message?.trim() == "1")
+            NativeBridge.STATE_BENCH -> bench.onCommand(message)
             NativeBridge.STATE_TEXT_FOCUS -> TextFocusState.parse(message)?.let { onTextFocus(it) }
             NativeBridge.STATE_LOG_REQUEST -> {
                 val h = nativeHandle
@@ -1008,6 +1023,7 @@ class SessionController(
     fun release() {
         released = true
         established = false
+        bench.shutdown()
         mods.releaseAll()
         hardKb.stop()
         mainHandler.removeCallbacksAndMessages(null)

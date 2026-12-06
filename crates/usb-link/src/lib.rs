@@ -15,7 +15,7 @@ pub mod aoa;
 pub mod framing;
 mod link;
 
-pub use link::{LinkStats, UsbDatagramLink};
+pub use link::{LinkStats, UsbDatagramLink, WRITE_LAT_BUCKETS, WRITE_LAT_EDGES_US};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {

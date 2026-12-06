@@ -32,6 +32,9 @@ class FramePresenter(
     /** Số liệu FPS/1% low/variance của các khung thực sự được trả ra surface. */
     val stats = FrameStats()
 
+    /** Benchmark: gọi cùng lúc với [stats].record (thời điểm ns cùng gốc System.nanoTime). */
+    @Volatile var onPresented: ((Long) -> Unit)? = null
+
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val pending = ArrayList<Int>(4)
@@ -63,6 +66,7 @@ class FramePresenter(
             releaser.releaseAt(index, now)
             presented.incrementAndGet()
             stats.record(now)
+            onPresented?.invoke(now)
             noteFrame()
             return
         }
@@ -91,6 +95,7 @@ class FramePresenter(
         presented.incrementAndGet()
         // frameTimeNanos cùng gốc với System.nanoTime và khớp vsync -> phản ánh nhịp hiển thị thật.
         stats.record(frameTimeNanos)
+        onPresented?.invoke(frameTimeNanos)
         noteFrame()
     }
 
