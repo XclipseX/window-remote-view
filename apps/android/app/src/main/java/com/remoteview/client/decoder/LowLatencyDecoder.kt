@@ -661,6 +661,13 @@ class LowLatencyDecoder(
         val intKeys: List<Pair<String, Int>>,
         /** Đặt MediaFormat.KEY_LATENCY=1 (API 30); chỉ ở bậc đầu của mỗi hãng để bậc sau loại trừ nếu bị từ chối. */
         val latencyHint: Boolean = false,
+        /**
+         * Khóa vendor luôn được đặt dù getSupportedVendorParameters() không liệt kê. Exynos HEVC
+         * (c2.exynos.hevc.*) không khai báo `vendor.rtc-ext-dec-low-latency.enable` nhưng vẫn đọc nó
+         * (Moonlight/Nightjar đặt vô điều kiện). Khóa lạ bị Codec2 bỏ qua; nếu codec treo thì
+         * watchdog 5 s hạ xuống bậc kế (không ép khóa).
+         */
+        val forceKeys: Set<String> = emptySet(),
     ) {
         /** Luôn tạo MediaFormat mới cho mỗi bậc. */
         fun buildFormat(
@@ -698,6 +705,12 @@ class LowLatencyDecoder(
             }
             for ((key, value) in intKeys) {
                 if (supported != null && key !in supported) {
+                    if (key in forceKeys) {
+                        Log.i(TAG, "Ép khóa vendor không khai báo: $key")
+                        appliedKeys?.add("$key=$value(forced)")
+                        f.setInteger(key, value)
+                        continue
+                    }
                     Log.i(TAG, "Bỏ khóa không được hỗ trợ: $key")
                     continue
                 }
@@ -746,6 +759,7 @@ class LowLatencyDecoder(
                         "vendor.sec-dec-output.delay" to 0,
                     ),
                     latencyHint = true,
+                    forceKeys = setOf("vendor.rtc-ext-dec-low-latency.enable"),
                 ),
                 Tier("exynos-1", true, null, listOf("vendor.rtc-ext-dec-low-latency.enable" to 1)),
                 Tier("exynos-2", false, null, listOf("vendor.rtc-ext-dec-low-latency.enable" to 1)),
