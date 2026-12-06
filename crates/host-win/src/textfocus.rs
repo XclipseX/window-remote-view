@@ -516,6 +516,13 @@ mod imp {
     pub fn set_windows_keyboard(show: bool) {
         use std::os::windows::process::CommandExt;
         const NO_WINDOW: u32 = 0x0800_0000;
+        if crate::session_state::desktop_locked() {
+            crate::control::log(
+                crate::control::Level::Info,
+                &format!("keyboard: skip TabTip/OSK on secure desktop (show={show})"),
+            );
+            return;
+        }
         if show {
             let base = std::env::var("CommonProgramFiles").unwrap_or_else(|_| r"C:\Program Files\Common Files".into());
             let tabtip = std::path::Path::new(&base).join(r"microsoft shared\ink\TabTip.exe");

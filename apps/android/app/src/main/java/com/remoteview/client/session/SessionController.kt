@@ -72,7 +72,7 @@ class SessionController(
         activity, sink, settings.touchMode,
         onLocalMove = { dx, dy -> onLocalCursorDelta(dx, dy) },
     ) { s, fx, fy -> view?.applyZoom(s, fx, fy) }
-    private val directTouch = if (usbDisplay && settings.touchMode == TouchMode.DIRECT) DirectTouchMapper(sink) else null
+    private val directTouch = if (settings.touchMode == TouchMode.DIRECT) DirectTouchMapper(sink) else null
     private val baseFps: Int = run {
         val maxHz = DisplayCaps.nativeDisplay(activity).refreshHz
         if (maxHz > 0) minOf(settings.fps, maxHz) else settings.fps

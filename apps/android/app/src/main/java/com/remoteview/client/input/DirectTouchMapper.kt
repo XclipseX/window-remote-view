@@ -7,7 +7,7 @@ import kotlin.math.roundToInt
 // UNBUILT: chưa biên dịch.
 
 /**
- * Chế độ "Màn hình phụ (USB)": cảm ứng trực tiếp 1:1, tuyệt đối chuẩn hóa 0..65535,
+ * Chế độ cảm ứng trực tiếp (USB và LAN khi TouchMode.DIRECT): cảm ứng 1:1, tuyệt đối chuẩn hóa 0..65535,
  * tối đa 10 điểm chạm gửi dưới dạng sự kiện touch (không phải chuột). Không có cử chỉ chuột/zoom cục bộ.
  * Bút S Pen và chuột vẫn do StylusMapper / PointerCaptureController xử lý (trả false ở đây).
  */

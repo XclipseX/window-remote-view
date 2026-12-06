@@ -32,6 +32,8 @@ updated: 2026-12-06
 - [[bugs/2026-12-04-lan-wifi-recv-loop-firewall-beacon]] – Wi-Fi/LAN không chạy: recv loop chết vì WSAECONNRESET, firewall check UTF-16, beacon 1 card, không timeout/IDR/FEC/pacing
 - [[bugs/2026-12-04-amf-color-profile-constant]] – hằng FULL_709 sai (4≠7) và lỗi màu bị nuốt
 - [[bugs/2026-12-06-tearing-gpu-hazards]] – xé hình ngang khi chơi game: thiếu chờ GPU trước ReleaseFrame/AMF, ring ghi đè khi AMF còn đọc; sửa bằng `RV_GPU_SYNC` + lease slot; bench tear
+- [[bugs/2026-12-06-lan-touch-forced-to-mouse]] – qua LAN cảm ứng bị khóa thành chuột vì `DirectTouchMapper` kiểm tra `usbDisplay`
+- [[bugs/2026-12-06-winlogon-keyboard-access-denied-and-osk]] – không gõ được mật khẩu trên Winlogon (`SendInput 0/1` `os error 5`, thiếu helper `winsta0\winlogon`, `TabTip/OSK` trên secure desktop)
 - [[bugs/2026-12-06-amf-bimodal-latency-power-modes]] – Balanced/Turbo encode nhanh hơn Silent (~5.2 ms) nhưng tụt 15–20 fps và hai đỉnh 16–20 ms do `QueryOutput` gắn nhịp capture; sửa bằng `rv-amf-drain` + pha A/B `gradient/G`
 - [[bugs/2026-12-06-frozen-block-reference-corruption]] – khối hình đứng yên trong khi phần còn lại chạy: mất/bỏ khung P không ép IDR (host kênh đầy, client USB tắt phát hiện gap, Android bỏ khung im lặng); sửa + intra refresh + bộ đếm
 - [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`

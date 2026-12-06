@@ -14,8 +14,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
-    SetTokenInformation, TokenPrimary, TokenUIAccess, LUID_AND_ATTRIBUTES, SECURITY_ATTRIBUTES,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess, LUID_AND_ATTRIBUTES,
+    SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -96,6 +98,10 @@ struct RawInjector {
     /// Set when `InjectSyntheticPointerInput` returns `E_ACCESSDENIED` (`0x80070005`) or
     /// `SendInput` returns `0` (blocked by UIPI / Windows 11 LocalSystem isolation on `Default`).
     access_denied_detected: bool,
+    /// True when injecting on Winlogon / secure desktop: converts text to scancodes and logs diagnostics.
+    on_secure_desktop: bool,
+    /// The secure-desktop text->scancode path was logged once (never per keystroke: no password length in logs).
+    secure_text_logged: bool,
 }
 
 // The synthetic device handles are plain handles, used from one thread.
@@ -136,8 +142,12 @@ impl RawInjector {
     /// `display` is the desktop rect of the captured (virtual) display.
     /// Synthetic touch/pen device failures are logged and degraded gracefully so
     /// mouse, keyboard, and `SendSAS` always remain available (including on Winlogon).
-    fn new(display: Rect) -> Result<Self> {
-        let (touch_dev, pen_dev) = create_pointer_devices();
+    fn new(display: Rect, create_pointer: bool) -> Result<Self> {
+        let (touch_dev, pen_dev) = if create_pointer {
+            create_pointer_devices()
+        } else {
+            (None, None)
+        };
         Ok(Self {
             display,
             touch_dev,
@@ -159,7 +169,16 @@ impl RawInjector {
             key_log_at: None,
             key_log_suppressed: 0,
             access_denied_detected: false,
+            on_secure_desktop: !create_pointer,
+            secure_text_logged: false,
         })
+    }
+
+    fn set_secure_desktop(&mut self, secure: bool) {
+        if secure != self.on_secure_desktop {
+            self.secure_text_logged = false;
+        }
+        self.on_secure_desktop = secure;
     }
 
     fn take_access_denied(&mut self) -> bool {
@@ -699,24 +718,36 @@ impl RawInjector {
             let sc = MapVirtualKeyW(u32::from(VK_LSHIFT.0), MAPVK_VK_TO_VSC) as u16;
             if sc != 0 { sc } else { 0x2A }
         };
+        let ctrl_scan = unsafe {
+            let sc = MapVirtualKeyW(u32::from(VK_LCONTROL.0), MAPVK_VK_TO_VSC) as u16;
+            if sc != 0 { sc } else { 0x1D }
+        };
+        let alt_scan = unsafe {
+            let sc = MapVirtualKeyW(u32::from(VK_LMENU.0), MAPVK_VK_TO_VSC) as u16;
+            if sc != 0 { sc } else { 0x38 }
+        };
+        let mut scancode_chars = 0usize;
         for ch in s.chars() {
-            let scancode_mapping: Option<(u16, bool)> = match ch {
-                '\n' => {
+            // On Winlogon/LogonUI, KEYEVENTF_UNICODE (VK_PACKET) is ignored by password controls;
+            // map printable characters (including Shift/Ctrl/AltGr modifiers) to hardware scancodes.
+            let scancode_mapping: Option<(u16, u8)> = match ch {
+                '\n' | '\r' => {
                     let sc = unsafe { MapVirtualKeyW(u32::from(VK_RETURN.0), MAPVK_VK_TO_VSC) as u16 };
-                    (sc != 0).then_some((sc, false))
+                    (sc != 0).then_some((sc, 0))
                 }
                 '\t' => {
                     let sc = unsafe { MapVirtualKeyW(u32::from(VK_TAB.0), MAPVK_VK_TO_VSC) as u16 };
-                    (sc != 0).then_some((sc, false))
+                    (sc != 0).then_some((sc, 0))
                 }
                 '\x20'..='\x7E' => {
                     let res = unsafe { VkKeyScanW(ch as u16) };
                     if res != -1 {
                         let vk = (res & 0xFF) as u16;
                         let mods = ((res >> 8) & 0xFF) as u8;
-                        if mods & !0x01 == 0 {
+                        // Allow Shift (0x01), Ctrl (0x02), Alt (0x04) (including AltGr = Ctrl+Alt).
+                        if mods & !0x07 == 0 {
                             let sc = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
-                            (sc != 0).then_some((sc, (mods & 0x01) != 0))
+                            (sc != 0).then_some((sc, mods))
                         } else {
                             None
                         }
@@ -726,7 +757,17 @@ impl RawInjector {
                 }
                 _ => None,
             };
-            if let Some((scan, need_shift)) = scancode_mapping {
+            if let Some((scan, mods)) = scancode_mapping {
+                scancode_chars += 1;
+                let need_shift = (mods & 0x01) != 0;
+                let need_ctrl = (mods & 0x02) != 0;
+                let need_alt = (mods & 0x04) != 0;
+                if need_ctrl {
+                    v.push(self.key(0, ctrl_scan, KEYEVENTF_SCANCODE));
+                }
+                if need_alt {
+                    v.push(self.key(0, alt_scan, KEYEVENTF_SCANCODE));
+                }
                 if need_shift {
                     v.push(self.key(0, shift_scan, KEYEVENTF_SCANCODE));
                 }
@@ -735,6 +776,12 @@ impl RawInjector {
                 if need_shift {
                     v.push(self.key(0, shift_scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
                 }
+                if need_alt {
+                    v.push(self.key(0, alt_scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+                }
+                if need_ctrl {
+                    v.push(self.key(0, ctrl_scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+                }
             } else {
                 let mut buf = [0u16; 2];
                 for u in ch.encode_utf16(&mut buf).iter().copied() {
@@ -742,6 +789,10 @@ impl RawInjector {
                     v.push(self.key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 }
             }
+        }
+        if self.on_secure_desktop && scancode_chars > 0 && !self.secure_text_logged {
+            self.secure_text_logged = true;
+            crate::control::log(crate::control::Level::Info, "input: secure desktop: typed text injected as scancodes");
         }
         self.send_inputs(&v)
     }
@@ -1010,12 +1061,8 @@ struct InputHelperClient {
 unsafe impl Send for InputHelperClient {}
 
 impl InputHelperClient {
+    /// Spawns `--input-helper` on `winsta0\default` under the logged-on user's token with `TokenUIAccess=1`.
     fn spawn(display: Rect) -> std::result::Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let mut cmdw = wide(&format!("\"{}\" {INPUT_HELPER_FLAG}", exe.to_string_lossy()));
-        let mut desktop = wide(r"winsta0\default");
-
-        // SAFETY: Win32 handles opened below are explicitly closed on all paths.
         unsafe {
             let session = WTSGetActiveConsoleSessionId();
             if session == 0xFFFF_FFFF || session == 0 {
@@ -1068,7 +1115,91 @@ impl InputHelperClient {
                     &format!("input-helper: SetTokenInformation(TokenUIAccess=1) failed (session {session}): {e}"),
                 ),
             }
+            Self::spawn_with_token(display, primary, r"winsta0\default")
+        }
+    }
 
+    /// Spawns `--input-helper` directly on `winsta0\winlogon` under a LocalSystem token bound to
+    /// the active console session (with `TokenUIAccess=0`, matching native Winlogon/LogonUI).
+    /// Used when `--host-worker` (started on `winsta0\default` with `TokenUIAccess=1`) receives
+    /// `SendInput` `ERROR_ACCESS_DENIED` on the Winlogon secure desktop.
+    fn spawn_winlogon(display: Rect) -> std::result::Result<Self, String> {
+        unsafe {
+            let session = WTSGetActiveConsoleSessionId();
+            if session == 0xFFFF_FFFF {
+                return Err(format!("no active console session ({session})"));
+            }
+            let mut me = HANDLE::default();
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE
+                    | TOKEN_QUERY
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID
+                    | TOKEN_ADJUST_PRIVILEGES,
+                &mut me,
+            )
+            .map_err(|e| format!("OpenProcessToken(winlogon): {e}"))?;
+            let _ = enable_privilege(me, "SeTcbPrivilege");
+            let _ = enable_privilege(me, "SeAssignPrimaryTokenPrivilege");
+            let _ = enable_privilege(me, "SeIncreaseQuotaPrivilege");
+
+            let mut primary = HANDLE::default();
+            let dup = DuplicateTokenEx(
+                me,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            );
+            let _ = CloseHandle(me);
+            dup.map_err(|e| format!("DuplicateTokenEx(winlogon): {e}"))?;
+
+            if let Err(e) = SetTokenInformation(
+                primary,
+                TokenSessionId,
+                &session as *const u32 as *const c_void,
+                4,
+            ) {
+                let _ = CloseHandle(primary);
+                return Err(format!("SetTokenInformation(SessionId {session}): {e}"));
+            }
+            // Clear TokenUIAccess on the Winlogon LocalSystem helper so it matches native Winlogon.
+            let ui_access: u32 = 0;
+            let _ = SetTokenInformation(
+                primary,
+                TokenUIAccess,
+                &ui_access as *const u32 as *const c_void,
+                4,
+            );
+            crate::control::log(
+                crate::control::Level::Info,
+                &format!("input-helper: spawning LocalSystem winlogon helper on winsta0\\winlogon (session {session})"),
+            );
+            Self::spawn_with_token(display, primary, r"winsta0\winlogon")
+        }
+    }
+
+    /// Takes ownership of `primary` (always closed inside) and spawns `--input-helper` on `desktop_name`.
+    unsafe fn spawn_with_token(
+        display: Rect,
+        primary: HANDLE,
+        desktop_name: &str,
+    ) -> std::result::Result<Self, String> {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(primary);
+                }
+                return Err(format!("current_exe: {e}"));
+            }
+        };
+        let mut cmdw = wide(&format!("\"{}\" {INPUT_HELPER_FLAG}", exe.to_string_lossy()));
+        let mut desktop = wide(desktop_name);
+        unsafe {
             let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: std::ptr::null_mut(),
@@ -1228,10 +1359,12 @@ impl Drop for InputHelperClient {
 /// 1-byte status codes on stdout.
 pub fn run_input_helper() -> i32 {
     let _ = crate::session_state::set_dpi_aware();
-    let mut raw = match RawInjector::new(Rect::default()) {
+    let secure = crate::session_state::desktop_locked();
+    let mut raw = match RawInjector::new(Rect::default(), !secure) {
         Ok(r) => r,
         Err(_) => return 1,
     };
+    raw.set_secure_desktop(secure);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     if stdout.write_all(&[HELPER_REPLY_READY]).is_err() || stdout.flush().is_err() {
@@ -1313,28 +1446,29 @@ impl InputWorker {
         let mut follower = crate::session_state::DesktopFollower::new(
             "input",
             Duration::from_millis(50),
-            false,
+            true,
         );
         // Attach to the current input desktop ONCE on this clean thread BEFORE calling
         // CreateSyntheticPointerDevice so this thread starts on the exact active desktop.
         let _ = follower.poll_now();
         let mut current_desktop = follower.current_name().map(str::to_string);
-        let mut raw = match RawInjector::new(display) {
+        let start_on_default = !is_system
+            || current_desktop.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("default"));
+        let mut raw = match RawInjector::new(display, start_on_default) {
             Ok(r) => r,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
                 return;
             }
         };
-        if is_system && !current_desktop.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("default")) {
-            raw.destroy_devices();
-        }
+        raw.set_secure_desktop(!start_on_default);
         let _ = ready_tx.send(Ok(()));
 
         let mut helper: Option<InputHelperClient> = None;
         let mut use_helper_on_default = false;
+        let mut use_helper_on_winlogon = false;
         let mut helper_retry_at: Option<Instant> = None;
-        // Touch ids / pen currently held through the UIAccess helper (needs heartbeat too).
+        // Touch ids / pen currently held through the helper (needs heartbeat too).
         let mut helper_touch: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         let mut helper_pen = false;
 
@@ -1344,13 +1478,17 @@ impl InputWorker {
         let switch_desktop = |follower: &mut crate::session_state::DesktopFollower,
                               raw: &mut RawInjector,
                               helper: &mut Option<InputHelperClient>,
-                              current_desktop: &mut Option<String>|
+                              current_desktop: &mut Option<String>,
+                              helper_retry_at: &mut Option<Instant>|
          -> bool {
             raw.destroy_devices();
             *helper = None;
+            *helper_retry_at = None;
             let ok = follower.force_poll();
             *current_desktop = follower.current_name().map(str::to_string);
-            if ok && current_desktop.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("default")) {
+            let on_def = current_desktop.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("default"));
+            raw.set_secure_desktop(!on_def);
+            if ok && on_def {
                 raw.recreate_devices();
             }
             ok
@@ -1366,7 +1504,7 @@ impl InputWorker {
                 Ok(InputCmd::Inject(ev, reply)) => {
                     // Read-only desktop name check (no SetThreadDesktop unless name changed).
                     if follower.peek_desktop_changed().is_some()
-                        && !switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop)
+                        && !switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop, &mut helper_retry_at)
                     {
                         let _ = reply.send(Err(HostError::Os(
                             "desktop switched; respawning input thread".into(),
@@ -1378,21 +1516,31 @@ impl InputWorker {
                         .as_deref()
                         .is_some_and(|n| n.eq_ignore_ascii_case("default"));
 
-                    // If LocalSystem was denied on Default desktop, route Default-desktop input
-                    // through the user-token + TokenUIAccess=1 helper (Winlogon & SAS stay SYSTEM).
+                    // Route through the appropriate desktop-bound helper once direct injection was denied:
+                    // - Default desktop: WTSQueryUserToken + TokenUIAccess=1 on winsta0\default
+                    // - Winlogon/secure desktop: LocalSystem (TokenUIAccess=0) on winsta0\winlogon
+                    let want_helper = if on_default { use_helper_on_default } else { use_helper_on_winlogon };
                     if is_system
-                        && on_default
-                        && use_helper_on_default
+                        && want_helper
                         && !matches!(ev, InputEvent::SecureAttention)
                     {
                         if helper.is_none()
                             && helper_retry_at.is_none_or(|t| Instant::now() >= t)
                         {
-                            match InputHelperClient::spawn(raw.display) {
+                            let spawned = if on_default {
+                                InputHelperClient::spawn(raw.display)
+                            } else {
+                                InputHelperClient::spawn_winlogon(raw.display)
+                            };
+                            match spawned {
                                 Ok(h) => {
                                     crate::control::log(
                                         crate::control::Level::Info,
-                                        &format!("input: user-token UIAccess helper active (pid {})", h.pid),
+                                        &format!(
+                                            "input: {} helper active (pid {})",
+                                            if on_default { "user-token UIAccess" } else { "winlogon" },
+                                            h.pid
+                                        ),
                                     );
                                     helper = Some(h);
                                     helper_retry_at = None;
@@ -1400,7 +1548,10 @@ impl InputWorker {
                                 Err(e) => {
                                     crate::control::log(
                                         crate::control::Level::Warn,
-                                        &format!("input: failed to spawn user-token helper: {e}"),
+                                        &format!(
+                                            "input: failed to spawn {} helper: {e}",
+                                            if on_default { "user-token" } else { "winlogon" }
+                                        ),
                                     );
                                     helper_retry_at = Some(Instant::now() + HELPER_RETRY_BACKOFF);
                                 }
@@ -1436,7 +1587,10 @@ impl InputWorker {
                                 HelperInjectResult::BrokenPipe(msg) => {
                                     crate::control::log(
                                         crate::control::Level::Warn,
-                                        &format!("input: user-token helper disconnected ({msg}); will respawn"),
+                                        &format!(
+                                            "input: {} helper disconnected ({msg}); will respawn",
+                                            if on_default { "user-token" } else { "winlogon" }
+                                        ),
                                     );
                                     helper = None;
                                     helper_retry_at = Some(Instant::now() + Duration::from_secs(2));
@@ -1448,22 +1602,38 @@ impl InputWorker {
                     let res = raw.inject_raw(&ev);
                     let denied = raw.take_access_denied() || is_access_denied_or_zero_send(&res);
                     if is_system
-                        && on_default
-                        && !use_helper_on_default
+                        && !want_helper
                         && !matches!(ev, InputEvent::SecureAttention)
                         && denied
                     {
-                        crate::control::log(
-                            crate::control::Level::Warn,
-                            "input: LocalSystem bị từ chối trên Default desktop (0x80070005 / SendInput 0); chuyển sang tiến trình phụ WTSQueryUserToken + UIAccess (không ngắt video)",
-                        );
-                        use_helper_on_default = true;
+                        if on_default {
+                            crate::control::log(
+                                crate::control::Level::Warn,
+                                "input: LocalSystem bị từ chối trên Default desktop (0x80070005 / SendInput 0); chuyển sang tiến trình phụ WTSQueryUserToken + UIAccess (không ngắt video)",
+                            );
+                            use_helper_on_default = true;
+                        } else {
+                            crate::control::log(
+                                crate::control::Level::Warn,
+                                "input: LocalSystem bị từ chối trên Winlogon desktop (0x80070005 / SendInput 0); chuyển sang tiến trình phụ winsta0\\winlogon (không ngắt video)",
+                            );
+                            use_helper_on_winlogon = true;
+                        }
                         raw.release_all_raw();
-                        match InputHelperClient::spawn(raw.display) {
+                        let spawned = if on_default {
+                            InputHelperClient::spawn(raw.display)
+                        } else {
+                            InputHelperClient::spawn_winlogon(raw.display)
+                        };
+                        match spawned {
                             Ok(mut h) => {
                                 crate::control::log(
                                     crate::control::Level::Info,
-                                    &format!("input: user-token UIAccess helper active (pid {})", h.pid),
+                                    &format!(
+                                        "input: {} helper active (pid {})",
+                                        if on_default { "user-token UIAccess" } else { "winlogon" },
+                                        h.pid
+                                    ),
                                 );
                                 let retry = h.inject(&ev);
                                 helper = Some(h);
@@ -1475,7 +1645,10 @@ impl InputWorker {
                             Err(e) => {
                                 crate::control::log(
                                     crate::control::Level::Warn,
-                                    &format!("input: failed to spawn user-token helper: {e}"),
+                                    &format!(
+                                        "input: failed to spawn {} helper: {e}",
+                                        if on_default { "user-token" } else { "winlogon" }
+                                    ),
                                 );
                                 helper_retry_at = Some(Instant::now() + HELPER_RETRY_BACKOFF);
                             }
@@ -1508,7 +1681,7 @@ impl InputWorker {
                         let _ = done.send(());
                         continue;
                     }
-                    let ok = switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop);
+                    let ok = switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop, &mut helper_retry_at);
                     let _ = done.send(());
                     if !ok {
                         break;
@@ -1519,7 +1692,7 @@ impl InputWorker {
                     if follower.peek_desktop_changed().is_some() {
                         helper_touch.clear();
                         helper_pen = false;
-                        if !switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop) {
+                        if !switch_desktop(&mut follower, &mut raw, &mut helper, &mut current_desktop, &mut helper_retry_at) {
                             break;
                         }
                     }
