@@ -30,6 +30,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.remoteview.client.bench.BenchScreen
+import com.remoteview.client.bench.ChipScreen
 import com.remoteview.client.net.LanLocks
 import com.remoteview.client.net.NetworkWatcher
 import com.remoteview.client.net.UsbTetherDetector
@@ -56,7 +57,7 @@ import kotlinx.coroutines.cancel
 
 private const val LAN_OPEN_OTP = "000000"
 
-internal enum class Screen { HOME, SETTINGS, SESSION, DIAG, BENCH, LOG }
+internal enum class Screen { HOME, SETTINGS, SESSION, DIAG, BENCH, CHIP, LOG }
 
 class MainActivity : ComponentActivity() {
 
@@ -519,7 +520,14 @@ class MainActivity : ComponentActivity() {
             }
             Screen.BENCH -> {
                 BackHandler { screen = Screen.HOME }
-                BenchScreen(onBack = { screen = Screen.HOME })
+                BenchScreen(onBack = { screen = Screen.HOME }, onChip = { screen = Screen.CHIP })
+            }
+            Screen.CHIP -> {
+                BackHandler { screen = Screen.BENCH }
+                ChipScreen(
+                    onBack = { screen = Screen.BENCH },
+                    sessionHandle = { session?.takeIf { it.isConnected }?.nativeHandle ?: 0L },
+                )
             }
             Screen.DIAG -> {
                 BackHandler { screen = Screen.HOME }

@@ -193,6 +193,24 @@ pub struct GpuFrame {
     staging: StagingCache,
 }
 
+/// A GPU frame made from a texture the caller owns (encoder-limits test: no desktop duplication).
+pub(crate) fn synthetic_frame(device: &ID3D11Device, ctx: &ID3D11DeviceContext, texture: ID3D11Texture2D, w: u32, h: u32) -> CapturedFrame {
+    CapturedFrame {
+        width: w,
+        height: h,
+        dirty_rects: 1,
+        accumulated_frames: 1,
+        data: FrameData::Gpu(GpuFrame {
+            texture,
+            nv12: None,
+            device_id: u64::MAX - 1,
+            device: device.clone(),
+            ctx: ctx.clone(),
+            staging: Default::default(),
+        }),
+    }
+}
+
 type StagingCache = std::sync::Arc<std::sync::Mutex<Option<(u32, u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, ID3D11Texture2D)>>>;
 
 impl GpuFrame {

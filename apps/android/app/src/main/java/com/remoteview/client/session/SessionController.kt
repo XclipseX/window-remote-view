@@ -1,5 +1,6 @@
 package com.remoteview.client.session
 
+import com.remoteview.client.perf.RvTrace
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
@@ -1044,11 +1045,14 @@ class SessionController(
             reconnectFrameBarrier = false
         }
         val t0 = System.nanoTime()
+        val traceId = RvTrace.id(ptsUs)
+        RvTrace.begin(RvTrace.JNI_SUBMIT, traceId)
         dec.submit(
             data, ptsUs,
             isKeyFrame = (flags and NativeBridge.FLAG_KEYFRAME) != 0,
             isCodecConfig = (flags and NativeBridge.FLAG_CONFIG) != 0,
         )
+        RvTrace.end(RvTrace.JNI_SUBMIT, traceId)
         // ADPF: báo thời gian CPU thật xử lý một khung (copy vào codec + queue), không phải độ trễ pipeline giải mã.
         val a = adpf
         val nowMs = SystemClock.elapsedRealtime()

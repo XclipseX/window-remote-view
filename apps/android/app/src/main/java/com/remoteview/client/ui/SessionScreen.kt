@@ -302,6 +302,21 @@ fun SessionScreen(
                         .padding(vertical = 6.dp),
                 )
                 Text(
+                    "Ghi Perfetto trace 10 s",
+                    color = Color(0xFF80DEEA),
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .clickable {
+                            Toast.makeText(ctx, "Đang ghi Perfetto 10 s...", Toast.LENGTH_SHORT).show()
+                            com.remoteview.client.perf.PerfettoCapture.start(ctx, 10_000) { o ->
+                                Toast.makeText(ctx, o.message.take(300), Toast.LENGTH_LONG).show()
+                                o.file?.let { com.remoteview.client.bench.ChipReport.shareFile(ctx, it, "application/octet-stream", "Perfetto trace") }
+                            }
+                        }
+                        .padding(vertical = 6.dp),
+                )
+                Text(
                     stringResource(R.string.log_upload),
                     color = Color(0xFFFFB74D),
                     fontSize = 13.sp,

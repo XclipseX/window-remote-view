@@ -41,6 +41,9 @@
         android:theme="@style/Theme.RemoteView"
         tools:targetApi="o">
 
+        <!-- Cho phép `adb shell perfetto` thấy mốc android.os.Trace của app (rv.*) ngay cả bản release. -->
+        <profileable android:shell="true" tools:targetApi="q" />
+
         <!-- appCategory KHÔNG phải "game": tránh Samsung GOS/Game Booster bóp hiệu năng. -->
         <activity
             android:name=".MainActivity"

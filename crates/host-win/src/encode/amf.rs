@@ -432,6 +432,22 @@ impl Drop for AmfContextHandle {
     }
 }
 
+/// Whether AMF can create encoder component `component_id` on `device` (used by the encoder-limits
+/// test to report AV1 availability without changing the streaming path).
+#[cfg(windows)]
+pub fn probe_encoder_component(device: &ID3D11Device, component_id: &str) -> std::result::Result<(), String> {
+    let lib = AmfLibrary::global().map_err(|e| e.to_string())?;
+    let context = AmfContextHandle::create(lib.factory()).map_err(|e| e.to_string())?;
+    let mut r = context.init_dx11(device.as_raw(), AMF_DX11_1);
+    if r != AMF_OK {
+        r = context.init_dx11(device.as_raw(), AMF_DX11_0);
+    }
+    if r != AMF_OK {
+        return Err(format!("InitDX11: {}", result_name(r)));
+    }
+    AmfComponentHandle::create(lib.factory(), &context, component_id).map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[cfg(windows)]
 struct AmfComponentHandle(*mut AMFComponent);
 

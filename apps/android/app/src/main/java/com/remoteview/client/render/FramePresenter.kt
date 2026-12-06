@@ -5,6 +5,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import com.remoteview.client.decoder.FrameReleaser
+import com.remoteview.client.perf.RvTrace
 import java.util.concurrent.atomic.AtomicLong
 
 // UNBUILT: chưa biên dịch.
@@ -38,6 +39,7 @@ class FramePresenter(
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val pending = ArrayList<Int>(4)
+    private val pendingIds = ArrayList<Int>(4) // cookie Perfetto song song với pending
     private var scheduled = false
     @Volatile private var lastFrameMs: Long = 0L
     @Volatile private var idle = false
@@ -60,10 +62,13 @@ class FramePresenter(
     }
 
     /** Callback từ LowLatencyDecoder.onOutput. */
-    fun onOutput(index: Int, @Suppress("UNUSED_PARAMETER") ptsUs: Long) {
+    fun onOutput(index: Int, ptsUs: Long) {
+        val traceId = RvTrace.id(ptsUs)
+        RvTrace.begin(RvTrace.PRESENT, traceId)
         if (mode == Mode.DIRECT) {
             val now = System.nanoTime()
             releaser.releaseAt(index, now)
+            RvTrace.end(RvTrace.PRESENT, traceId)
             presented.incrementAndGet()
             stats.record(now)
             onPresented?.invoke(now)
@@ -72,6 +77,7 @@ class FramePresenter(
         }
         synchronized(lock) {
             pending.add(index)
+            pendingIds.add(traceId)
             if (!scheduled) {
                 scheduled = true
                 main.post { Choreographer.getInstance().postFrameCallback(this) }
@@ -81,17 +87,22 @@ class FramePresenter(
 
     override fun doFrame(frameTimeNanos: Long) {
         val batch: IntArray
+        val ids: IntArray
         synchronized(lock) {
             scheduled = false
             if (pending.isEmpty()) return
             batch = pending.toIntArray()
             pending.clear()
+            ids = pendingIds.toIntArray()
+            pendingIds.clear()
         }
         for (i in 0 until batch.size - 1) {
             releaser.release(batch[i], false)
+            RvTrace.end(RvTrace.PRESENT, ids[i])
             droppedStale.incrementAndGet()
         }
         releaser.releaseAt(batch.last(), frameTimeNanos)
+        RvTrace.end(RvTrace.PRESENT, ids[batch.size - 1])
         presented.incrementAndGet()
         // frameTimeNanos cùng gốc với System.nanoTime và khớp vsync -> phản ánh nhịp hiển thị thật.
         stats.record(frameTimeNanos)
@@ -115,11 +126,17 @@ class FramePresenter(
     /** Trả hết khung đang chờ (gọi trước flush/recreate/stop). */
     fun clear() {
         val batch: IntArray
+        val ids: IntArray
         synchronized(lock) {
             batch = pending.toIntArray()
             pending.clear()
+            ids = pendingIds.toIntArray()
+            pendingIds.clear()
         }
-        for (i in batch) releaser.release(i, false)
+        for (k in batch.indices) {
+            releaser.release(batch[k], false)
+            RvTrace.end(RvTrace.PRESENT, ids[k])
+        }
     }
 
     fun stop() {

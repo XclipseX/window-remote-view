@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.remoteview.client.RvLog
+import com.remoteview.client.perf.RvTrace
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
@@ -587,8 +588,13 @@ class LowLatencyDecoder(
             var flags = 0
             if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
             if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+            val traceId = RvTrace.id(ptsUs)
+            val traced = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+            if (traced) RvTrace.begin(RvTrace.QUEUE_INPUT, traceId)
             c.queueInputBuffer(idx, 0, len, ptsUs, flags)
-            if ((flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+            if (traced) {
+                RvTrace.end(RvTrace.QUEUE_INPUT, traceId)
+                RvTrace.begin(RvTrace.DECODE, traceId)
                 recordEnqueueTime(ptsUs, System.nanoTime())
             }
             if (isKeyFrame) waitingForKey = false
@@ -607,11 +613,15 @@ class LowLatencyDecoder(
     // ---------------------------------------------------------------- đầu ra
 
     override fun release(index: Int, render: Boolean) {
+        RvTrace.begin(RvTrace.RELEASE, index)
         try { codec?.releaseOutputBuffer(index, render) } catch (_: IllegalStateException) {}
+        RvTrace.end(RvTrace.RELEASE, index)
     }
 
     override fun releaseAt(index: Int, renderTimeNs: Long) {
+        RvTrace.begin(RvTrace.RELEASE, index)
         try { codec?.releaseOutputBuffer(index, renderTimeNs) } catch (_: IllegalStateException) {}
+        RvTrace.end(RvTrace.RELEASE, index)
     }
 
     private inner class Callback(private val owner: MediaCodec) : MediaCodec.Callback() {
@@ -629,6 +639,7 @@ class LowLatencyDecoder(
                 runCatching { codec.releaseOutputBuffer(index, false) }
                 return
             }
+            RvTrace.end(RvTrace.DECODE, RvTrace.id(info.presentationTimeUs))
             val decodeUs = recordDequeueTime(info.presentationTimeUs, System.nanoTime())
             if (decodeUs >= 0) {
                 onDecodeTiming?.invoke(decodeUs)

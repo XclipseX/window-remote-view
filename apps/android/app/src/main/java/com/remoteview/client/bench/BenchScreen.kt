@@ -82,7 +82,7 @@ private fun <T> Picker(label: String, value: String, options: List<T>, optionLab
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BenchScreen(onBack: () -> Unit) {
+fun BenchScreen(onBack: () -> Unit, onChip: () -> Unit = {}) {
     val ctx = LocalContext.current
     val nativeRes = remember { BenchDevice.nativeResolution(ctx) }
     val resolutions = remember {
@@ -152,6 +152,7 @@ fun BenchScreen(onBack: () -> Unit) {
             Modifier.fillMaxSize().padding(inner).padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Button(onClick = onChip, modifier = Modifier.fillMaxWidth()) { Text("Giới hạn chip (đo độc lập, không cần laptop) + Perfetto") }
             Text(stringResource(R.string.bench_unplug), style = MaterialTheme.typography.bodySmall)
             if (last?.plugged == true) {
                 Text(stringResource(R.string.bench_plugged_warn), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)

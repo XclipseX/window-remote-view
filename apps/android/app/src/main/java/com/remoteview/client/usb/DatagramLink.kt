@@ -1,5 +1,6 @@
 package com.remoteview.client.usb
 
+import com.remoteview.client.perf.RvTrace
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -132,6 +133,7 @@ abstract class FramedStreamLink(override val name: String) : DatagramLink {
                 val r = input.read(chunk, 0, chunk.size)
                 if (r < 0) throw EOFException("đầu kia đã đóng")
                 if (r == 0) continue
+                RvTrace.counter("rv.datagram_bytes", r.toLong())
                 cBytesIn.addAndGet(r.toLong())
                 if (have + r > acc.size) acc = acc.copyOf(maxOf(acc.size * 2, have + r))
                 System.arraycopy(chunk, 0, acc, have, r)

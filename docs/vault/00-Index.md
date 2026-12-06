@@ -18,6 +18,7 @@ updated: 2026-12-06
 - [[decisions/ADR-0008-usb-and-wifi-simultaneous]] – `--both`: USB + Wi-Fi/LAN cùng lúc, một pipeline encode fan-out tới 2 client (mặc định của GUI và dịch vụ)
 - [[decisions/ADR-0010-capture-nv12-direct-no-bgra-copy]] – capture đổi thẳng bề mặt DXGI sang NV12 (bỏ CopyResource BGRA), màu BT.709 limited nhất quán, game_priority
 - [[decisions/ADR-0011-in-app-benchmark]] – trang Benchmark một nút: đo host + Android theo pha, A/B, báo cáo md/json, gợi ý quyết định OPT-xx
+- [[decisions/ADR-0013-chip-limits-and-perfetto]] – Giới hạn chip độc lập (Android), mốc Perfetto `rv.*` + ProfilingManager, giới hạn encoder laptop
 - [[decisions/ADR-0009-auto-keyboard-text-focus]] – host phát hiện ô nhập chữ (UIA/caret) -> Android tự bật bàn phím (hệ thống+thanh phím / RemoteView / Windows OSK)
 
 ## Known bugs / gotchas
@@ -32,7 +33,7 @@ updated: 2026-12-06
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
 ## Recent sessions
-- [[sessions/2026-12-06]] (boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng; dịch vụ cũ tự cập nhật; bench #2: nguyên nhân 1% low, AMF depth, LTPO)
+- [[sessions/2026-12-06]] (giới hạn chip + Perfetto + giới hạn encoder; boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng; dịch vụ cũ tự cập nhật; bench #2: nguyên nhân 1% low, AMF depth, LTPO)
 - [[sessions/2026-12-04]] (review tối ưu: Android CPU/GC/ADPF/LTPO/decoder, Wi-Fi/LAN, host perf)
 - [[sessions/2026-12-03]] (AMF Direct BGRA + WASAPI + LTPO; fix LAN/Firewall/Watchdog kép; cải tiến idle_fps -> FPS sàn tối thiểu)
 - [[sessions/2026-12-01]] (Always-On SCM non-crash restart, dừng worker trước exit, SHA256SUMS GUI, 4 lỗi High Android)

@@ -116,8 +116,58 @@ pub struct BenchResult {
     pub report: Value,
 }
 
+type EncLimitsResult = std::sync::Arc<std::sync::Mutex<Option<Result<(String, String), String>>>>;
+
+/// "Giới hạn encoder laptop": AMF throughput test on a worker thread (no network, no capture).
+#[derive(Default)]
+pub struct EncLimits {
+    pub running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub progress: std::sync::Arc<std::sync::Mutex<String>>,
+    /// (markdown, saved path) once finished; or an error text.
+    pub result: EncLimitsResult,
+}
+
+impl EncLimits {
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn start(&self) {
+        use std::sync::atomic::Ordering;
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        *self.result.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let (running, cancel, progress, result) = (self.running.clone(), self.cancel.clone(), self.progress.clone(), self.result.clone());
+        std::thread::Builder::new()
+            .name("rv-enc-limits".into())
+            .spawn(move || {
+                let p = progress.clone();
+                let r = rv_host_win::encode_limits::run(
+                    &move |s| *p.lock().unwrap_or_else(|e| e.into_inner()) = s.to_string(),
+                    &cancel,
+                );
+                let out = r.map(|rep| {
+                    let dir = rv_host_win::bench::bench_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    let md = dir.join(format!("bench-encoder-limits-{stamp}.md"));
+                    let _ = std::fs::write(dir.join(format!("bench-encoder-limits-{stamp}.json")), serde_json::to_vec_pretty(&rep.json).unwrap_or_default());
+                    let _ = std::fs::write(&md, rep.md.as_bytes());
+                    (rep.md, md.display().to_string())
+                });
+                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                running.store(false, Ordering::SeqCst);
+            })
+            .ok();
+    }
+}
+
 #[derive(Default)]
 pub struct BenchUi {
+    pub enc: EncLimits,
     pub opts: Opts,
     run: Option<Run>,
     pub result: Option<BenchResult>,

@@ -2072,6 +2072,46 @@ impl App {
                 }
             });
             ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Giới hạn encoder laptop (không cần Android)").strong());
+                ui.weak("Đo AMF mã hóa HEVC/H.264 ở 1280x720 ... 3840x2160 với texture tổng hợp, không mạng, không bắt màn hình: fps tối đa, độ trễ p50/p95 và mức 60-240 fps còn giữ nhịp; kiểm tra AV1 có tạo được không. Không đổi preset/profile. Dừng stream trước khi đo; mất vài phút.");
+                let streaming = self.running && self.status.as_ref().is_some_and(|s| s.state == State::Streaming);
+                let running = self.bench.enc.is_running();
+                ui.horizontal(|ui| {
+                    if running {
+                        if ui.button("Dừng").clicked() {
+                            self.bench.enc.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        ui.label(self.bench.enc.progress.lock().map(|g| g.clone()).unwrap_or_default());
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    } else if ui.add_enabled(!streaming && !self.bench.running(), egui::Button::new("Đo giới hạn encoder")).clicked() {
+                        self.bench.enc.start();
+                    }
+                });
+                if streaming {
+                    ui.colored_label(Color32::from_rgb(230, 160, 40), "Đang stream: dừng host trước khi đo (tránh tranh GPU).");
+                }
+                let res = self.bench.enc.result.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                match res {
+                    Some(Ok((md, path))) => {
+                        ui.weak(path.clone());
+                        ui.horizontal(|ui| {
+                            if ui.button("Sao chép bảng").clicked() {
+                                ui.ctx().copy_text(md.clone());
+                            }
+                            if ui.button("Mở thư mục").clicked() {
+                                crate::logexport::reveal(std::path::Path::new(&path));
+                            }
+                        });
+                        ui.add(egui::TextEdit::multiline(&mut md.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(Color32::from_rgb(230, 70, 70), e);
+                    }
+                    None => {}
+                }
+            });
+            ui.add_space(10.0);
             if let Some(res) = self.bench.result.as_ref() {
                 card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {

@@ -407,6 +407,8 @@ impl AMFVariantStruct {
 
 pub const AMF_COMPONENT_HEVC: &str = "AMFVideoEncoderHW_HEVC";
 pub const AMF_COMPONENT_AVC: &str = "AMFVideoEncoderVCE_AVC";
+/// AV1 encoder component (VCN 4+); only probed by the encoder-limits test, the streaming path has no AV1.
+pub const AMF_COMPONENT_AV1: &str = "AMFVideoEncoder_AV1";
 
 // ---- HEVC (`VideoEncoderHEVC.h`) ----
 
