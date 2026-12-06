@@ -38,3 +38,4 @@ updated: 2026-12-04
 - Bàn giao Gemini: [[../handoff/01-BAO-CAO-BAN-GIAO]]
 - [[sessions/2026-11-27]] (màn ảo SudoVDA, dịch vụ SYSTEM, AMD AMF gốc, OpenH264 đa slice, RTT/decode HUD, LAN UDP, tối ưu FPS 120Hz)
 - [[sessions/2026-11-26]] (USB auto-pair, single exe)
+- [[sessions/2026-12-06]] — boot: khay luôn có, cài đặt worker boot = GUI ([[bugs/2026-12-06-boot-no-tray-and-boot-worker-settings-drift]])

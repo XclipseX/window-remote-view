@@ -136,7 +136,7 @@ impl Default for Config {
             audio_device: None,
             audio_volume: 100,
             audio_muted: false,
-            autostart: false,
+            autostart: true,
             auto_share: true,
             minimize_to_tray: true,
             vdd_auto_declined: false,
@@ -303,7 +303,7 @@ mod tests {
     fn defaults_and_old_config_back_compat() {
         let d = Config::default();
         assert!(d.auto_share);
-        assert!(!d.autostart);
+        assert!(d.autostart);
         assert_eq!(d.display, Display::Virtual);
         assert_eq!(Preset::detect(&d), Some(Preset::Auto));
         // A config.json written before `auto_share` / presets existed still loads.
@@ -316,6 +316,13 @@ mod tests {
         // Explicit opt-out survives a round trip.
         let off: Config = serde_json::from_str(r#"{"auto_share":false}"#).unwrap();
         assert!(!off.auto_share);
+    }
+
+    #[test]
+    fn default_boot_args_equal_gui_defaults() {
+        // A worker started by the service at boot (no service_config.json yet) must run with exactly
+        // the settings the GUI would give it (single source of truth).
+        assert_eq!(rv_host_win::service_proto::default_boot_args(), Config::default().host_args());
     }
 
     #[test]

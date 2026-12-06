@@ -418,10 +418,16 @@ mod imp {
         rv_host_win::control::shared_data_dir().map(|d| d.join("service_config.json"))
     }
 
-    fn load_boot_config() -> ServiceBootConfig {
+    fn load_boot_config() -> (ServiceBootConfig, &'static str) {
         service_config_path()
-            .map(|p| ServiceBootConfig::load_from(&p))
-            .unwrap_or_default()
+            .map(|p| ServiceBootConfig::load_with_source(&p))
+            .unwrap_or_else(|| (ServiceBootConfig::default(), "default_boot_args (no ProgramData)"))
+    }
+
+    /// Persists the live worker args as the boot config (`service_config.json`): the single source of
+    /// truth for every worker the service starts, whoever (boot / GUI) triggered it.
+    fn persist_live_args(args: &[String]) {
+        save_boot_config(true, args);
     }
 
     fn save_boot_config(enabled: bool, args: &[String]) {
@@ -478,11 +484,14 @@ mod imp {
         /// Set while the service reinstalls the display driver: the worker is stopped and not
         /// respawned until the install finished.
         install_hold: bool,
+        /// Where `desired_args` came from (logged with the effective settings at every worker start).
+        args_source: &'static str,
     }
 
     impl DaemonState {
-        fn new(cfg: ServiceBootConfig) -> Self {
+        fn new(cfg: ServiceBootConfig, args_source: &'static str) -> Self {
             Self {
+                args_source,
                 desired_enabled: cfg.enabled,
                 desired_args: cfg.args,
                 active_args: Vec::new(),
@@ -592,16 +601,21 @@ mod imp {
             | SERVICE_ACCEPT_POWEREVENT;
         report(SERVICE_RUNNING, accepted, 0);
 
-        let boot_cfg = load_boot_config();
+        let (boot_cfg, boot_source) = load_boot_config();
+        // A "Thoát hoàn toàn" from a previous session must not stop the GUI from coming back after
+        // the next boot / service start (the marker used to survive reboots forever).
+        if let Some(q) = super::gui_user_quit_path() {
+            let _ = std::fs::remove_file(q);
+        }
         log(
             "info",
             &format!(
-                "running always-on daemon, pipe {PIPE_NAME}, boot_enabled={}, args={}",
+                "running always-on daemon, pipe {PIPE_NAME}, boot_enabled={}, source={boot_source}, args={}",
                 boot_cfg.enabled,
                 boot_cfg.args.join(" ")
             ),
         );
-        let daemon = Arc::new(std::sync::Mutex::new(DaemonState::new(boot_cfg)));
+        let daemon = Arc::new(std::sync::Mutex::new(DaemonState::new(boot_cfg, boot_source)));
         let sup_daemon = daemon.clone();
         let supervisor = thread::spawn(move || {
             // A panic must never leave `worker_running = true` with no supervisor behind it (every
@@ -808,10 +822,10 @@ mod imp {
     fn supervise_worker(daemon: Arc<std::sync::Mutex<DaemonState>>) {
         let mut backoff = Duration::from_secs(1);
         while !STOP.load(Ordering::SeqCst) {
-            let (enabled, args) = {
+            let (enabled, args, args_source) = {
                 let mut g = daemon.lock().unwrap_or_else(|e| e.into_inner());
                 g.restart_requested = false;
-                (g.desired_enabled && !g.install_hold, g.desired_args.clone())
+                (g.desired_enabled && !g.install_hold, g.desired_args.clone(), g.args_source)
             };
             if !enabled {
                 thread::sleep(Duration::from_millis(200));
@@ -825,6 +839,13 @@ mod imp {
             }
 
             log("info", &format!("spawn worker in console session {session}, args: {}", args.join(" ")));
+            log(
+                "info",
+                &format!(
+                    "settings: {} source={args_source}",
+                    rv_host_win::service_proto::LiveSettings::from_args(&args).describe()
+                ),
+            );
             let mut worker = match spawn_worker(&args, session) {
                 Ok(w) => w,
                 Err(m) => {
@@ -1179,7 +1200,38 @@ mod imp {
                 g.client_id = g.client_id.wrapping_add(1);
                 my_id = g.client_id;
                 let already_matching = g.worker_running && g.desired_enabled && g.active_args == args;
-                if already_matching {
+                // Only live-changeable settings differ (fps / idle fps / quality / resolution / audio):
+                // push them to the running worker with set_* commands instead of restarting it, so
+                // the stream is never interrupted and the worker ends up with the GUI's settings.
+                let live_cmds = if g.worker_running && g.desired_enabled && !already_matching && g.worker_stdin.is_some() {
+                    rv_host_win::service_proto::live_update_commands(&g.active_args, &args)
+                } else {
+                    None
+                };
+                if let Some(cmds) = live_cmds {
+                    log(
+                        "info",
+                        &format!(
+                            "GUI attached seamlessly; applying its settings live ({}) source=gui-attach",
+                            rv_host_win::service_proto::LiveSettings::from_args(&args).describe()
+                        ),
+                    );
+                    if let Some(stdin) = g.worker_stdin.as_mut() {
+                        for c in &cmds {
+                            let _ = stdin.write_all(c.as_bytes());
+                        }
+                        let _ = stdin.flush();
+                    }
+                    g.active_args = args.clone();
+                    g.desired_args = args.clone();
+                    g.args_source = "gui-attach";
+                    for line in g.cache.snapshot() {
+                        let _ = otx.send(line);
+                    }
+                    g.client_tx = Some(otx.clone());
+                    drop(g);
+                    save_boot_config(true, &args);
+                } else if already_matching {
                     log("info", "GUI attached seamlessly to running daemon worker (zero disconnect)");
                     for line in g.cache.snapshot() {
                         let _ = otx.send(line);
@@ -1189,6 +1241,7 @@ mod imp {
                     log("info", &format!("GUI configuring daemon worker: {}", args.join(" ")));
                     g.desired_enabled = true;
                     g.desired_args = args.clone();
+                    g.args_source = "gui-attach";
                     if g.worker_running {
                         g.restart_requested = true;
                     }
@@ -1237,6 +1290,24 @@ mod imp {
                 }
                 if let Some(stdin) = g.worker_stdin.as_mut() {
                     let _ = stdin.write_all(&pending_bytes).and_then(|_| stdin.flush());
+                    // Live settings changed in the GUI (set_quality / set_fps / ...) also update the
+                    // persisted boot config, so the next boot's worker has the same settings.
+                    let mut persisted = g.desired_args.clone();
+                    let mut changed = false;
+                    if let Ok(text) = std::str::from_utf8(&pending_bytes) {
+                        for l in text.lines() {
+                            changed |= rv_host_win::service_proto::apply_live_command(&mut persisted, l);
+                        }
+                    }
+                    if changed {
+                        g.desired_args = persisted.clone();
+                        g.active_args = persisted.clone();
+                        g.args_source = "gui-live-command";
+                        drop(g);
+                        persist_live_args(&persisted);
+                    } else {
+                        drop(g);
+                    }
                     pending_bytes.clear();
                 } else {
                     // Worker is still starting up: keep buffered up to 16 KiB and retry on next tick.
@@ -1808,7 +1879,9 @@ mod imp {
                 loop {
                     let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
                     let exe_name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                    if exe_name.eq_ignore_ascii_case("RemoteView.exe") {
+                    // RemoteViewSvc.exe in a user session is the same GUI binary (the service itself
+                    // only ever runs in session 0).
+                    if exe_name.eq_ignore_ascii_case("RemoteView.exe") || exe_name.eq_ignore_ascii_case("RemoteViewSvc.exe") {
                         let mut sess = 0u32;
                         if ProcessIdToSessionId(pe.th32ProcessID, &mut sess).is_ok()
                             && sess == target_session
@@ -1931,7 +2004,10 @@ mod imp {
             if last_relaunch.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
                 continue;
             }
-            let Some(gui_exe) = super::gui_exe_record_path()
+            // The GUI records its own path on every start. Before it ever ran (fresh install, record
+            // lost) fall back to the service binary itself: it is the same exe and starts the GUI
+            // when launched without `--service`, so the tray icon is there after the first logon.
+            let recorded = super::gui_exe_record_path()
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .map(|s| std::path::PathBuf::from(s.trim()))
                 .filter(|p| {
@@ -1940,8 +2016,8 @@ mod imp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| n.to_ascii_lowercase().contains(".old"))
-                })
-            else {
+                });
+            let Some(gui_exe) = recorded.or_else(|| Some(super::service_exe_path()).filter(|p| p.exists())) else {
                 continue;
             };
             last_relaunch = Some(Instant::now());

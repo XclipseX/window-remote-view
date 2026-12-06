@@ -242,8 +242,16 @@ impl App {
         // and no leftover mode from the last session. `minimized` (autostart) behaves the same.
         let _ = minimized;
         cfg.auto_share = true;
+        let mut autostart_err: Option<String> = None;
         if !demo {
             cfg.mode = Mode::Both;
+            // The GUI (tray icon, controls) must always be there after logon, also when the service
+            // already runs the worker since boot: the Run key is forced on and re-pointed at THIS exe
+            // on every launch (an update / moved exe never leaves a stale path).
+            cfg.autostart = true;
+            if util::autostart_supported() {
+                autostart_err = util::set_autostart(true).err();
+            }
             cfg.save();
         }
         let pending_auto_share = !demo;
@@ -288,7 +296,7 @@ impl App {
             connect_after_driver: None,
             local_ip: util::local_ip(),
             demo: None,
-            autostart_msg: None,
+            autostart_msg: autostart_err,
             ctx: cc.egui_ctx.clone(),
             really_quit: false,
             tray,
@@ -1465,8 +1473,7 @@ impl App {
                 None => format!("{} FPS, chất lượng {}%.", self.cfg.fps, self.cfg.quality),
             });
             if util::autostart_supported() {
-                ui.checkbox(&mut self.cfg.autostart, "Tự chạy cùng Windows")
-                    .on_hover_text("Màn hình laptop hỏng: bật mục này để cắm cáp USB là dùng được ngay sau khi khởi động máy.");
+                ui.weak("Tự chạy cùng Windows: luôn bật (biểu tượng khay hiện sau khi đăng nhập).");
                 if let Some(m) = &self.autostart_msg {
                     ui.colored_label(Color32::from_rgb(230, 70, 70), m);
                 }
@@ -1706,10 +1713,9 @@ impl App {
             });
             card(ui, |ui| {
                 ui.label(RichText::new("Hệ thống").strong());
-                ui.add_enabled_ui(util::autostart_supported(), |ui| {
-                    ui.checkbox(&mut self.cfg.autostart, "Khởi động cùng Windows");
-                });
-                if !util::autostart_supported() {
+                if util::autostart_supported() {
+                    ui.weak("Khởi động cùng Windows: luôn bật (RemoteView phải có mặt ở khay hệ thống sau khi đăng nhập).");
+                } else {
                     ui.weak("Chỉ khả dụng trên Windows.");
                 }
                 if let Some(m) = &self.autostart_msg {

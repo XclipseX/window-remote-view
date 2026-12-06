@@ -332,6 +332,16 @@ fn supervise(
         }
         if let Ok(mut g) = stdin_slot.lock() {
             *g = Some(link.stdin);
+            // Attached to the (maybe already running since boot) service worker: push the full live
+            // settings right away so it never keeps boot-time values that differ from the GUI's.
+            if matches!(link.end, LinkEnd::Pipe { .. }) {
+                if let Some(w) = g.as_mut() {
+                    for c in rv_host_win::service_proto::LiveSettings::from_args(&eff_args).commands() {
+                        let _ = w.write_all(c.as_bytes());
+                    }
+                    let _ = w.flush();
+                }
+            }
             if !stripped.is_empty() && !op_sent && matches!(link.end, LinkEnd::Pipe { .. }) {
                 op_sent = true;
                 if let Some(w) = g.as_mut() {

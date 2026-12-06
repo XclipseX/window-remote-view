@@ -246,6 +246,10 @@ impl Default for ServiceBootConfig {
 
 /// Default plug-and-play virtual display arguments for boot-time Winlogon streaming:
 /// USB and Wi-Fi/LAN at the same time (`--both`, ADR-0008).
+///
+/// MUST stay identical (same flags, same order) to the GUI's `Config::default().host_args()`
+/// (test `default_boot_args_equal_gui_defaults` in `apps/win-ui/src/config.rs`): a boot worker that
+/// started from these defaults then behaves exactly like one the GUI starts with default settings.
 pub fn default_boot_args() -> Vec<String> {
     [
         "--both",
@@ -261,6 +265,8 @@ pub fn default_boot_args() -> Vec<String> {
         "auto",
         "--display",
         "virtual",
+        "--audio-volume",
+        "100",
         "--json-status",
     ]
     .into_iter()
@@ -268,14 +274,196 @@ pub fn default_boot_args() -> Vec<String> {
     .collect()
 }
 
+/// Settings of a worker that can be changed while it runs (control commands `set_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSettings {
+    pub fps: u32,
+    pub idle_fps: u32,
+    pub quality: u32,
+    pub width: u32,
+    pub height: u32,
+    pub volume: u32,
+    pub muted: bool,
+}
+
+const LIVE_VALUE_FLAGS: &[&str] = &["--fps", "--idle-fps", "--quality", "--width", "--height", "--audio-volume"];
+
+impl LiveSettings {
+    /// Effective live settings of a worker started with `args` (engine defaults when absent).
+    pub fn from_args(args: &[String]) -> Self {
+        let mut s = Self {
+            fps: 60,
+            idle_fps: 10,
+            quality: rv_session::DEFAULT_QUALITY as u32,
+            width: 0,
+            height: 0,
+            volume: 100,
+            muted: false,
+        };
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let dst = match a.as_str() {
+                "--fps" => &mut s.fps,
+                "--idle-fps" => &mut s.idle_fps,
+                "--quality" => &mut s.quality,
+                "--width" => &mut s.width,
+                "--height" => &mut s.height,
+                "--audio-volume" => &mut s.volume,
+                "--audio-mute" => {
+                    s.muted = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(n) = it.next().and_then(|v| v.parse().ok()) {
+                *dst = n;
+            }
+        }
+        s
+    }
+
+    /// `set_*` command lines (with trailing newline) that apply every live setting to a running worker.
+    pub fn commands(&self) -> Vec<String> {
+        vec![
+            format!("{{\"cmd\":\"set_quality\",\"quality\":{}}}\n", self.quality.clamp(1, 100)),
+            format!("{{\"cmd\":\"set_fps\",\"fps\":{}}}\n", self.fps.clamp(1, 240)),
+            format!("{{\"cmd\":\"set_idle_fps\",\"fps\":{}}}\n", self.idle_fps.min(240)),
+            format!("{{\"cmd\":\"set_resolution\",\"width\":{},\"height\":{}}}\n", self.width, self.height),
+            format!("{{\"cmd\":\"set_audio\",\"muted\":{},\"volume\":{}}}\n", self.muted, self.volume.min(200)),
+        ]
+    }
+
+    /// One log fragment: "fps=120 idle_fps=10 quality=85 ..." (used by the "settings:" start-up log).
+    pub fn describe(&self) -> String {
+        let res = if self.width == 0 && self.height == 0 {
+            "device".to_string()
+        } else {
+            format!("{}x{}", self.width, self.height)
+        };
+        format!(
+            "fps={} idle_fps={} quality={} resolution={res} audio_volume={} audio_muted={}",
+            self.fps, self.idle_fps, self.quality, self.volume, self.muted
+        )
+    }
+}
+
+/// Args minus the live-changeable ones, as a sorted list of `(flag, value)` groups, so two arg
+/// lists compare equal regardless of order when only live settings differ.
+fn non_live_groups(args: &[String]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if LIVE_VALUE_FLAGS.contains(&a.as_str()) {
+            it.next();
+        } else if a == "--audio-mute" {
+            // live
+        } else if VALUE_FLAGS.contains(&a.as_str()) {
+            out.push((a.clone(), it.next().cloned()));
+        } else {
+            out.push((a.clone(), None));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// When `old` and `new` worker args differ ONLY in live-changeable settings, returns the `set_*`
+/// command lines that turn the running worker into `new` (empty = identical); `None` = a restart is
+/// needed (mode, display, codec, encoder, monitor, audio device... differ).
+pub fn live_update_commands(old: &[String], new: &[String]) -> Option<Vec<String>> {
+    if non_live_groups(old) != non_live_groups(new) {
+        return None;
+    }
+    let (o, n) = (LiveSettings::from_args(old), LiveSettings::from_args(new));
+    if o == n {
+        return Some(Vec::new());
+    }
+    Some(n.commands())
+}
+
+fn set_value(args: &mut Vec<String>, flag: &str, val: String) {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        if i + 1 < args.len() {
+            args[i + 1] = val;
+        } else {
+            args.push(val);
+        }
+    } else {
+        args.push(flag.to_string());
+        args.push(val);
+    }
+}
+
+/// Folds a live control command line (`set_quality`, `set_fps`, `set_idle_fps`, `set_resolution`,
+/// `set_audio`) into the worker `args`, so the persisted boot config follows every live change.
+/// Returns true when `args` changed.
+pub fn apply_live_command(args: &mut Vec<String>, line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return false };
+    let Some(cmd) = v.get("cmd").and_then(|c| c.as_str()) else { return false };
+    let before = args.clone();
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    match cmd {
+        "set_quality" => {
+            if let Some(q) = num("quality").filter(|q| (1..=100).contains(q)) {
+                set_value(args, "--quality", q.to_string());
+            }
+        }
+        "set_fps" => {
+            if let Some(f) = num("fps").filter(|f| (1..=240).contains(f)) {
+                set_value(args, "--fps", f.to_string());
+            }
+        }
+        "set_idle_fps" => {
+            if let Some(f) = num("fps").filter(|f| *f <= 240) {
+                set_value(args, "--idle-fps", f.to_string());
+            }
+        }
+        "set_resolution" => {
+            if let (Some(w), Some(h)) = (num("width"), num("height")) {
+                if (w, h) == (0, 0) {
+                    let mut i = 0;
+                    while i < args.len() {
+                        if args[i] == "--width" || args[i] == "--height" {
+                            args.drain(i..(i + 2).min(args.len()));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else if (16..=16384).contains(&w) && (16..=16384).contains(&h) {
+                    set_value(args, "--width", w.to_string());
+                    set_value(args, "--height", h.to_string());
+                }
+            }
+        }
+        "set_audio" => {
+            if let (Some(muted), Some(vol)) = (v.get("muted").and_then(|x| x.as_bool()), num("volume")) {
+                if vol <= 200 {
+                    set_value(args, "--audio-volume", vol.to_string());
+                    args.retain(|a| a != "--audio-mute");
+                    if muted {
+                        args.push("--audio-mute".into());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    *args != before
+}
+
 impl ServiceBootConfig {
     /// Loads and validates `service_config.json`, falling back to defaults if missing or corrupt.
     pub fn load_from(path: &std::path::Path) -> Self {
+        Self::load_with_source(path).0
+    }
+
+    /// Like [`Self::load_from`], also telling where the settings came from (for the start-up log).
+    pub fn load_with_source(path: &std::path::Path) -> (Self, &'static str) {
         let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+            return (Self::default(), "default_boot_args (service_config.json missing)");
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return Self::default();
+            return (Self::default(), "default_boot_args (service_config.json corrupt)");
         };
         let enabled = v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
         let parsed_args = v.get("args").and_then(|a| a.as_array()).and_then(|arr| {
@@ -283,9 +471,13 @@ impl ServiceBootConfig {
                 .map(|x| x.as_str().map(str::to_string))
                 .collect::<Option<Vec<String>>>()
         });
+        let mut source = "service_config.json";
         let mut args = parsed_args
             .and_then(|a| validate_worker_args(&a).ok())
-            .unwrap_or_else(default_boot_args);
+            .unwrap_or_else(|| {
+                source = "default_boot_args (service_config.json args invalid)";
+                default_boot_args()
+            });
         if !args.iter().any(|a| a == "--both") {
             for a in &mut args {
                 if a == "--usb" {
@@ -293,7 +485,7 @@ impl ServiceBootConfig {
                 }
             }
         }
-        Self { enabled, args }
+        (Self { enabled, args }, source)
     }
 
     /// Saves `service_config.json` (best effort).
@@ -491,6 +683,49 @@ impl io::Write for ChanWriter {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    fn sv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn live_settings_roundtrip_and_diff() {
+        let base = default_boot_args();
+        assert_eq!(live_update_commands(&base, &base), Some(vec![]));
+        let mut changed = base.clone();
+        assert!(apply_live_command(&mut changed, r#"{"cmd":"set_quality","quality":70}"#));
+        assert!(apply_live_command(&mut changed, r#"{"cmd":"set_idle_fps","fps":0}"#));
+        assert!(!apply_live_command(&mut changed, r#"{"cmd":"set_idle_fps","fps":0}"#));
+        assert!(apply_live_command(&mut changed, r#"{"cmd":"set_resolution","width":2560,"height":1600}"#));
+        assert!(apply_live_command(&mut changed, r#"{"cmd":"set_audio","muted":true,"volume":50}"#));
+        let l = LiveSettings::from_args(&changed);
+        assert_eq!((l.quality, l.idle_fps, l.width, l.height, l.volume, l.muted), (70, 0, 2560, 1600, 50, true));
+        assert!(validate_worker_args(&changed).is_ok());
+        let cmds = live_update_commands(&base, &changed).expect("live only");
+        assert_eq!(cmds.len(), 5);
+        assert!(apply_live_command(&mut changed, r#"{"cmd":"set_resolution","width":0,"height":0}"#));
+        assert_eq!(LiveSettings::from_args(&changed).width, 0);
+        // Non-live difference (display) needs a restart.
+        let mut other = base.clone();
+        let i = other.iter().position(|a| a == "virtual").unwrap();
+        other[i] = "mirror".into();
+        assert_eq!(live_update_commands(&base, &other), None);
+        assert_eq!(live_update_commands(&sv(&["--usb"]), &sv(&["--both"])), None);
+    }
+
+    #[test]
+    fn boot_config_source_is_reported() {
+        let dir = std::env::temp_dir().join(format!("rv-src-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("service_config.json");
+        let _ = std::fs::remove_file(&p);
+        assert!(ServiceBootConfig::load_with_source(&p).1.starts_with("default_boot_args"));
+        ServiceBootConfig { enabled: true, args: sv(&["--both", "--fps", "90", "--json-status"]) }.save_to(&p).unwrap();
+        let (c, src) = ServiceBootConfig::load_with_source(&p);
+        assert_eq!(src, "service_config.json");
+        assert_eq!(LiveSettings::from_args(&c.args).fps, 90);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn service_ops_are_extracted_and_commands_kept() {

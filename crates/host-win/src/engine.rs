@@ -2562,6 +2562,23 @@ fn run(argv: Vec<String>) -> Result<(), String> {
     for ig in &a.ignored {
         warn!("bỏ qua tham số không biết: {ig} (khác phiên bản giữa GUI/dịch vụ/host?)");
     }
+    // Effective settings of THIS worker (the service logs the same line with its `source=`), so a
+    // boot-started and a GUI-started worker can be compared at a glance in the log.
+    info!(
+        "settings: fps={} idle_fps={} quality={} mode={} display={} codec={:?} encoder={:?} size={}x{} audio_volume={} audio_muted={} game_priority={} source=worker-args",
+        a.fps,
+        a.idle_fps,
+        a.quality,
+        match a.mode { Mode::Auto => "auto", Mode::Usb => "usb", Mode::Adb => "adb", Mode::Lan => "lan", Mode::Both => "both" },
+        if a.virtual_primary { "virtual" } else if a.mirror { "mirror" } else { "extend" },
+        a.codec,
+        a.encoder,
+        a.width,
+        a.height,
+        a.audio_volume,
+        a.audio_muted,
+        a.game_priority
+    );
     crate::winperf::set_game_priority(a.game_priority);
     let _timer = HighResTimerGuard::new();
     let dpi_line = crate::session_state::set_dpi_aware();

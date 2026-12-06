@@ -34,7 +34,7 @@ mod imp {
         IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
         WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, KillTimer, SetTimer, RegisterWindowMessageW,
     };
 
     const TRAY_ICON_ID: u32 = 1;
@@ -44,13 +44,37 @@ mod imp {
     const CMD_SHOW: usize = 1001;
     const CMD_QUIT: usize = 1003;
 
+    /// Retry timer for `NIM_ADD`: at logon the GUI can start before Explorer's taskbar exists, and
+    /// `Shell_NotifyIconW(NIM_ADD)` then fails (no tray icon for the whole session).
+    const TIMER_ADD_RETRY: usize = 1;
+    const ADD_RETRY_MS: u32 = 2000;
+
     static NEXT_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
+    /// Registered "TaskbarCreated" message (Explorer restarted / taskbar finally ready): re-add the icon.
+    static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     struct TrayState {
         tx: mpsc::Sender<TrayAction>,
         ctx: eframe::egui::Context,
         tooltip: Arc<Mutex<String>>,
         icon_added: bool,
+        hicon: isize,
+    }
+
+    /// Adds the notification icon; true when the shell accepted it.
+    unsafe fn try_add_icon(hwnd: HWND, state: &mut TrayState) -> bool {
+        if state.icon_added {
+            return true;
+        }
+        let mut nid = base_nid(hwnd);
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY_CALLBACK;
+        nid.hIcon = windows::Win32::UI::WindowsAndMessaging::HICON(state.hicon as *mut c_void);
+        if let Ok(tip) = state.tooltip.lock() {
+            write_tip(&mut nid.szTip, &tip);
+        }
+        state.icon_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        state.icon_added
     }
 
     pub struct TrayHandle {
@@ -152,6 +176,7 @@ mod imp {
             ctx,
             tooltip: Arc::clone(&tooltip),
             icon_added: false,
+            hicon: 0,
         }));
 
         let hwnd = match unsafe {
@@ -189,27 +214,16 @@ mod imp {
                 .unwrap_or_default()
         };
 
-        let mut nid = base_nid(hwnd);
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY_CALLBACK;
-        nid.hIcon = hicon;
-        if let Ok(tip) = tooltip.lock() {
-            write_tip(&mut nid.szTip, &tip);
-        }
-
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
-        if !added {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-                drop(Box::from_raw(state_ptr));
-                let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
-            }
-            let _ = ready_tx.send(None);
-            return;
-        }
-
         unsafe {
-            (*state_ptr).icon_added = true;
+            (*state_ptr).hicon = hicon.0 as isize;
+            let tb = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+            WM_TASKBAR_CREATED.store(tb, Ordering::Relaxed);
+            // Not fatal when the shell is not up yet (autostart at logon): keep the tray thread
+            // alive and retry until Explorer accepts the icon, instead of never having one.
+            if !try_add_icon(hwnd, &mut *state_ptr) {
+                rv_host_win::logfile::write_line("warn", "tray: Shell_NotifyIcon(NIM_ADD) failed (taskbar not ready?); retrying every 2 s");
+                SetTimer(Some(hwnd), TIMER_ADD_RETRY, ADD_RETRY_MS, None);
+            }
         }
 
         if ready_tx.send(Some(hwnd.0 as isize)).is_err() {
@@ -271,6 +285,24 @@ mod imp {
                             show_context_menu(hwnd, state);
                         }
                         _ => {}
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_ADD_RETRY => {
+                if !state_ptr.is_null() && try_add_icon(hwnd, &mut *state_ptr) {
+                    let _ = KillTimer(Some(hwnd), TIMER_ADD_RETRY);
+                    rv_host_win::logfile::write_line("info", "tray: icon added after retry");
+                }
+                LRESULT(0)
+            }
+            m if m != 0 && m == WM_TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                // Explorer (re)started: the old icon is gone; add it again.
+                if !state_ptr.is_null() {
+                    let st = &mut *state_ptr;
+                    st.icon_added = false;
+                    if !try_add_icon(hwnd, st) {
+                        SetTimer(Some(hwnd), TIMER_ADD_RETRY, ADD_RETRY_MS, None);
                     }
                 }
                 LRESULT(0)
