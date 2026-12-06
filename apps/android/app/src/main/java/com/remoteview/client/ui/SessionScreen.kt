@@ -80,7 +80,6 @@ fun SessionScreen(
     showFpsHud: Boolean = false,
     onFpsHudChanged: (Boolean) -> Unit = {},
 ) {
-    val usb = controller.usbDisplay
     val view = LocalView.current
     run {
         // Mọi phiên: immersive toàn màn hình, ẩn thanh hệ thống, tắt cạnh tai thỏ, luôn sáng.

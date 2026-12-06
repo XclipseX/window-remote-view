@@ -73,11 +73,11 @@ object DisplayCaps {
         val targetFps = if (nd.refreshHz > 0) minOf(settings.fps, nd.refreshHz) else settings.fps
         fun even(v: Float) = ((v.toInt() / 2) * 2).coerceAtLeast(2)
         return JSONObject().apply {
-            put("mode", if (usbDisplay) "usb_display" else "mirror")
+            put("mode", "usb_display") // USB và LAN giống hệt nhau: host dùng setting --display của GUI
             put("display_width", even(nd.width * k))
             put("display_height", even(nd.height * k))
             put("display_refresh_hz", targetFps)
-            put("create_virtual_display", usbDisplay)
+            put("create_virtual_display", true)
             put("touch", JSONObject().put("max_points", 10).put("absolute_max", 65535))
             put("otp", otp ?: settings.usbOtp)
             put("device_name", deviceName)

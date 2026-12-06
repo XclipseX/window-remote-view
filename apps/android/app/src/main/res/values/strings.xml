@@ -36,7 +36,7 @@
     <string name="settings_direct_present_hint">Hiện khung ngay khi giải mã xong, bỏ đồng bộ Choreographer</string>
     <string name="settings_audio">Âm thanh</string>
     <string name="settings_audio_hint">Phát âm thanh của máy tính (48 kHz stereo, độ trễ thấp)</string>
-    <string name="settings_usb_mod_bar">Hiện thanh phím ở chế độ Hiển thị màn hình laptop</string>
+    <string name="settings_usb_mod_bar">Hiện thanh phím đặc biệt (Ctrl/Alt/Shift/Win)</string>
     <string name="settings_usb_mod_bar_hint">Mặc định ẩn để dùng trọn màn hình</string>
     <string name="settings_trackpad">Chế độ Trackpad (con trỏ tương đối)</string>
 

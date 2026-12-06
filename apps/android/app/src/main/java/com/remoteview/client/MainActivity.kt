@@ -566,7 +566,7 @@ class MainActivity : ComponentActivity() {
                     }
                     SessionScreen(
                         s,
-                        showModifierBar = !s.usbDisplay || settings.usbShowModifierBar,
+                        showModifierBar = settings.usbShowModifierBar, // một setting chung cho USB và LAN
                         debugEnabled = settings.debugOverlay,
                         showFpsHud = settings.showFpsHud,
                         onFpsHudChanged = { on -> settings = settings.copy(showFpsHud = on).also { repo.save(it) } },

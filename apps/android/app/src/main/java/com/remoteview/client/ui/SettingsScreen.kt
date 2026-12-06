@@ -242,6 +242,10 @@ private fun CategoryContent(
                 onChange(settings.copy(noAutoKbWithExternal = it))
             }
             RowDivider()
+            SwitchRow(R.string.settings_usb_mod_bar, R.string.settings_usb_mod_bar_hint, settings.usbShowModifierBar) {
+                onChange(settings.copy(usbShowModifierBar = it))
+            }
+            RowDivider()
             Column(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.s)) {
                 Text(stringResource(R.string.settings_kb_mode), style = MaterialTheme.typography.titleMedium)
                 Text(
@@ -260,9 +264,6 @@ private fun CategoryContent(
         Category.USB -> {
             SwitchRow(R.string.settings_usb_auto, R.string.settings_usb_auto_hint, settings.autoConnectUsb) {
                 onChange(settings.copy(autoConnectUsb = it))
-            }
-            SwitchRow(R.string.settings_usb_mod_bar, R.string.settings_usb_mod_bar_hint, settings.usbShowModifierBar) {
-                onChange(settings.copy(usbShowModifierBar = it))
             }
         }
         Category.DEBUG -> {
