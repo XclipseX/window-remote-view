@@ -238,6 +238,8 @@ class SessionController(
         healRefMs = SystemClock.elapsedRealtime()
         mainHandler.removeCallbacks(videoHeal)
         if (!released && surface != null) mainHandler.postDelayed(videoHeal, HEAL_POLL_MS)
+        mainHandler.removeCallbacks(pinWatch)
+        if (!released && surface != null && DYNAMIC_REFRESH_PIN) mainHandler.postDelayed(pinWatch, PIN_WATCH_MS)
     }
 
     /** Main thread. Backoff 2s, 4s, 8s, 16s, 16s...; mỗi lần đều ghi log. */
@@ -690,7 +692,7 @@ class SessionController(
     // --- Khoá tần số quét động (LTPO) ---
     // preferredDisplayModeId ghim cứng 120 Hz có thể chặn LTPO hạ tần số khi nội dung chậm/tĩnh. Chỉ ghim khi tốc độ
     // khung giải mã thật sự cao; bỏ ghim khi thấp kéo dài (host có sàn FPS khi tĩnh). Mọi chuyển đổi đều ghi log.
-    private var refreshPinned = false
+    @Volatile private var refreshPinned = false
     private var pinOutSeen = 0L
     private var pinSampleMs = 0L
     private var pinLastChangeMs = 0L
@@ -713,16 +715,75 @@ class SessionController(
         }
         if (now - pinLastChangeMs < PIN_MIN_HOLD_MS) return
         if (refreshPinned && pinLowSinceMs != 0L && now - pinLowSinceMs >= PIN_IDLE_MS) {
-            DisplayLock.unlockRefresh(activity)
-            refreshPinned = false
-            pinLastChangeMs = now
-            RvLog.i("display: bỏ ghim mode (rate=${"%.1f".format(rate)} fps < $PIN_LOW_FPS) -> ${DisplayLock.describe(activity)}")
-            mainHandler.postDelayed({ if (!released) RvLog.i("display: sau 1s ${DisplayLock.describe(activity)}") }, 1000)
+            unpinRefresh(now, "rate=${"%.1f".format(rate)} fps < $PIN_LOW_FPS trong ${now - pinLowSinceMs}ms", byGap = false)
         } else if (!refreshPinned && rate >= PIN_HIGH_FPS) {
-            DisplayLock.lockHighestRefresh(activity)
-            refreshPinned = true
-            pinLastChangeMs = now
-            RvLog.i("display: ghim lại mode (rate=${"%.1f".format(rate)} fps) -> ${DisplayLock.describe(activity)}")
+            pinRefresh(now, "rate=${"%.1f".format(rate)} fps")
+        }
+    }
+
+    /** Main thread. Bỏ ghim mode (LTPO tự hạ tần số). Mọi chuyển đổi đều ghi log kèm trạng thái màn hình. */
+    private fun unpinRefresh(now: Long, why: String, byGap: Boolean) {
+        if (!refreshPinned || released) return
+        DisplayLock.unlockRefresh(activity)
+        surface?.let { DisplayLock.releaseFrameRate(it) }
+        refreshPinned = false
+        pinUnlockedByGap = byGap
+        pinLastChangeMs = now
+        RvLog.i("display: BỎ ghim mode ($why) -> ${DisplayLock.describe(activity)}")
+        mainHandler.postDelayed({ if (!released) RvLog.i("display: sau 1s ${DisplayLock.describe(activity)}") }, 1000)
+    }
+
+    /** Main thread. Ghim lại mode refresh cao nhất. */
+    private fun pinRefresh(now: Long, why: String) {
+        pinRepinPosted.set(false)
+        if (refreshPinned || released || surface == null) return
+        DisplayLock.lockHighestRefresh(activity)
+        surface?.let { DisplayLock.applyFrameRate(it, effectiveFps.toFloat()) }
+        refreshPinned = true
+        pinUnlockedByGap = false
+        pinLastChangeMs = now
+        pinLowSinceMs = 0L
+        RvLog.i("display: GHIM lại mode ($why) -> ${DisplayLock.describe(activity)}")
+    }
+
+    // Tĩnh thật: không khung mới nào >= PIN_GAP_MS (host sàn FPS = 0 / màn hình không đổi) -> bỏ ghim ngay (không chờ tính
+    // rate 3 s như trước), và ghim lại NGAY khung kế tiếp. Với sàn FPS > 0 (khung lặp đều) vẫn dùng đường rate ở trên +
+    // phát hiện "cụm" khung (>= 4 khung trong PIN_BURST_MS) để ghim lại tức thì.
+    @Volatile private var lastFrameOutMs = 0L
+    @Volatile private var pinUnlockedByGap = false
+    private val pinRepinPosted = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pinRing = LongArray(4)          // chỉ thread callback codec đụng vào
+    private var pinRingIdx = 0
+
+    private val pinWatch = object : Runnable {
+        override fun run() {
+            if (released || surface == null) return
+            try {
+                val now = SystemClock.elapsedRealtime()
+                val last = lastFrameOutMs
+                if (DYNAMIC_REFRESH_PIN && refreshPinned && last != 0L && now - last >= PIN_GAP_MS) {
+                    unpinRefresh(now, "không có khung mới ${now - last}ms >= ${PIN_GAP_MS}ms", byGap = true)
+                }
+            } catch (t: Throwable) {
+                RvLog.w("pinWatch lỗi", t)
+            }
+            mainHandler.postDelayed(this, PIN_WATCH_MS)
+        }
+    }
+
+    /** Thread callback codec, mỗi khung giải mã xong: ghim lại tức thì sau lúc tĩnh / khi có cụm khung dày. */
+    private fun onFrameForPin() {
+        if (!DYNAMIC_REFRESH_PIN) return
+        val now = SystemClock.elapsedRealtime()
+        lastFrameOutMs = now
+        pinRing[pinRingIdx] = now
+        pinRingIdx = (pinRingIdx + 1) and 3
+        if (refreshPinned) return
+        val oldest = pinRing[pinRingIdx]
+        val burst = oldest != 0L && now - oldest <= PIN_BURST_MS
+        if ((pinUnlockedByGap || burst) && pinRepinPosted.compareAndSet(false, true)) {
+            val why = if (pinUnlockedByGap) "khung mới sau lúc tĩnh" else "cụm 4 khung trong ${now - oldest}ms"
+            mainHandler.post { pinRefresh(SystemClock.elapsedRealtime(), why) }
         }
     }
 
@@ -760,6 +821,8 @@ class SessionController(
         surface = s
         DisplayLock.lockHighestRefresh(activity)
         refreshPinned = true
+        pinUnlockedByGap = false
+        lastFrameOutMs = 0L
         DisplayLock.applyFrameRate(s, effectiveFps.toFloat())
 
         // Chỉ dựng decoder khi đã biết cấu hình luồng; chưa có thì chờ STATE_STREAM_CONFIG (hoặc dự phòng).
@@ -812,6 +875,7 @@ class SessionController(
         _streaming.value = false
         dec.onOutput = { index, ptsUs ->
             if (!_streaming.value) _streaming.value = true
+            onFrameForPin()
             if (established && _reconnecting.value && !reconnectFrameBarrier) {
                 _reconnecting.value = false
             }
@@ -1015,6 +1079,7 @@ class SessionController(
     fun onSurfaceDestroyed() {
         mainHandler.removeCallbacks(configFallback)
         mainHandler.removeCallbacks(videoHeal)
+        mainHandler.removeCallbacks(pinWatch)
         stopVideo()
         adpf?.close(); adpf = null
         surface = null
@@ -1064,8 +1129,13 @@ class SessionController(
         const val DYNAMIC_REFRESH_PIN = true
         const val PIN_LOW_FPS = 45f
         const val PIN_HIGH_FPS = 70f
-        const val PIN_IDLE_MS = 3000L
-        const val PIN_MIN_HOLD_MS = 3000L
+        const val PIN_IDLE_MS = 1000L
+        const val PIN_MIN_HOLD_MS = 1000L
+        /** Không khung mới >= ngần này -> tĩnh thật: bỏ ghim 120 Hz ngay. */
+        const val PIN_GAP_MS = 500L
+        const val PIN_WATCH_MS = 100L
+        /** >= 4 khung trong khoảng này (~> 50 fps) -> ghim lại tức thì. */
+        const val PIN_BURST_MS = 60L
         const val LOG_UPLOAD_MIN_INTERVAL_MS = 3000L
     }
 }

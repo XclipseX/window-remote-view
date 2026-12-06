@@ -30,6 +30,8 @@ pub struct Step {
     pub secs: u32,
     pub amf_input: Option<&'static str>,
     pub game_priority: Option<bool>,
+    /// `Some(false)` = A/B with the synchronous AMF submit-then-wait path.
+    pub amf_pipeline: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,11 +42,13 @@ pub struct Opts {
     pub ab_amf: bool,
     /// A/B: repeat the gradient phase with `game_priority` off.
     pub ab_prio: bool,
+    /// A/B: repeat the gradient phase with the synchronous AMF submit path (pipelining off).
+    pub ab_pipe: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { game: true, ab_amf: true, ab_prio: false }
+        Self { game: true, ab_amf: true, ab_prio: false, ab_pipe: true }
     }
 }
 
@@ -52,18 +56,21 @@ impl Default for Opts {
 /// name of the baseline phase they are compared against.
 pub fn plan(o: Opts) -> Vec<Step> {
     let mut v = vec![
-        Step { name: "static", variant: "A", pattern: Pattern::None, secs: 10, amf_input: None, game_priority: None },
-        Step { name: "scroll", variant: "A", pattern: Pattern::Scroll, secs: 20, amf_input: None, game_priority: None },
-        Step { name: "gradient", variant: "A", pattern: Pattern::Gradient, secs: 20, amf_input: None, game_priority: None },
+        Step { name: "static", variant: "A", pattern: Pattern::None, secs: 10, amf_input: None, game_priority: None, amf_pipeline: None },
+        Step { name: "scroll", variant: "A", pattern: Pattern::Scroll, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None },
+        Step { name: "gradient", variant: "A", pattern: Pattern::Gradient, secs: 20, amf_input: None, game_priority: None, amf_pipeline: None },
     ];
     if o.game {
-        v.push(Step { name: "game", variant: "A", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None });
+        v.push(Step { name: "game", variant: "A", pattern: Pattern::Game, secs: 15, amf_input: None, game_priority: None, amf_pipeline: None });
     }
     if o.ab_amf {
-        v.push(Step { name: "gradient", variant: "B", pattern: Pattern::Gradient, secs: 15, amf_input: Some("bgra"), game_priority: None });
+        v.push(Step { name: "gradient", variant: "B", pattern: Pattern::Gradient, secs: 15, amf_input: Some("bgra"), game_priority: None, amf_pipeline: None });
     }
     if o.ab_prio {
-        v.push(Step { name: "gradient", variant: "C", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: Some(false) });
+        v.push(Step { name: "gradient", variant: "C", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: Some(false), amf_pipeline: None });
+    }
+    if o.ab_pipe {
+        v.push(Step { name: "gradient", variant: "D", pattern: Pattern::Gradient, secs: 15, amf_input: None, game_priority: None, amf_pipeline: Some(false) });
     }
     v
 }
@@ -208,6 +215,7 @@ impl BenchUi {
             variant: Some(s.variant.to_string()),
             amf_input: s.amf_input,
             game_priority: s.game_priority,
+            amf_pipeline: s.amf_pipeline,
         }
     }
 
@@ -420,12 +428,13 @@ pub fn host_table(report: &Value) -> (Vec<&'static str>, Vec<Vec<String>>) {
     for p in report.get("phases").and_then(Value::as_array).into_iter().flatten() {
         let name = format!("{}/{}", p.get("name").and_then(Value::as_str).unwrap_or("?"), p.get("variant").and_then(Value::as_str).unwrap_or("A"));
         let own = |t: &str| fmt(n(p, &["system", "gpu_engine_own", t, "mean"]));
+        let vp = fmt(rv_host_win::bench::gpu_mean(p, "gpu_engine_own", rv_host_win::bench::ENG_VIDEO_PROC));
         rows.push(vec![
             name,
             format!("{} / {}", fmt(n(p, &["send", "fps_avg"])), fmt(n(p, &["send", "fps_low1"]))),
             format!("{} / {} / {}", fmt(n(p, &["encode", "encode_ms", "p50"])), fmt(n(p, &["encode", "encode_ms", "p95"])), fmt(n(p, &["encode", "encode_ms", "p99"]))),
             format!("{} / {}", fmt(n(p, &["capture", "capture_ms", "p95"])), fmt(n(p, &["capture", "convert_ms", "p95"]))),
-            format!("{} / {} / {}", own("VideoProcessing"), own("3D"), own("Copy")),
+            format!("{} / {} / {}", vp, own("3D"), own("Copy")),
             format!("{} / {}", fmt(n(p, &["system", "cpu_process_pct", "mean"])), fmt(n(p, &["system", "cpu_system_pct", "mean"]))),
             fmt(n(p, &["encode", "bitrate_kbps"])),
             fmt(n(p, &["encode", "idr_kb", "max"])),
@@ -437,11 +446,11 @@ pub fn host_table(report: &Value) -> (Vec<&'static str>, Vec<Vec<String>>) {
 
 /// (header, rows) for the Android phases (empty when the client sent nothing).
 pub fn android_table(report: &Value) -> (Vec<&'static str>, Vec<Vec<String>>) {
-    let header = vec!["Pha #", "Decode p50 / p95 / p99 (ms)", "Present p95 (ms)", "Bỏ khung", "Hz", "Thermal", "Pin mW", "CPU app %"];
+    let header = vec!["Pha", "Decode p50 / p95 / p99 (ms)", "Present p95 (ms)", "Bỏ khung", "Hz", "Thermal", "Pin mW", "CPU app %"];
     let mut rows = Vec::new();
     for p in report.get("android").and_then(|a| a.get("phases")).and_then(Value::as_array).into_iter().flatten() {
         rows.push(vec![
-            fmt(n(p, &["idx"])),
+            rv_host_win::bench::android_phase_label(report, p),
             format!("{} / {} / {}", fmt(n(p, &["decode_ms", "p50"])), fmt(n(p, &["decode_ms", "p95"])), fmt(n(p, &["decode_ms", "p99"]))),
             fmt(n(p, &["present_ms", "p95"])),
             fmt(n(p, &["dropped"])),
@@ -527,14 +536,15 @@ mod tests {
         assert_eq!(p[0].name, "static");
         assert_eq!(p[0].pattern, Pattern::None);
         assert!(p.iter().all(|s| s.variant == "A" || p.iter().any(|a| a.name == s.name && a.variant == "A")));
-        assert_eq!(total_secs(&p), 80);
+        assert_eq!(total_secs(&p), 95);
         let b = p.iter().find(|s| s.variant == "B").unwrap();
         assert_eq!((b.name, b.amf_input), ("gradient", Some("bgra")));
-        let minimal = plan(Opts { game: false, ab_amf: false, ab_prio: false });
+        let minimal = plan(Opts { game: false, ab_amf: false, ab_prio: false, ab_pipe: false });
         assert_eq!(total_secs(&minimal), 50);
-        let full = plan(Opts { game: true, ab_amf: true, ab_prio: true });
-        assert_eq!(total_secs(&full), 95);
-        assert_eq!(full.last().unwrap().game_priority, Some(false));
+        let full = plan(Opts { game: true, ab_amf: true, ab_prio: true, ab_pipe: true });
+        assert_eq!(total_secs(&full), 110);
+        assert_eq!(full.iter().find(|s| s.variant == "C").unwrap().game_priority, Some(false));
+        assert_eq!(full.last().unwrap().amf_pipeline, Some(false));
     }
 
     #[test]

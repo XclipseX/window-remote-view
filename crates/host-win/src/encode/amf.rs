@@ -306,9 +306,44 @@ fn in_size_matches(sample: &CapturedFrame, cfg: &EncoderConfig) -> bool {
 }
 
 #[cfg(windows)]
-const RING_LEN: usize = 4;
+const RING_LEN: usize = 6; // >= pipeline depth + frame being converted + retained repeat frame + slack
 #[cfg(windows)]
 const QUERY_TIMEOUT_MS: i64 = 4;
+/// `QueryOutput` timeout in pipelined mode: polls must return quickly so the next frame is submitted on time.
+#[cfg(windows)]
+const PIPELINE_QUERY_TIMEOUT_MS: i64 = 1;
+/// Frames the encoder may hold at once in pipelined mode (submit N+1 while N is encoding).
+#[cfg(windows)]
+const PIPELINE_DEPTH: usize = 2;
+
+/// AMF pipelining (submit the next frame while the previous one is still encoding). On by default;
+/// `RV_AMF_PIPELINE=0` (or `off`/`false`/`no`) restores the synchronous submit-then-wait behaviour, and the
+/// benchmark can force either for an A/B phase.
+pub fn pipeline_enabled() -> bool {
+    if let Some(v) = crate::bench::amf_pipeline_override() {
+        return v;
+    }
+    !matches!(
+        std::env::var("RV_AMF_PIPELINE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[cfg(windows)]
+fn query_timeout_ms() -> i64 {
+    if pipeline_enabled() {
+        PIPELINE_QUERY_TIMEOUT_MS
+    } else {
+        QUERY_TIMEOUT_MS
+    }
+}
+
+/// A frame submitted to the encoder whose output has not been read yet.
+#[cfg(windows)]
+struct PendingFrame {
+    key: bool,
+    submitted: std::time::Instant,
+}
 
 #[cfg(windows)]
 fn log(level: crate::control::Level, msg: &str) {
@@ -993,6 +1028,11 @@ pub struct AmfEncoder {
     /// Set once a live `FrameRate` write was rejected: stop trying (needs a re-init to change).
     rc_fps_unsupported: bool,
     logged_preconverted: bool,
+    /// Pipelined mode: submit without waiting; outputs are collected by `poll_outputs`.
+    pipelined: bool,
+    pending: std::collections::VecDeque<PendingFrame>,
+    /// A forced IDR could not be submitted (encoder queue full): force it on the next frame.
+    want_idr: bool,
 }
 
 #[cfg(windows)]
@@ -1100,11 +1140,21 @@ impl AmfEncoder {
             rc_fps: fps_nominal,
             rc_fps_unsupported: false,
             logged_preconverted: false,
+            pipelined: pipeline_enabled(),
+            pending: std::collections::VecDeque::new(),
+            want_idr: false,
         };
         log(
             crate::control::Level::Info,
             &format!("amf: initialized {} ({})", codec.as_str(), enc.describe()),
         );
+        let mode = if enc.pipelined {
+            format!("pipelined (depth {PIPELINE_DEPTH}, QueryOutput timeout {PIPELINE_QUERY_TIMEOUT_MS} ms)")
+        } else {
+            format!("synchronous (QueryOutput timeout {QUERY_TIMEOUT_MS} ms)")
+        };
+        log(crate::control::Level::Info, &format!("amf: submit mode = {mode} (RV_AMF_PIPELINE=0 reverts)"));
+        crate::bench::note("amf.pipeline", mode);
         enc.log_color_state(surface_fmt);
         Ok(enc)
     }
@@ -1304,7 +1354,7 @@ impl AmfEncoder {
                 set_opt(HEVC_MAX_QP_I, AMFVariantStruct::from_i64(36));
                 set_opt(HEVC_MIN_QP_P, AMFVariantStruct::from_i64(14));
                 set_opt(HEVC_MAX_QP_P, AMFVariantStruct::from_i64(38));
-                set_opt(HEVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(QUERY_TIMEOUT_MS));
+                set_opt(HEVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(query_timeout_ms()));
             }
             AmfCodec::H264 => {
                 // CRITICAL: Usage MUST be set FIRST because AMF resets dependent presets on Usage change.
@@ -1342,7 +1392,7 @@ impl AmfEncoder {
                 }
                 set_opt(AVC_PRE_ANALYSIS_ENABLE, AMFVariantStruct::from_bool(false));
                 set_opt(AVC_ENABLE_VBAQ, AMFVariantStruct::from_bool(false));
-                set_opt(AVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(QUERY_TIMEOUT_MS));
+                set_opt(AVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(query_timeout_ms()));
                 set_opt(AVC_ENGINE_TYPE, AMFVariantStruct::from_i64(AMF_MEMORY_DX11 as i64));
             }
         }
@@ -1524,8 +1574,9 @@ impl AmfEncoder {
         }
     }
 
-    /// Encodes one GPU frame into an Annex-B HEVC or H.264 bitstream.
-    pub fn encode_frame(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>> {
+    /// Wraps the frame's NV12/BGRA texture into an AMF surface with PTS/duration and, when asked,
+    /// the forced-IDR properties.
+    fn make_surface(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<AmfSurfaceHandle> {
         let src_tex = frame
             .texture()
             .ok_or_else(|| HostError::Encoder("amf: frame has no D3D11 texture".into()))?;
@@ -1581,6 +1632,116 @@ impl AmfEncoder {
             }
         }
 
+        Ok(surface)
+    }
+
+    /// Remembers the SPS/VUI of the first emitted HEVC access unit in the log.
+    fn log_first_sps(&mut self, bytes: &[u8]) {
+        if !self.logged_sps && self.codec == AmfCodec::Hevc {
+            if let Some(nal) = find_hevc_sps_nal(bytes) {
+                self.logged_sps = true;
+                if let Some(hex) = extract_hevc_sps_hex(bytes) {
+                    log(crate::control::Level::Info, &format!("amf: hevc-sps={hex}"));
+                }
+                Self::log_sps_vui(nal);
+            }
+        }
+    }
+
+    /// Frames submitted whose output has not been read yet (0 in synchronous mode).
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Pipelined `encode`: submits `frame` (AMF queues it behind the one still encoding) and
+    /// returns without waiting for its output. Finished outputs are collected by `poll_outputs`.
+    /// Synchronous mode wraps the classic submit-then-wait path.
+    pub fn encode_frame_units(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<super::EncodedUnit>> {
+        if !self.pipelined {
+            let submitted = std::time::Instant::now();
+            let key = force_idr || self.frame_no == 0;
+            let data = self.encode_frame(frame, force_idr)?;
+            return Ok(if data.is_empty() {
+                Vec::new()
+            } else {
+                vec![super::EncodedUnit { data, key, submitted, done: std::time::Instant::now() }]
+            });
+        }
+        let mut out = Vec::new();
+        let force = force_idr || self.want_idr;
+        // Back-pressure: never hold more than PIPELINE_DEPTH frames (bounds latency and keeps the
+        // input ring from being overwritten while the VCN still reads it).
+        if self.pending.len() >= PIPELINE_DEPTH {
+            let wait = std::time::Duration::from_millis(if self.frame_no <= 3 { 100 } else { 25 });
+            self.collect_outputs(&mut out, wait)?;
+            if self.pending.len() >= PIPELINE_DEPTH {
+                // Encoder stalled: skip this source frame (the next one carries newer content).
+                self.want_idr = force;
+                return Ok(out);
+            }
+        }
+        let key = force || self.frame_no == 0;
+        let surface = self.make_surface(frame, force)?;
+        let submitted = std::time::Instant::now();
+        let mut submit_res = self.encoder.submit_input(surface.as_data_ptr());
+        if submit_res == AMF_INPUT_FULL {
+            // Input queue full: read one output to make room, then retry once.
+            self.collect_outputs(&mut out, std::time::Duration::from_millis(10))?;
+            submit_res = self.encoder.submit_input(surface.as_data_ptr());
+        }
+        // Release our wrapper ref immediately; AMF retains its own ref until HW encode completes.
+        drop(surface);
+        match submit_res {
+            AMF_OK | AMF_NEED_MORE_INPUT => {
+                self.want_idr = false;
+                self.frame_no += 1;
+                self.pending.push_back(PendingFrame { key, submitted });
+            }
+            AMF_INPUT_FULL => {
+                self.want_idr = key;
+            }
+            other => return Err(amf_err("Component::SubmitInput", other)),
+        }
+        Ok(out)
+    }
+
+    /// Reads finished outputs, waiting up to `max_wait` for the first one and then draining
+    /// whatever is already done. A stalled encoder (nothing for 2 s) is reported as an error so the
+    /// caller rebuilds it.
+    pub fn poll_outputs(&mut self, max_wait: std::time::Duration) -> Result<Vec<super::EncodedUnit>> {
+        let mut out = Vec::new();
+        self.collect_outputs(&mut out, max_wait)?;
+        Ok(out)
+    }
+
+    fn collect_outputs(&mut self, out: &mut Vec<super::EncodedUnit>, max_wait: std::time::Duration) -> Result<()> {
+        let mut wait = max_wait;
+        while !self.pending.is_empty() {
+            match self.drain_one_output_wait(wait)? {
+                Some(bytes) => {
+                    self.log_first_sps(&bytes);
+                    if let Some(p) = self.pending.pop_front() {
+                        out.push(super::EncodedUnit { data: bytes, key: p.key, submitted: p.submitted, done: std::time::Instant::now() });
+                    }
+                    wait = std::time::Duration::ZERO;
+                }
+                None => break,
+            }
+        }
+        if out.is_empty() {
+            if let Some(p) = self.pending.front() {
+                if p.submitted.elapsed() > std::time::Duration::from_secs(2) {
+                    self.pending.clear();
+                    return Err(HostError::Encoder("amf: no output for 2 s with frames in flight".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes one GPU frame into an Annex-B HEVC or H.264 bitstream.
+    pub fn encode_frame(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>> {
+        let surface = self.make_surface(frame, force_idr)?;
         let mut drained: Option<Vec<u8>> = None;
         let mut submit_res = self.encoder.submit_input(surface.as_data_ptr());
         if submit_res == AMF_INPUT_FULL {
@@ -1608,15 +1769,7 @@ impl AmfEncoder {
         };
         match self.drain_one_output_wait(wait)? {
             Some(bytes) => {
-                if !self.logged_sps && self.codec == AmfCodec::Hevc {
-                    if let Some(nal) = find_hevc_sps_nal(&bytes) {
-                        self.logged_sps = true;
-                        if let Some(hex) = extract_hevc_sps_hex(&bytes) {
-                            log(crate::control::Level::Info, &format!("amf: hevc-sps={hex}"));
-                        }
-                        Self::log_sps_vui(nal);
-                    }
-                }
+                self.log_first_sps(&bytes);
                 Ok(bytes)
             }
             None => Ok(if force_idr { Vec::new() } else { drained.unwrap_or_default() }),

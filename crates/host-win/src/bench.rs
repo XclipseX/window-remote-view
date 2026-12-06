@@ -37,7 +37,7 @@ pub enum BenchCmd {
     /// Begin a new phase (closes the previous one). `amf_input` = `Some("nv12"|"bgra")` forces the
     /// AMF input path for this phase, `game_priority` = `Some(bool)` overrides GPU priority; both
     /// `None` = baseline (what the user's settings say). Either override rebuilds the capture+encoder.
-    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool> },
+    Phase { name: String, variant: String, amf_input: Option<String>, game_priority: Option<bool>, amf_pipeline: Option<bool> },
     Stop,
     Cancel,
 }
@@ -63,7 +63,8 @@ pub fn parse_cmd(v: &Value) -> Result<BenchCmd, String> {
                 Some(o) => return Err(format!("amf_input must be nv12|bgra, got `{o}`")),
             };
             let game_priority = v.get("game_priority").and_then(Value::as_bool);
-            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority })
+            let amf_pipeline = v.get("amf_pipeline").and_then(Value::as_bool);
+            Ok(BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline })
         }
         o => Err(format!("unknown bench action `{o}`")),
     }
@@ -76,6 +77,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static AMF_INPUT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// 0 = no override, 1 = force on, 2 = force off.
 static GAME_PRIORITY_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// 0 = no override, 1 = force pipelined AMF submit, 2 = force synchronous.
+static AMF_PIPELINE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static REBUILD: AtomicBool = AtomicBool::new(false);
 static ANDROID_SENT: AtomicU64 = AtomicU64::new(0);
 
@@ -100,6 +103,15 @@ pub fn amf_input_override() -> Option<bool> {
     match AMF_INPUT_OVERRIDE.load(Ordering::Relaxed) {
         1 => Some(false),
         2 => Some(true),
+        _ => None,
+    }
+}
+
+/// `Some(true)` = force pipelined AMF submit, `Some(false)` = force synchronous, `None` = env / default.
+pub fn amf_pipeline_override() -> Option<bool> {
+    match AMF_PIPELINE_OVERRIDE.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
         _ => None,
     }
 }
@@ -148,6 +160,7 @@ pub fn set_android_json(data: &[u8]) {
 fn reset_overrides() {
     AMF_INPUT_OVERRIDE.store(0, Ordering::SeqCst);
     GAME_PRIORITY_OVERRIDE.store(0, Ordering::SeqCst);
+    AMF_PIPELINE_OVERRIDE.store(0, Ordering::SeqCst);
 }
 
 // ------------------------------------------------------------------ statistics (pure)
@@ -306,6 +319,16 @@ struct Phase {
     udp_first: Option<UdpSnap>,
     udp_last: Option<UdpSnap>,
     notes: BTreeMap<String, String>,
+    /// DXGI updates that carried only a pointer change / no changed pixel region (never encoded).
+    skipped_pointer: u32,
+    skipped_noop: u32,
+    /// Frames with dirty-rect info, their summed changed-area share (%) and share of tiny ones (< 0.1 %).
+    dirty_frames: u32,
+    dirty_area_pct_sum: f64,
+    dirty_tiny: u32,
+    dirty_rects_sum: u64,
+    /// Bounding box of every dirty rect seen in the phase (l, t, r, b), screen pixels.
+    dirty_bbox: Option<[i32; 4]>,
 }
 
 impl Phase {
@@ -347,6 +370,13 @@ impl Phase {
             udp_first: udp,
             udp_last: udp,
             notes: BTreeMap::new(),
+            skipped_pointer: 0,
+            skipped_noop: 0,
+            dirty_frames: 0,
+            dirty_area_pct_sum: 0.0,
+            dirty_tiny: 0,
+            dirty_rects_sum: 0,
+            dirty_bbox: None,
         }
     }
 
@@ -406,6 +436,40 @@ pub fn on_capture(capture_ms: f64, convert_ms: Option<f64>, nv12: bool) {
             p.nv12_frames += 1;
         } else {
             p.copy_frames += 1;
+        }
+    });
+}
+
+/// Capture thread: DXGI delivered an update that is never encoded (`pointer` = cursor-only, else a present
+/// that changed no pixel region).
+pub fn on_capture_skip(pointer: bool) {
+    with_phase(|p| {
+        if pointer {
+            p.skipped_pointer += 1;
+        } else {
+            p.skipped_noop += 1;
+        }
+    });
+}
+
+/// Capture thread: dirty rectangles (`[l, t, r, b]`) of a delivered frame on a `size` screen. Explains why a
+/// "static" screen still produces frames (which region keeps changing, and how big it is).
+pub fn on_dirty(rects: &[[i32; 4]], size: (u32, u32)) {
+    with_phase(|p| {
+        let total = (f64::from(size.0) * f64::from(size.1)).max(1.0);
+        let area: f64 = rects.iter().map(|r| f64::from((r[2] - r[0]).max(0)) * f64::from((r[3] - r[1]).max(0))).sum();
+        let pct = (100.0 * area / total).min(100.0);
+        p.dirty_frames += 1;
+        p.dirty_area_pct_sum += pct;
+        p.dirty_rects_sum += rects.len() as u64;
+        if pct < 0.1 {
+            p.dirty_tiny += 1;
+        }
+        for r in rects {
+            p.dirty_bbox = Some(match p.dirty_bbox {
+                None => *r,
+                Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
+            });
         }
     });
 }
@@ -567,6 +631,15 @@ fn phase_json(p: &Phase) -> Value {
             "path": path, "nv12_frames": p.nv12_frames, "copy_frames": p.copy_frames,
             "capture_ms": dist_json(&dist(&p.capture_ms)),
             "convert_ms": dist_json(&dist(&p.convert_ms)),
+            "skipped_pointer_per_s": r2(f64::from(p.skipped_pointer) / secs),
+            "skipped_noop_per_s": r2(f64::from(p.skipped_noop) / secs),
+            "dirty": {
+                "frames_per_s": r2(f64::from(p.dirty_frames) / secs),
+                "area_pct_mean": r2(p.dirty_area_pct_sum / f64::from(p.dirty_frames.max(1))),
+                "tiny_pct": r2(100.0 * f64::from(p.dirty_tiny) / f64::from(p.dirty_frames.max(1))),
+                "rects_mean": r2(p.dirty_rects_sum as f64 / f64::from(p.dirty_frames.max(1))),
+                "bbox": p.dirty_bbox.map_or(Value::Null, |b| json!(b)),
+            },
         },
         "encode": {
             "encode_ms": dist_json(&dist(&p.encode_ms)),
@@ -657,6 +730,45 @@ fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     c.as_str()
 }
 
+/// Engine-name aliases per vendor (`engtype_` differs: NVIDIA/Intel `VideoProcessing`/`VideoEncode`, AMD
+/// `Video Processor`/`Video Codec Engine`).
+pub const ENG_VIDEO_PROC: &[&str] = &["videoprocessing", "videoprocessor"];
+pub const ENG_VIDEO_ENC: &[&str] = &["videoencode", "videoencoder", "videocodecengine", "videocodec"];
+
+fn eng_key(k: &str) -> String {
+    k.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Mean busy % of the engine called any of `aliases` (normalised: lower case, letters/digits only) in
+/// `p.system.<scope>`; the busiest matching engine wins.
+pub fn gpu_mean(p: &Value, scope: &str, aliases: &[&str]) -> Option<f64> {
+    let m = p.get("system")?.get(scope)?.as_object()?;
+    m.iter()
+        .filter(|(k, _)| aliases.contains(&eng_key(k).as_str()))
+        .filter_map(|(_, v)| v.get("mean").and_then(Value::as_f64))
+        .fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x))))
+}
+
+/// Label for an Android phase row: the host phase of the same index (`scroll/A`), else `#idx`.
+pub fn android_phase_label(rep: &Value, android_phase: &Value) -> String {
+    let Some(i) = android_phase.get("idx").and_then(Value::as_f64) else { return "?".into() };
+    let idx = i as usize;
+    rep.get("phases")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(idx))
+        .map(|p| format!("{}/{}", p.get("name").and_then(Value::as_str).unwrap_or("?"), p.get("variant").and_then(Value::as_str).unwrap_or("A")))
+        .unwrap_or_else(|| format!("#{idx}"))
+}
+
+/// A report value that is a number or a numeric string (`notes` are stored as strings).
+fn num_or_str(v: &Value, path: &[&str]) -> Option<f64> {
+    let mut c = v;
+    for k in path {
+        c = c.get(*k)?;
+    }
+    c.as_f64().or_else(|| c.as_str().and_then(|t| t.trim().parse().ok()))
+}
+
 /// Maps measured numbers to the open (c) decisions of `docs/handoff/05-DANH-GIA-DEEP-RESEARCH.md`.
 pub fn hints(rep: &Value) -> Vec<Hint> {
     let mut out: Vec<Hint> = Vec::new();
@@ -687,8 +799,10 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
     }
 
     // ---- GPU engines (OPT-01 / OPT-11 / OPT-12 / OPT-16)
-    if let Some(vp) = max_of(&motion, &["system", "gpu_engine_own", "VideoProcessing", "mean"]) {
-        let vp3 = max_of(&motion, &["system", "gpu_engine_total", "VideoProcessing", "mean"]).unwrap_or(vp);
+    let max_eng = |ps: &[&Value], scope: &str, aliases: &[&str]| ps.iter().filter_map(|p| gpu_mean(p, scope, aliases)).fold(None::<f64>, |a, x| Some(a.map_or(x, |y| y.max(x))));
+    let has_gpu_counters = phases.iter().any(|p| p.get("system").and_then(|s| s.get("gpu_engine_own")).and_then(Value::as_object).is_some_and(|m| !m.is_empty()));
+    if let Some(vp) = max_eng(&motion, "gpu_engine_own", ENG_VIDEO_PROC) {
+        let vp3 = max_eng(&motion, "gpu_engine_total", ENG_VIDEO_PROC).unwrap_or(vp);
         if vp >= 15.0 {
             add("warn", "OPT-01", format!("Engine VideoProcessing của RemoteView trung bình {vp:.0}% (tổng {vp3:.0}%) -> cân nhắc OPT-01 (AMF nhận thẳng BGRA) nhưng PHẢI kiểm tra màu (thang xám 0-255) trước."));
         } else if vp >= 5.0 {
@@ -696,8 +810,17 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
         } else {
             add("ok", "OPT-01", format!("VideoProcessing chỉ {vp:.1}%: lợi ích OPT-01/OPT-11 rất nhỏ, không cần mạo hiểm màu."));
         }
+    } else if has_gpu_counters {
+        add("info", "OPT-01", "Có bộ đếm GPU Engine nhưng không thấy engine VideoProcessing/Video Processor của RemoteView (driver gộp vào engine khác): không đo được chi phí chuyển màu riêng.".into());
     } else if phases.iter().any(|p| num(p, &["system", "samples"]).unwrap_or(0.0) > 0.0) {
         add("info", "OPT-01", "Không đọc được bộ đếm GPU Engine (PDH) - bật bộ đếm hiệu năng GPU hoặc cập nhật driver.".into());
+    }
+    if let Some(vce) = max_eng(&motion, "gpu_engine_own", ENG_VIDEO_ENC) {
+        if vce >= 85.0 {
+            add("warn", "AMF-PIPE", format!("Engine mã hoá video (VCN/Video Codec Engine) bận {vce:.0}% trong pha chuyển động: phần cứng sắp bão hoà, tăng FPS thêm sẽ không còn dư địa."));
+        } else {
+            add("info", "AMF-PIPE", format!("Engine mã hoá video bận {vce:.0}% trong pha chuyển động: còn dư địa phần cứng; nếu FPS gửi < mục tiêu thì nút thắt là độ trễ nối tiếp (đồng bộ submit→chờ), không phải công suất VCN."));
+        }
     }
     if let Some(d3) = max_of(&motion, &["system", "gpu_engine_total", "3D", "mean"]) {
         if d3 >= 90.0 {
@@ -725,13 +848,41 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
     if let Some(p) = phases.iter().find(|p| s(p, &["capture", "path"]) == Some("BGRA copy") && s(p, &["variant"]).unwrap_or("A") == "A") {
         add("info", "OPT-01", format!("Phase `{}` chạy đường BGRA copy (không phải VideoProcessor NV12).", s(p, &["name"]).unwrap_or("?")));
     }
-    let fps_target = num(rep, &["static", "stream.fps"]).or_else(|| num(rep, &["static", "stream_fps"])).unwrap_or(60.0).max(1.0);
+    let fps_target = num_or_str(rep, &["static", "stream.fps"]).or_else(|| num_or_str(rep, &["static", "stream_fps"])).unwrap_or(60.0).max(1.0);
     if let Some(p99) = max_of(&motion, &["encode", "encode_ms", "p99"]) {
         let budget = 1000.0 / fps_target;
         if p99 > budget * 0.8 {
-            add("warn", "-", format!("Encode p99={p99:.1} ms > 80% ngân sách khung ({budget:.1} ms): encoder là nút thắt."));
+            add("warn", "-", format!("Encode p99={p99:.1} ms > 80% ngân sách khung ({budget:.1} ms @ {fps_target:.0} fps mục tiêu): encoder là nút thắt (nếu AMF pipeline đang bật, đây là độ trễ submit→xong, không phải thời gian chiếm engine)."));
         } else {
             add("ok", "-", format!("Encode p99={p99:.1} ms (ngân sách {budget:.1} ms): ổn."));
+        }
+    }
+    // Frame rate actually sent vs the target, per motion phase.
+    for p in &motion {
+        if let Some(sent) = num(p, &["send", "fps_sent"]) {
+            if sent < fps_target * 0.92 {
+                add("warn", "AMF-PIPE", format!("Pha `{}`: gửi {sent:.0} fps < {fps_target:.0} fps mục tiêu (-{:.0}%).", s(p, &["name"]).unwrap_or("?"), 100.0 * (1.0 - sent / fps_target)));
+            }
+        }
+    }
+    // Static screen should cost (almost) nothing beyond the idle floor.
+    if let Some(st) = phases.iter().find(|p| s(p, &["name"]) == Some("static") && s(p, &["variant"]).unwrap_or("A") == "A") {
+        let floor = num_or_str(rep, &["static", "settings.idle_fps"]).unwrap_or(10.0);
+        if let Some(sent) = num(st, &["send", "fps_sent"]) {
+            let allowed = (floor * 1.5).max(15.0);
+            if sent > allowed {
+                let dirty = st.get("capture").and_then(|c| c.get("dirty"));
+                let area = dirty.and_then(|d| num(d, &["area_pct_mean"]));
+                let bbox = dirty.and_then(|d| d.get("bbox")).filter(|b| !b.is_null()).map(|b| b.to_string());
+                let ptr = num(st, &["capture", "skipped_pointer_per_s"]).unwrap_or(0.0);
+                add("warn", "STATIC", format!(
+                    "Màn hình tĩnh nhưng host vẫn gửi {sent:.0} fps (sàn idle={floor:.0}): DXGI báo thay đổi pixel liên tục (diện tích đổi TB {}%, vùng {}; cập nhật chỉ-con-trỏ bị bỏ {ptr:.0}/s). Thường do cửa sổ/animation trên màn hình được chia sẻ (GUI RemoteView, thanh tiến trình, con trỏ nhấp nháy, đồng hồ).",
+                    area.map_or("?".into(), |a| format!("{a:.3}")),
+                    bbox.unwrap_or_else(|| "?".into()),
+                ));
+            } else {
+                add("ok", "STATIC", format!("Màn hình tĩnh: host gửi {sent:.0} fps (sàn idle={floor:.0}): đúng kỳ vọng."));
+            }
         }
     }
     if let Some(dp) = max_of(&motion, &["send", "drop_pct"]) {
@@ -823,18 +974,30 @@ pub fn hints(rep: &Value) -> Vec<Hint> {
         let mut parts = Vec::new();
         for (label, path) in [
             ("encode p95 (ms)", &["encode", "encode_ms", "p95"][..]),
-            ("VideoProcessing own %", &["system", "gpu_engine_own", "VideoProcessing", "mean"][..]),
             ("3D own %", &["system", "gpu_engine_own", "3D", "mean"][..]),
             ("Copy own %", &["system", "gpu_engine_own", "Copy", "mean"][..]),
             ("CPU process %", &["system", "cpu_process_pct", "mean"][..]),
             ("bitrate kbps", &["encode", "bitrate_kbps"][..]),
             ("fps 1% low", &["send", "fps_low1"][..]),
+            ("fps gửi", &["send", "fps_sent"][..]),
         ] {
             if let Some(x) = d(path) {
                 parts.push(format!("{label} {x:+.2}"));
             }
         }
-        let item = if ov.contains("amf_input") { "OPT-01" } else { "OPT-14" };
+        if let Some(x) = gpu_mean(b, "gpu_engine_own", ENG_VIDEO_PROC).zip(gpu_mean(a, "gpu_engine_own", ENG_VIDEO_PROC)).map(|(x, y)| x - y) {
+            parts.push(format!("Video Processing own % {x:+.2}"));
+        }
+        if let Some(x) = gpu_mean(b, "gpu_engine_own", ENG_VIDEO_ENC).zip(gpu_mean(a, "gpu_engine_own", ENG_VIDEO_ENC)).map(|(x, y)| x - y) {
+            parts.push(format!("Video Codec own % {x:+.2}"));
+        }
+        let item = if ov.contains("amf_input") {
+            "OPT-01"
+        } else if ov.contains("amf_pipeline") {
+            "AMF-PIPE"
+        } else {
+            "OPT-14"
+        };
         add("info", item, format!("A/B `{name}` [{ov}] so với baseline: {}", if parts.is_empty() { "không có số liệu".into() } else { parts.join(", ") }));
     }
 
@@ -950,6 +1113,12 @@ pub fn to_markdown(rep: &Value) -> String {
             row("Capture CPU ms p95", &["capture", "capture_ms", "p95"]),
             row("Convert (submit) ms p50", &["capture", "convert_ms", "p50"]),
             row("Convert (submit) ms p95", &["capture", "convert_ms", "p95"]),
+            row("DXGI cập nhật chỉ-con-trỏ bị bỏ /s", &["capture", "skipped_pointer_per_s"]),
+            row("DXGI present không đổi pixel bị bỏ /s", &["capture", "skipped_noop_per_s"]),
+            row("DXGI khung có vùng đổi /s", &["capture", "dirty", "frames_per_s"]),
+            row("Diện tích đổi TB (% màn hình)", &["capture", "dirty", "area_pct_mean"]),
+            row("Khung đổi < 0.1% màn hình (%)", &["capture", "dirty", "tiny_pct"]),
+            ("Vùng đổi (bbox l,t,r,b)".to_string(), phases.iter().map(|p| p.get("capture").and_then(|c| c.get("dirty")).and_then(|d| d.get("bbox")).filter(|b| !b.is_null()).map(|b| b.to_string()).unwrap_or_else(|| "-".into())).collect()),
             row("Encode ms p50", &["encode", "encode_ms", "p50"]),
             row("Encode ms p95", &["encode", "encode_ms", "p95"]),
             row("Encode ms p99", &["encode", "encode_ms", "p99"]),
@@ -1051,7 +1220,7 @@ pub fn to_markdown(rep: &Value) -> String {
         }
         o.push('\n');
         if let Some(aps) = a.get("phases").and_then(Value::as_array) {
-            let hdr: Vec<String> = aps.iter().map(|p| format!("#{}", f(p, &["idx"]))).collect();
+            let hdr: Vec<String> = aps.iter().map(|p| android_phase_label(rep, p)).collect();
             let row = |label: &str, path: &[&str]| (label.to_string(), aps.iter().map(|p| f(p, path)).collect::<Vec<_>>());
             let rows = vec![
                 row("Thời lượng (s)", &["secs"]),
@@ -1161,7 +1330,7 @@ fn close_phase(run: &mut Run) {
 pub fn handle(cmd: BenchCmd, rect: [i32; 4], link_hint: &str) {
     match cmd {
         BenchCmd::Start => start(rect, link_hint),
-        BenchCmd::Phase { name, variant, amf_input, game_priority } => phase(&name, &variant, amf_input.as_deref(), game_priority),
+        BenchCmd::Phase { name, variant, amf_input, game_priority, amf_pipeline } => phase(&name, &variant, amf_input.as_deref(), game_priority, amf_pipeline),
         BenchCmd::Stop => stop(false),
         BenchCmd::Cancel => stop(true),
     }
@@ -1196,7 +1365,7 @@ fn start(rect: [i32; 4], link_hint: &str) {
     emit(event("started", json!({"id": id, "rect": rect})));
 }
 
-fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>) {
+fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Option<bool>, amf_pipeline: Option<bool>) {
     if !active() {
         emit(event("error", json!({"message": "phase: benchmark chưa bắt đầu"})));
         return;
@@ -1218,8 +1387,12 @@ fn phase(name: &str, variant: &str, amf_input: Option<&str>, game_priority: Opti
     if let Some(g) = game_priority {
         overrides.push(format!("game_priority={}", if g { "on" } else { "off" }));
     }
+    if let Some(p) = amf_pipeline {
+        overrides.push(format!("amf_pipeline={}", if p { "on" } else { "off" }));
+    }
     AMF_INPUT_OVERRIDE.store(new_amf, Ordering::SeqCst);
     GAME_PRIORITY_OVERRIDE.store(new_gp, Ordering::SeqCst);
+    AMF_PIPELINE_OVERRIDE.store(match amf_pipeline { Some(true) => 1, Some(false) => 2, None => 0 }, Ordering::SeqCst);
     let idx;
     {
         let mut g = lock(&RUN);
@@ -1355,12 +1528,12 @@ mod tests {
         assert_eq!(p(r#"{"action":"stop"}"#), Ok(BenchCmd::Stop));
         assert_eq!(p(r#"{"action":"cancel"}"#), Ok(BenchCmd::Cancel));
         assert_eq!(
-            p(r#"{"action":"phase","name":"scroll","variant":"B","amf_input":"BGRA","game_priority":false}"#),
-            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false) })
+            p(r#"{"action":"phase","name":"scroll","variant":"B","amf_input":"BGRA","game_priority":false,"amf_pipeline":false}"#),
+            Ok(BenchCmd::Phase { name: "scroll".into(), variant: "B".into(), amf_input: Some("bgra".into()), game_priority: Some(false), amf_pipeline: Some(false) })
         );
         assert_eq!(
             p(r#"{"action":"phase","name":"static"}"#),
-            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None })
+            Ok(BenchCmd::Phase { name: "static".into(), variant: "A".into(), amf_input: None, game_priority: None, amf_pipeline: None })
         );
         assert!(p(r#"{"action":"phase"}"#).is_err());
         assert!(p(r#"{"action":"phase","name":"x","amf_input":"rgb"}"#).is_err());
@@ -1427,6 +1600,33 @@ mod tests {
     }
 
     #[test]
+    fn hints_understand_amd_engine_names_budget_and_static_floor() {
+        let rep = json!({
+            "static": {"stream.fps": "120", "settings.idle_fps": "10"},
+            "phases": [
+              {"name":"static","variant":"A","secs":10.0,"send":{"fps_sent":73.0},
+               "capture":{"skipped_pointer_per_s":3.0,"dirty":{"area_pct_mean":0.02,"bbox":[1,2,30,40]}},
+               "system":{"samples":10,"gpu_engine_own":{"Video Codec Engine":{"mean":20.0}}},"links":{}},
+              {"name":"scroll","variant":"A","secs":20.0,"send":{"fps_sent":103.0,"fps_avg":103.0,"fps_low1":60.0},
+               "encode":{"encode_ms":{"p99":14.1}},
+               "system":{"samples":20,"gpu_engine_own":{"Video Processor":{"mean":0.0},"Video Codec Engine":{"mean":66.0},"3D":{"mean":0.5}}},"links":{}},
+              {"name":"scroll","variant":"D","overrides":"amf_pipeline=off","secs":15.0,"send":{"fps_sent":100.0},"links":{}}
+            ],
+            "android": {"phases": [{"idx": 1}, {"idx": 7}]}
+        });
+        let h = hints(&rep);
+        let has = |item: &str, lvl: &str, needle: &str| h.iter().any(|x| x.item == item && x.level == lvl && x.text.contains(needle));
+        assert!(!h.iter().any(|x| x.text.contains("Không đọc được bộ đếm GPU Engine")));
+        assert!(has("OPT-01", "ok", "Video"));
+        assert!(has("-", "warn", "8.3 ms @ 120 fps"), "{h:?}");
+        assert!(has("STATIC", "warn", "73 fps"));
+        assert!(has("AMF-PIPE", "info", "Engine mã hoá video"));
+        assert!(has("AMF-PIPE", "warn", "103 fps < 120"));
+        assert_eq!(android_phase_label(&rep, &rep["android"]["phases"][0]), "scroll/A");
+        assert_eq!(android_phase_label(&rep, &rep["android"]["phases"][1]), "#7");
+    }
+
+    #[test]
     fn phase_lifecycle_records_and_restores_overrides() {
         // One test owns the global recorder (statics are process-wide).
         shutdown();
@@ -1434,7 +1634,7 @@ mod tests {
         on_encode(1.0, 100, false); // inactive: ignored
         start([0, 0, 1920, 1080], "test");
         assert!(active());
-        phase("static", "A", None, None);
+        phase("static", "A", None, None, None);
         on_capture(0.5, Some(0.2), true);
         on_encode(2.0, 1000, false);
         on_encode(4.0, 9000, true);
@@ -1442,7 +1642,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         on_frame_sent(true);
         on_queue_drop();
-        phase("scroll", "B", Some("bgra"), Some(false));
+        phase("scroll", "B", Some("bgra"), Some(false), None);
         assert_eq!(amf_input_override(), Some(true));
         assert_eq!(game_priority_override(), Some(false));
         assert!(take_rebuild());

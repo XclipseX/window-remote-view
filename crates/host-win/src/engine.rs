@@ -20,7 +20,7 @@ use crate::control::{self, Command, DeviceItem, Level, State, Stats};
 use crate::cursor::{CursorTracker, CursorUpdate};
 use crate::logfile::{LogAssembler, WarnGate};
 use crate::encode::{
-    cap_software, create_encoder, hw_exhausted, on_hw_failure, CodecPref, EncoderConfig, EncoderKind, EncoderPref, HwFailAction,
+    cap_software, create_encoder, hw_exhausted, EncodedUnit, on_hw_failure, CodecPref, EncoderConfig, EncoderKind, EncoderPref, HwFailAction,
     HwSupervisor, VideoEncoder,
 };
 use crate::input::{InputInjector, WinInjector};
@@ -1129,6 +1129,67 @@ fn video_thread(
     let mut rc_adapt = RcFpsAdapter::new(60, Instant::now());
     // stats window
     let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
+    // Finished access units waiting to be forwarded (pipelined encoders deliver them out of band).
+    let mut stash: Vec<EncodedUnit> = Vec::new();
+    let mut logged_pipe_depth = 0usize;
+    // `frame_id` only advances when an output is forwarded, so it cannot tell whether a frame was submitted.
+    let mut submitted_first = false;
+
+    // The encoder returned no output and nothing is in flight (sync: skipped / still starting).
+    macro_rules! on_encoder_empty {
+        ($k:expr, $d3d:expr, $force:expr) => {{
+            let (k, d3d, force): (EncoderKind, bool, bool) = ($k, $d3d, $force);
+            if force {
+                sh.idr.store(true, Ordering::Relaxed);
+            }
+            if k != EncoderKind::OpenH264 {
+                // Hardware MFT silent for >1 s after its first input: give up on it.
+                let fi = first_input.unwrap_or_else(Instant::now);
+                if let Some(reason) = sup.on_empty(fi.elapsed()) {
+                    hw_gave_up(k, d3d, sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
+                    force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
+                    sh.idr.store(true, Ordering::Relaxed);
+                    empty_since = None;
+                    enc = None;
+                    active = None;
+                }
+            } else {
+                // A software encoder that accepts input but never produces output for 2 s is broken.
+                let since = *empty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(2) {
+                    warn!("video: encoder {} produced no output for 2 s; rebuilding", k.name());
+                    empty_since = None;
+                    enc = None;
+                    active = None;
+                }
+            }
+        }};
+    }
+    // The encoder reported an error (submit or poll).
+    macro_rules! on_encoder_error {
+        ($err:expr, $k:expr, $d3d:expr) => {{
+            let (err, k, d3d) = ($err, $k, $d3d);
+            warn!("video: encode error: {err}");
+            fail_streak += 1;
+            if k != EncoderKind::OpenH264 {
+                // Error before any output, or repeated errors: stop using this hardware path now.
+                let first = sup.on_error();
+                let reason = first.or(if fail_streak >= 3 { Some("3 consecutive errors") } else { None });
+                if let Some(reason) = reason {
+                    hw_gave_up(k, d3d, sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
+                    force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
+                    fail_streak = 0;
+                }
+            }
+            sh.idr.store(true, Ordering::Relaxed);
+            // A wedged encoder: rebuild it on the next frame.
+            empty_since = None;
+            enc = None;
+            active = None;
+            stash.clear();
+            std::thread::sleep(Duration::from_millis(50));
+        }};
+    }
 
     while !sh.stop.load(Ordering::Relaxed) {
         if let Ok(mut g) = sh.preferred_output.lock() {
@@ -1174,6 +1235,76 @@ fn video_thread(
             }
         }
 
+        // Pipelined encoder (AMF): collect frames that finished meanwhile. Skipped when the next frame is
+        // already due so the poll never delays its submit; the post-submit loop picks them up instead.
+        let min_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+        let mut in_flight = enc.as_ref().map_or(0, |e| e.in_flight());
+        if in_flight > 0 {
+            let frame_due = dirty && last_encode.elapsed() + (min_interval / 4).min(Duration::from_millis(2)) >= min_interval;
+            if !frame_due {
+                let mut poll_err = None;
+                if let Some(e) = enc.as_mut() {
+                    match e.poll_units(Duration::ZERO) {
+                        Ok(u) => stash.extend(u),
+                        Err(err) => poll_err = Some((err, e.kind(), e.uses_d3d())),
+                    }
+                }
+                if let Some((err, k, d3d)) = poll_err {
+                    on_encoder_error!(err, k, d3d);
+                    continue;
+                }
+                in_flight = enc.as_ref().map_or(0, |e| e.in_flight());
+            }
+        }
+        if let Some(e) = enc.as_mut() {
+            if !stash.is_empty() {
+                let codec_flag = e.codec();
+                let mut new_rc = None;
+                for u in stash.drain(..) {
+                    sup.on_output();
+                    fail_streak = 0;
+                    empty_since = None;
+                    let dt = u.done.saturating_duration_since(u.submitted);
+                    w_frames += 1;
+                    w_bytes += u.data.len() as u64;
+                    w_enc += dt;
+                    crate::bench::on_encode(dt.as_secs_f64() * 1000.0, u.data.len(), u.key);
+                    let out = VideoOut {
+                        frame_id,
+                        ts_us: u.done.saturating_duration_since(start).as_micros() as u32,
+                        key: u.key,
+                        codec_flag,
+                        data: u.data,
+                    };
+                    frame_id = frame_id.wrapping_add(1);
+                    last_sent = Instant::now();
+                    if let Some(n) = rc_adapt.on_frame(last_sent, fps) {
+                        new_rc = Some(n);
+                    }
+                    if tx.try_send(out).is_err() {
+                        crate::bench::on_queue_drop();
+                        sh.idr.store(true, Ordering::Relaxed); // dropped a delta: resync
+                    }
+                }
+                if let Some(new_fps) = new_rc {
+                    match e.set_rate_control_fps(new_fps) {
+                        Ok(true) => debug!("video: rate-control frame rate -> {new_fps} fps (delivered rate, target {fps})"),
+                        Ok(false) => rc_adapt.unsupported = true,
+                        Err(err) => {
+                            warn!("video: rate-control frame rate update failed: {err}");
+                            rc_adapt.unsupported = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            stash.clear();
+        }
+        if in_flight > 0 && in_flight != logged_pipe_depth {
+            logged_pipe_depth = in_flight;
+            debug!("video: encoder frames in flight = {in_flight}");
+        }
+
         // Encoder consumes NV12: have the capture convert the duplication surface straight to it
         // (no BGRA copy); `None` for MF / OpenH264 / not yet created.
         cap.set_nv12_target(enc.as_ref().and_then(|e| e.nv12_capture_size()));
@@ -1195,7 +1326,9 @@ fn video_thread(
             std::thread::sleep(Duration::from_millis(8));
             None
         } else {
+            // A frame still in the encoder: keep acquire short so its output is forwarded promptly.
             let wait_ms = acquire_wait_ms(fps, floor_fps, dirty, last_encode.elapsed());
+            let wait_ms = if in_flight > 0 { wait_ms.min(1) } else { wait_ms };
             cap.acquire(wait_ms).unwrap_or(None)
         };
         if cap.take_reset_flag() {
@@ -1372,91 +1505,23 @@ fn video_thread(
         }
         let Some(e) = enc.as_mut() else { continue };
 
-        let force = sh.idr.swap(false, Ordering::Relaxed) || frame_id == 0;
+        let force = sh.idr.swap(false, Ordering::Relaxed) || !submitted_first;
+        submitted_first = true;
         let t0 = Instant::now();
-        let fi = *first_input.get_or_insert(t0);
-        let r = e.encode(frame, force);
-        let dt = t0.elapsed();
+        first_input.get_or_insert(t0);
+        let r = e.encode_units(frame, force);
         dirty = false;
         // Pace from the start of the frame so the encode time is not added as an idle penalty.
         last_encode = t0;
+        let (k, d3d) = (e.kind(), e.uses_d3d());
         match r {
-            Ok(data) if !data.is_empty() => {
-                sup.on_output();
-                fail_streak = 0;
-                empty_since = None;
-                w_frames += 1;
-                w_bytes += data.len() as u64;
-                w_enc += dt;
-                let codec_flag = e.codec();
-                crate::bench::on_encode(dt.as_secs_f64() * 1000.0, data.len(), force);
-                let out = VideoOut { frame_id, ts_us: start.elapsed().as_micros() as u32, key: force, codec_flag, data };
-                frame_id = frame_id.wrapping_add(1);
-                last_sent = Instant::now();
-                if let Some(new_fps) = rc_adapt.on_frame(last_sent, fps) {
-                    match e.set_rate_control_fps(new_fps) {
-                        Ok(true) => debug!("video: rate-control frame rate -> {new_fps} fps (delivered rate, target {fps})"),
-                        Ok(false) => rc_adapt.unsupported = true,
-                        Err(err) => {
-                            warn!("video: rate-control frame rate update failed: {err}");
-                            rc_adapt.unsupported = true;
-                        }
-                    }
-                }
-                if tx.try_send(out).is_err() {
-                    crate::bench::on_queue_drop();
-                    sh.idr.store(true, Ordering::Relaxed); // dropped a delta: resync
-                }
-            }
+            Ok(units) if !units.is_empty() => stash.extend(units),
             Ok(_) => {
-                crate::bench::on_encode(dt.as_secs_f64() * 1000.0, 0, force);
-                if force {
-                    sh.idr.store(true, Ordering::Relaxed);
-                }
-                let k = e.kind();
-                let d3d = e.uses_d3d();
-                if k != EncoderKind::OpenH264 {
-                    // Hardware MFT silent for >1 s after its first input: give up on it.
-                    if let Some(reason) = sup.on_empty(fi.elapsed()) {
-                        hw_gave_up(k, d3d, sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
-                        force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
-                        sh.idr.store(true, Ordering::Relaxed);
-                        empty_since = None;
-                        enc = None;
-                        active = None;
-                    }
-                } else {
-                    // A software encoder that accepts input but never produces output for 2 s is broken.
-                    let since = *empty_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_secs(2) {
-                        warn!("video: encoder {} produced no output for 2 s; rebuilding", k.name());
-                        empty_since = None;
-                        enc = None;
-                        active = None;
-                    }
-                }
+                // Pipelined: the frame is simply still in flight (its IDR is not lost).
+                let pending = e.in_flight() > 0;
+                on_encoder_empty!(k, d3d, force && !pending);
             }
-            Err(err) => {
-                warn!("video: encode error: {err}");
-                fail_streak += 1;
-                let k = e.kind();
-                if k != EncoderKind::OpenH264 {
-                    // Error before any output, or repeated errors: stop using this hardware path now.
-                    let first = sup.on_error();
-                    let reason = first.or(if fail_streak >= 3 { Some("3 consecutive errors") } else { None });
-                    if let Some(reason) = reason {
-                        hw_gave_up(k, e.uses_d3d(), sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
-                        force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
-                        fail_streak = 0;
-                    }
-                }
-                sh.idr.store(true, Ordering::Relaxed);
-                // A wedged encoder: rebuild it on the next frame.
-                empty_since = None;
-                enc = None;
-                active = None;
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            Err(err) => on_encoder_error!(err, k, d3d),
         }
         let el = w_start.elapsed();
         if el >= Duration::from_secs(1) {
@@ -2004,6 +2069,7 @@ impl Ctx {
                     crate::bench::note("stream.target_kbps", (a.bitrate_bps / 1000).to_string());
                 }
                 crate::bench::note("settings.game_priority", crate::winperf::game_priority().to_string());
+                crate::bench::note("settings.idle_fps", sh.idle_fps.load(Ordering::Relaxed).to_string());
                 let r = sh.cap_rect.lock().map(|g| *g).unwrap_or_default();
                 crate::bench::handle(b, [r.left, r.top, r.right, r.bottom], self.link);
             }

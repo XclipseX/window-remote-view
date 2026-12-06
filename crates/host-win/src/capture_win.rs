@@ -432,6 +432,7 @@ impl DesktopDuplicator {
             if info.AccumulatedFrames == 0 && !initial_static {
                 // Static desktop: only pointer movement/shape changed.
                 let _ = self.dup.ReleaseFrame();
+                crate::bench::on_capture_skip(true);
                 return Ok(None);
             }
             // Dirty/move rects are only used as a "did anything change" signal: the full list is
@@ -448,10 +449,21 @@ impl DesktopDuplicator {
                 self.noop_run += 1;
                 if !self.noop_run.is_multiple_of(30) {
                     let _ = self.dup.ReleaseFrame();
+                    crate::bench::on_capture_skip(false);
                     return Ok(None);
                 }
             }
             let dirty = meta / std::mem::size_of::<RECT>() as u32;
+            if crate::bench::active() && meta > 0 {
+                // Benchmark diagnostics only: how much of the screen did this present change, and where?
+                let mut buf = vec![RECT::default(); dirty as usize + 1];
+                let mut need = 0u32;
+                let bytes = (buf.len() * std::mem::size_of::<RECT>()) as u32;
+                if self.dup.GetFrameDirtyRects(bytes, buf.as_mut_ptr(), &mut need).is_ok() {
+                    let n = (need as usize / std::mem::size_of::<RECT>()).min(buf.len());
+                    crate::bench::on_dirty(&buf[..n].iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect::<Vec<_>>(), self.size);
+                }
+            }
             let tex: ID3D11Texture2D = res
                 .ok_or_else(|| HostError::Os("null desktop resource".into()))?
                 .cast()?;

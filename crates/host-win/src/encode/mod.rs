@@ -80,10 +80,42 @@ pub struct EncoderConfig {
     pub reliable_link: bool,
 }
 
+/// One finished access unit from a (possibly pipelined) encoder.
+#[derive(Debug)]
+pub struct EncodedUnit {
+    pub data: Vec<u8>,
+    /// The unit starts a new coded video sequence (IDR / forced key frame).
+    pub key: bool,
+    /// When the source frame was handed to the encoder.
+    pub submitted: std::time::Instant,
+    /// When the encoder delivered this output.
+    pub done: std::time::Instant,
+}
+
 pub trait VideoEncoder {
     /// Encode one frame to an Annex-B bitstream. May return an empty Vec if
     /// the encoder chose to skip the frame.
     fn encode(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>>;
+    /// Pipelining-aware variant of [`VideoEncoder::encode`]: submits `frame` and returns every output
+    /// that is ready (which may belong to earlier frames, or be empty while the frame is still in
+    /// flight). The default is the synchronous `encode`.
+    fn encode_units(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<EncodedUnit>> {
+        let submitted = std::time::Instant::now();
+        let data = self.encode(frame, force_idr)?;
+        Ok(if data.is_empty() {
+            Vec::new()
+        } else {
+            vec![EncodedUnit { data, key: force_idr, submitted, done: std::time::Instant::now() }]
+        })
+    }
+    /// Collects finished outputs of frames still in flight, waiting at most about `max_wait`.
+    fn poll_units(&mut self, _max_wait: std::time::Duration) -> Result<Vec<EncodedUnit>> {
+        Ok(Vec::new())
+    }
+    /// Frames submitted whose output has not been delivered yet (always 0 for synchronous encoders).
+    fn in_flight(&self) -> usize {
+        0
+    }
     /// `rv_proto::codec_flags::CODEC_*` of the produced stream.
     fn codec(&self) -> u8;
     /// Which encoder this is.
@@ -667,6 +699,15 @@ impl OpenH264Encoder {
 impl VideoEncoder for amf::AmfEncoder {
     fn encode(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>> {
         self.encode_frame(frame, force_idr)
+    }
+    fn encode_units(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<EncodedUnit>> {
+        self.encode_frame_units(frame, force_idr)
+    }
+    fn poll_units(&mut self, max_wait: std::time::Duration) -> Result<Vec<EncodedUnit>> {
+        self.poll_outputs(max_wait)
+    }
+    fn in_flight(&self) -> usize {
+        self.pending_count()
     }
     fn codec(&self) -> u8 {
         VideoEncoder::kind(self).codec_flag()

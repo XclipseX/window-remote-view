@@ -49,6 +49,25 @@ object DisplayLock {
     }
 
     /**
+     * Bỏ phiếu tần số của Surface (setFrameRate(0) = "không ưu tiên") để SurfaceFlinger/LTPO hạ tần số khi tĩnh;
+     * [applyFrameRate] sau đó khai báo lại FPS nguồn. Không làm gì ở API < 30.
+     */
+    @Synchronized
+    fun releaseFrameRate(surface: Surface) {
+        if (!surface.isValid || Build.VERSION.SDK_INT < 30) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            } else {
+                surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+            lastAppliedFps = -1f
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "setFrameRate(0) bị từ chối: $e")
+        }
+    }
+
+    /**
      * Chọn Display.Mode có refresh cao nhất ở cùng độ phân giải vật lý với mode hiện tại
      * và đặt WindowManager.LayoutParams.preferredDisplayModeId.
      * @return refresh rate đã chọn, hoặc null nếu không áp dụng được (API < 23).

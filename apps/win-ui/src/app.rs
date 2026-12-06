@@ -2027,6 +2027,7 @@ impl App {
                     ui.checkbox(&mut self.bench.opts.game, "Thêm pha \"game\" (chuyển động toàn khung, +15 s)");
                     ui.checkbox(&mut self.bench.opts.ab_amf, "A/B: AMF nhận BGRA thay vì NV12 (OPT-01, +15 s)");
                     ui.checkbox(&mut self.bench.opts.ab_prio, "A/B: tắt ưu tiên GPU cho game (+15 s)");
+                    ui.checkbox(&mut self.bench.opts.ab_pipe, "A/B: AMF không pipeline (đồng bộ như cũ) (+15 s)");
                 });
                 let total = crate::bench::total_secs(&crate::bench::plan(self.bench.opts));
                 ui.weak(format!("Tổng thời gian dự kiến: ~{total} giây."));
