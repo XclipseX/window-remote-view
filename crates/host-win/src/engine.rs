@@ -1138,6 +1138,12 @@ fn video_thread(
     let mut logged_pipe_depth = 0usize;
     // `frame_id` only advances when an output is forwarded, so it cannot tell whether a frame was submitted.
     let mut submitted_first = false;
+    // An encoded frame was dropped (video -> session channel full): every later delta references it, so
+    // deltas are discarded (never sent) until the forced key frame arrives. Value = when the wait started.
+    let mut await_key: Option<Instant> = None;
+    // Fallback self-healing for encoders without intra refresh: force an IDR this often (None = off).
+    let mut periodic_idr: Option<Duration> = None;
+    let mut last_key_out = Instant::now();
 
     // The encoder returned no output and nothing is in flight (sync: skipped / still starting).
     macro_rules! on_encoder_empty {
@@ -1260,6 +1266,20 @@ fn video_thread(
                 in_flight = enc.as_ref().map_or(0, |e| e.in_flight());
             }
         }
+        if let Some(t) = await_key {
+            // The IDR that ends the wait can itself be lost / skipped: ask again until a key frame goes out.
+            if t.elapsed() >= Duration::from_millis(400) {
+                await_key = Some(Instant::now());
+                sh.idr.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(per) = periodic_idr {
+            if last_key_out.elapsed() >= per {
+                last_key_out = Instant::now();
+                crate::health::on_periodic_idr();
+                sh.idr.store(true, Ordering::Relaxed);
+            }
+        }
         if let Some(e) = enc.as_mut() {
             if !stash.is_empty() {
                 let codec_flag = e.codec();
@@ -1273,6 +1293,16 @@ fn video_thread(
                     w_bytes += u.data.len() as u64;
                     w_enc += dt;
                     crate::bench::on_encode(dt.as_secs_f64() * 1000.0, u.data.len(), u.key);
+                    if u.key {
+                        last_key_out = Instant::now();
+                        if await_key.take().is_some() {
+                            info!("video: key frame produced after a dropped frame; resuming delta frames");
+                        }
+                    } else if await_key.is_some() {
+                        // Would reference the dropped frame: the client could only show corrupted blocks.
+                        crate::health::on_delta_discarded();
+                        continue;
+                    }
                     let out = VideoOut {
                         frame_id,
                         ts_us: u.done.saturating_duration_since(start).as_micros() as u32,
@@ -1288,7 +1318,14 @@ fn video_thread(
                     }
                     if tx.try_send(out).is_err() {
                         crate::bench::on_queue_drop();
-                        sh.idr.store(true, Ordering::Relaxed); // dropped a delta: resync
+                        crate::health::on_enc_dropped();
+                        // Dropped an encoded frame (delta OR key): the chain is broken for everything after it.
+                        // Force an IDR and discard the deltas that are already encoded / in flight meanwhile.
+                        if await_key.is_none() {
+                            warn!("video: encoded frame dropped (channel to the session loop full); forcing a key frame");
+                        }
+                        await_key = Some(Instant::now());
+                        sh.idr.store(true, Ordering::Relaxed);
                     }
                 }
                 if let Some(new_fps) = new_rc {
@@ -1480,6 +1517,20 @@ fn video_thread(
                             bitrate_bps: bitrate_for(e.kind().slider_codec()),
                         };
                         info!("encoder active: {} {}x{}@{} {} kbps", a.kind.name(), tw, th, fps, a.bitrate_bps / 1000);
+                        // Self-healing: gradual intra refresh when the encoder runs one, else a periodic IDR
+                        // (only at a bitrate that can afford it), else nothing but RequestIdr / gap detection.
+                        let (mech, period) = match e.intra_refresh_cycle() {
+                            Some(c) => (crate::health::Mechanism::IntraRefresh { cycle_frames: c }, None),
+                            None => match crate::health::periodic_idr_period(a.bitrate_bps) {
+                                Some(d) => (crate::health::Mechanism::PeriodicIdr { secs: d.as_secs() as u32 }, Some(d)),
+                                None => (crate::health::Mechanism::None, None),
+                            },
+                        };
+                        crate::health::set_mechanism(mech);
+                        info!("resilience: self-healing mechanism = {}", mech.describe());
+                        periodic_idr = period;
+                        last_key_out = Instant::now();
+                        await_key = None;
                         sh.codec_flag.store(e.codec() as u32, Ordering::SeqCst);
                         enc_from_gpu = gpu_frame;
                         enc_device_id = frame_device_id;
@@ -1522,7 +1573,9 @@ fn video_thread(
             }
         }
         let r = e.encode_units(frame, force);
-        dirty = false;
+        // An encoder that refused the frame (input full / stalled) did not encode it: keep it dirty so it is
+        // submitted again at the next slot instead of being lost when the screen stops changing.
+        dirty = e.take_skipped();
         // Pace from the start of the frame so the encode time is not added as an idle penalty.
         last_encode = t0;
         let (k, d3d) = (e.kind(), e.uses_d3d());
@@ -2278,6 +2331,8 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     let mut last_log_flush = Instant::now();
     let mut last_activity = Instant::now();
     let mut pending_video: Option<VideoOut> = None;
+    // A send failed part-way: deltas would reference the frame the client never fully got; wait for a key frame.
+    let mut need_key = false;
 
     loop {
         let (stop, otp_changed) = ctx.poll_commands();
@@ -2504,6 +2559,8 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     }
                 }
                 HostSessionEvent::Control(ControlMessage::RequestIdr) => {
+                    crate::health::on_idr_request();
+                    crate::health::on_idr_granted();
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                 }
@@ -2675,11 +2732,19 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     did_work = true;
                     let t_send = Instant::now();
                     let chan_ms = t_send.saturating_duration_since(v.enq).as_secs_f64() * 1000.0;
-                    if let Err(e) = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
+                    if need_key && !v.key {
+                        crate::health::on_delta_discarded();
+                        crate::bench::on_frame_sent(false, chan_ms, 0.0);
+                    } else if let Err(e) = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
                         warn!("video send ({} B, key={}): {e}", v.data.len(), v.key);
+                        crate::health::on_send_failed();
+                        need_key = true;
                         crate::bench::on_frame_sent(false, chan_ms, 0.0);
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                     } else {
+                        if v.key {
+                            need_key = false;
+                        }
                         crate::bench::on_frame_sent(true, chan_ms, t_send.elapsed().as_secs_f64() * 1000.0);
                         frame_stats.record(stats_epoch.elapsed().as_secs_f64());
                         if !streaming {

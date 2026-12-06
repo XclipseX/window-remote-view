@@ -12,9 +12,13 @@
 //!
 //! Both produce frames that are part one moment, part another = horizontal tears.
 //!
-//! * [`sync_enabled`]: `RV_GPU_SYNC` (default **on**; `0|off|false|no` disables) + benchmark A/B override.
+//! * [`sync_enabled`]: `RV_GPU_SYNC` (default **off**; `1|on|true|yes` enables) + benchmark A/B override.
 //!   On: an `ID3D11Query(EVENT)` is issued after every capture-side GPU write and waited for (bounded)
 //!   before the duplication surface is released / the texture goes to AMF.
+//!   Default off since the 2026-12-06 benchmark: the wait cost capture+convert ~0.8 -> ~3.8 ms, own 3D
+//!   load 0.5 -> 4.3 %, scroll 1 % low 71 -> 36 fps and late frames 0.4 -> 3.4 %, while the tear test found
+//!   0 torn frames without it. The slot leases (below) stay on: they cost nothing and cover the AMF-reads
+//!   -a-slot-while-it-is-rewritten hazard.
 //! * [`SlotSet`] / [`Lease`]: per-slot in-flight tracking. A slot is only rewritten when no frame, no
 //!   retained `last_frame` and no pending AMF submission holds a [`Lease`] on it.
 //! * [`Yuv`] / [`is_torn`] / [`TearProbe`]: host-side tear test used by the benchmark `tear` phase.
@@ -28,12 +32,12 @@ use std::time::{Duration, Instant};
 /// 0 = no override, 1 = force on, 2 = force off (benchmark A/B).
 static SYNC_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
-/// Pure parse of `RV_GPU_SYNC`: unset / anything but an explicit "off" word = enabled.
+/// Pure parse of `RV_GPU_SYNC`: unset / anything but an explicit "on" word = disabled.
 pub fn parse_sync(v: Option<&str>) -> bool {
-    !matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+    matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
 }
 
-/// GPU completion waits on the capture side (default on, `RV_GPU_SYNC=0` disables).
+/// GPU completion waits on the capture side (default off, `RV_GPU_SYNC=1` enables).
 pub fn sync_enabled() -> bool {
     match SYNC_OVERRIDE.load(Ordering::Relaxed) {
         1 => true,
@@ -380,10 +384,12 @@ mod tests {
 
     #[test]
     fn sync_env_parsing() {
-        assert!(parse_sync(None));
-        assert!(parse_sync(Some("1")));
-        assert!(parse_sync(Some("on")));
-        for off in ["0", "off", "OFF", " false ", "no"] {
+        assert!(!parse_sync(None), "default is off (see module docs)");
+        assert!(!parse_sync(Some("")));
+        for on in ["1", "on", "ON", " true ", "yes"] {
+            assert!(parse_sync(Some(on)), "{on}");
+        }
+        for off in ["0", "off", "OFF", " false ", "no", "maybe"] {
             assert!(!parse_sync(Some(off)), "{off}");
         }
     }

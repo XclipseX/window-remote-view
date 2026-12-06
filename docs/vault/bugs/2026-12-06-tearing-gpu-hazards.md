@@ -14,7 +14,8 @@ Phân tích tĩnh (chưa có máy AMD để tái hiện): chưa chứng minh đ�
 3. Ghi nhận (không phải lỗi): đường fallback BGRA ring của encoder (`D3dBgraRing`) cũng đã theo lease + chờ.
 
 ## Công tắc
-- `RV_GPU_SYNC=0|off|false|no` tắt chờ GPU (mặc định BẬT). Lease slot luôn bật (không tốn gì).
+- CẬP NHẬT (cuối ngày): `RV_GPU_SYNC` nay mặc định TẮT (`RV_GPU_SYNC=1|on|true|yes` bật) vì bench 13:11: capture+convert ~0,8 -> ~3,8 ms, 3D riêng 0,5% -> 4,3%, scroll 1% low 71 -> 36, khung trễ 0,4% -> 3,4%, còn bài kiểm xé thấy 0 khung xé khi tắt; xem [[decisions/ADR-0014-frozen-block-resilience-and-gpu-sync-default]]. Lease slot luôn bật (không tốn gì).
+- (ghi chú cũ) `RV_GPU_SYNC=0|off|false|no` từng tắt chờ GPU khi mặc định còn BẬT.
 - Không đổi profile/preset/usage/bitrate của encoder; chất lượng pixel không đổi. Chi phí: luồng video chờ thêm đúng thời gian GPU làm VideoProcessor (thường < 1 ms khi rảnh; bench báo `gpu_sync.wait_ms_mean`).
 
 ## Nguồn xé (không kiểm soát được)

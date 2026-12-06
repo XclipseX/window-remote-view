@@ -81,6 +81,11 @@ object NativeBridge {
     external fun nativeDisconnect(handle: Long)
     /** Trả `"<bytesIn> <bytesOut> <dgramsIn> <dgramsOut>|<lastError>"` cho phiên LAN UDP (rỗng nếu không phải LAN). */
     external fun nativeGetLanStats(handle: Long): String
+    /**
+     * Bộ đếm sức khoẻ luồng video của lõi Rust: `"<frames> <keyframes> <gaps> <missing> <late> <corrupt> <evicted>
+     * <idrSent> <idrResent>"` (rỗng nếu handle không hợp lệ / lõi cũ chưa có hàm này -> UnsatisfiedLinkError, luôn bọc runCatching).
+     */
+    external fun nativeGetVideoHealth(handle: Long): String
     /** Linux TID `[rv-session, rv-udp-recv]` của lõi Rust (0 = không có) để đăng ký ADPF. */
     external fun nativeGetThreadIds(): IntArray
     external fun nativePauseVideo(handle: Long, paused: Boolean)

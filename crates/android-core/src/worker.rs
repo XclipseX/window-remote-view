@@ -61,6 +61,7 @@ const LOG_FLUSH_ON_SHUTDOWN: Duration = Duration::from_millis(2500);
 pub struct WorkerHandle {
     tx: Sender<Command>,
     decode_us: Arc<AtomicU32>,
+    health: Arc<rv_session::VideoHealth>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -78,6 +79,12 @@ impl WorkerHandle {
     /// reported to the host in periodic `FeedbackStats`.
     pub fn report_decode_us(&self, decode_us: u32) {
         self.decode_us.store(decode_us, Ordering::Relaxed);
+    }
+
+    /// Video-stream health counters as `"<frames> <keyframes> <gaps> <missing> <late> <corrupt> <evicted>
+    /// <idr_sent> <idr_resent>"` (see [`rv_session::VideoHealth::format_wire`]).
+    pub fn health_text(&self) -> String {
+        self.health.format_wire()
     }
 
     /// Stop the worker and wait for it.
@@ -135,6 +142,7 @@ where
     if reliable {
         client.set_reliable(true);
     }
+    let health = client.health();
     let (tx, rx) = mpsc::channel();
     let decode_us = Arc::new(AtomicU32::new(0));
     let decode_us_worker = Arc::clone(&decode_us);
@@ -147,7 +155,7 @@ where
             sink.state(state::CLOSED, None);
         })
         .map_err(|e| e.to_string())?;
-    Ok(WorkerHandle { tx, decode_us, join: Some(join) })
+    Ok(WorkerHandle { tx, decode_us, health, join: Some(join) })
 }
 
 struct LoopState {
@@ -162,6 +170,9 @@ struct LoopState {
     last_fb: Instant,
     last_fb_loss: u16,
     idr_logged: u64,
+    /// Sum of the "something went wrong" video counters at the last `video-health` log line.
+    health_logged: u64,
+    last_health_log: Instant,
 }
 
 /// Process a single command; returns `true` when the worker should shut down.
@@ -188,6 +199,11 @@ fn handle_cmd<I: DatagramIo>(
                 if let Err(e) = client.send_input(ev) {
                     log::debug!("input dropped: {e}");
                 }
+            }
+        }
+        Command::Control(ControlMessage::RequestIdr) => {
+            if let Err(e) = client.request_idr() {
+                log::debug!("RequestIdr dropped: {e}");
             }
         }
         Command::Control(c) => {
@@ -281,6 +297,8 @@ fn run<I: DatagramIo, S: EventSink>(
         last_fb: Instant::now(),
         last_fb_loss: 0,
         idr_logged: 0,
+        health_logged: 0,
+        last_health_log: Instant::now(),
     };
 
     loop {
@@ -423,6 +441,21 @@ fn run<I: DatagramIo, S: EventSink>(
             if idr != st.idr_logged {
                 log::info!("loss: sent RequestIdr #{idr} (loss {} permille)", client.loss_permille());
                 st.idr_logged = idr;
+            }
+            // Every frame that did not reach the decoder in order is a hole in the P chain (frozen block):
+            // log the counters whenever one of them moves (at most once a second).
+            let h = client.health();
+            let bad = [&h.gaps, &h.late_dropped, &h.corrupt, &h.evicted, &h.idr_resent]
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed))
+                .sum::<u64>();
+            if bad != st.health_logged && now.duration_since(st.last_health_log) >= Duration::from_secs(1) {
+                st.health_logged = bad;
+                st.last_health_log = now;
+                log::warn!(
+                    "video-health (frames keyframes gaps missing late corrupt evicted idr_sent idr_resent): {}",
+                    h.format_wire()
+                );
             }
         }
         if now.duration_since(last_stats) >= STATS_INTERVAL {

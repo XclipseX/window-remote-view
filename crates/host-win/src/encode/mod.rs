@@ -140,6 +140,43 @@ pub trait VideoEncoder {
     fn nv12_capture_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// True (once, then cleared) when the last `encode_units` call did NOT take the frame (encoder input full /
+    /// stalled): the caller must keep the frame "dirty" and submit it again, or a screen that stops changing
+    /// right after that frame would keep showing the stale region until the next change.
+    fn take_skipped(&mut self) -> bool {
+        false
+    }
+    /// Full gradual-intra-refresh cycle in frames when the encoder runs one (every region is re-coded as
+    /// intra within that many frames: stale / corrupted blocks heal by themselves). `None` = no such mechanism.
+    fn intra_refresh_cycle(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Key-frame test from the bitstream itself (Annex-B access unit): looks at the first VCL NAL.
+/// HEVC: IRAP types 16..=23 (BLA / IDR / CRA); H.264: IDR (type 5). `None` when no slice NAL is found.
+pub fn annexb_is_key(hevc: bool, data: &[u8]) -> Option<bool> {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let b = data[i + 3];
+            if hevc {
+                let t = (b >> 1) & 0x3f;
+                if t < 32 {
+                    return Some((16..=23).contains(&t));
+                }
+            } else {
+                let t = b & 0x1f;
+                if (1..=5).contains(&t) {
+                    return Some(t == 5);
+                }
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Software path limits (keeps CPU sane): at most 1920x1080 and 60 fps.
@@ -732,11 +769,36 @@ impl VideoEncoder for amf::AmfEncoder {
     fn nv12_capture_size(&self) -> Option<(u32, u32)> {
         amf::AmfEncoder::nv12_capture_size(self)
     }
+    fn intra_refresh_cycle(&self) -> Option<u32> {
+        amf::AmfEncoder::intra_refresh_cycle(self)
+    }
+    fn take_skipped(&mut self) -> bool {
+        amf::AmfEncoder::take_skipped(self)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annexb_key_detection() {
+        // HEVC: VPS(32) SPS(33) PPS(34) IDR_W_RADL(19) -> key
+        let idr = [0, 0, 0, 1, 0x40, 1, 0xAA, 0, 0, 1, 0x42, 1, 0xBB, 0, 0, 1, 0x44, 1, 0xCC, 0, 0, 1, 0x26, 1, 0xDD];
+        assert_eq!(annexb_is_key(true, &idr), Some(true));
+        // HEVC TRAIL_R (1) -> delta
+        let p = [0, 0, 0, 1, 0x02, 1, 0x11, 0x22];
+        assert_eq!(annexb_is_key(true, &p), Some(false));
+        // HEVC CRA (21) counts as a random access point
+        assert_eq!(annexb_is_key(true, &[0, 0, 1, 21 << 1, 1, 0]), Some(true));
+        // H.264: SPS(7) PPS(8) IDR(5) -> key; non-IDR slice (1) -> delta
+        let h264_idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9];
+        assert_eq!(annexb_is_key(false, &h264_idr), Some(true));
+        assert_eq!(annexb_is_key(false, &[0, 0, 0, 1, 0x41, 9, 9]), Some(false));
+        // no slice NAL / garbage
+        assert_eq!(annexb_is_key(true, &[1, 2, 3, 4, 5]), None);
+        assert_eq!(annexb_is_key(true, &[]), None);
+    }
 
     #[test]
     fn colour_conversion_known_points() {

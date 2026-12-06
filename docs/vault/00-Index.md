@@ -19,6 +19,7 @@ updated: 2026-12-06
 - [[decisions/ADR-0010-capture-nv12-direct-no-bgra-copy]] – capture đổi thẳng bề mặt DXGI sang NV12 (bỏ CopyResource BGRA), màu BT.709 limited nhất quán, game_priority
 - [[decisions/ADR-0011-in-app-benchmark]] – trang Benchmark một nút: đo host + Android theo pha, A/B, báo cáo md/json, gợi ý quyết định OPT-xx
 - [[decisions/ADR-0013-chip-limits-and-perfetto]] – Giới hạn chip độc lập (Android), mốc Perfetto `rv.*` + ProfilingManager, giới hạn encoder laptop
+- [[decisions/ADR-0014-frozen-block-resilience-and-gpu-sync-default]] – tự chữa khối đứng hình (IDR theo gap cả USB, intra refresh AMF, IDR định kỳ dự phòng) + `RV_GPU_SYNC` mặc định tắt
 - [[decisions/ADR-0009-auto-keyboard-text-focus]] – host phát hiện ô nhập chữ (UIA/caret) -> Android tự bật bàn phím (hệ thống+thanh phím / RemoteView / Windows OSK)
 
 ## Known bugs / gotchas
@@ -30,6 +31,7 @@ updated: 2026-12-06
 - [[bugs/2026-12-04-lan-wifi-recv-loop-firewall-beacon]] – Wi-Fi/LAN không chạy: recv loop chết vì WSAECONNRESET, firewall check UTF-16, beacon 1 card, không timeout/IDR/FEC/pacing
 - [[bugs/2026-12-04-amf-color-profile-constant]] – hằng FULL_709 sai (4≠7) và lỗi màu bị nuốt
 - [[bugs/2026-12-06-tearing-gpu-hazards]] – xé hình ngang khi chơi game: thiếu chờ GPU trước ReleaseFrame/AMF, ring ghi đè khi AMF còn đọc; sửa bằng `RV_GPU_SYNC` + lease slot; bench tear
+- [[bugs/2026-12-06-frozen-block-reference-corruption]] – khối hình đứng yên trong khi phần còn lại chạy: mất/bỏ khung P không ép IDR (host kênh đầy, client USB tắt phát hiện gap, Android bỏ khung im lặng); sửa + intra refresh + bộ đếm
 - [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 

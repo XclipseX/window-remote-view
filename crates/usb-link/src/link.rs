@@ -339,7 +339,11 @@ impl Drop for UsbDatagramLink {
 
 impl DatagramIo for UsbDatagramLink {
     fn send(&mut self, buf: &[u8]) {
-        let _ = self.try_send(buf); // best effort; see is_broken()
+        // Best effort; see is_broken(). A datagram that could not be queued (oversized record, writer gone) is a
+        // lost shard: count it so it shows in the link statistics instead of vanishing silently.
+        if self.try_send(buf).is_err() {
+            self.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

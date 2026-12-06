@@ -542,6 +542,10 @@ pub const AVC_OUT_PRIMARIES: &str = "OutColorPrimaries";
 pub const AVC_OUT_MATRIX_COEFF: &str = "OutMatrixCoeff";
 
 // Per-surface AVC properties
+/// H.264 gradual intra refresh: macroblocks refreshed per frame (AMF header spelling; the second is tried if
+/// the first is rejected - both are optional, a failure only disables the refresh).
+pub const AVC_INTRA_REFRESH_NUM_MBS_PER_SLOT: &str = "IntraRefreshMBsNumberPerSlot";
+pub const AVC_INTRA_REFRESH_NUM_MBS_PER_SLOT_ALT: &str = "IntraRefreshNumMBsPerSlot";
 pub const AVC_FORCE_PICTURE_TYPE: &str = "ForcePictureType";
 pub const AVC_PICTURE_TYPE_NONE: i64 = 0;
 pub const AVC_PICTURE_TYPE_SKIP: i64 = 1;

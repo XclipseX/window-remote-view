@@ -44,6 +44,12 @@ class HostBench(
         fun lossPercent(): Float
         fun presentedCount(): Long
         fun droppedCount(): Long
+        /** Khung bỏ trước giải mã (decoder), khung mất không an toàn, IDR decoder đã xin. */
+        fun predecodeDroppedCount(): Long
+        fun decoderLostCount(): Long
+        fun keyRequestCount(): Long
+        /** [frames, keyframes, gaps, missing, late, corrupt, evicted, idrSent, idrResent] từ lõi Rust (rỗng nếu không có). */
+        fun videoHealth(): List<Long>
     }
 
     private class PhaseData(val idx: Int) {
@@ -56,6 +62,14 @@ class HostBench(
         var presented1 = 0L
         var dropped0 = 0L
         var dropped1 = 0L
+        var predec0 = 0L
+        var predec1 = 0L
+        var lost0 = 0L
+        var lost1 = 0L
+        var keyReq0 = 0L
+        var keyReq1 = 0L
+        var health0: List<Long> = emptyList()
+        var health1: List<Long> = emptyList()
         val cpu0 = Process.getElapsedCpuTime()
         var cpu1 = 0L
         var thermalMax = -1
@@ -157,6 +171,10 @@ class HostBench(
             val c = PhaseData(idx)
             c.presented0 = env.presentedCount()
             c.dropped0 = env.droppedCount()
+            c.predec0 = env.predecodeDroppedCount()
+            c.lost0 = env.decoderLostCount()
+            c.keyReq0 = env.keyRequestCount()
+            c.health0 = env.videoHealth()
             cur = c
         }
         RvLog.i("bench: pha #$idx")
@@ -168,6 +186,10 @@ class HostBench(
         c.cpu1 = Process.getElapsedCpuTime()
         c.presented1 = env.presentedCount()
         c.dropped1 = env.droppedCount()
+        c.predec1 = env.predecodeDroppedCount()
+        c.lost1 = env.decoderLostCount()
+        c.keyReq1 = env.keyRequestCount()
+        c.health1 = env.videoHealth()
         done.add(c)
         cur = null
     }
@@ -304,6 +326,17 @@ class HostBench(
             o.put("present_ms", distJson(c.presentMs.toArray()))
             o.put("presented", c.presented1 - c.presented0)
             o.put("dropped", c.dropped1 - c.dropped0)
+            // Chuỗi tham chiếu: khung bỏ TRƯỚC giải mã, khung mất không an toàn, IDR đã xin, gap/late/corrupt/evicted (lõi Rust).
+            o.put("predecode_dropped", c.predec1 - c.predec0)
+            o.put("decoder_lost", c.lost1 - c.lost0)
+            o.put("decoder_key_requests", c.keyReq1 - c.keyReq0)
+            fun hd(i: Int): Long = (c.health1.getOrElse(i) { 0L }) - (c.health0.getOrElse(i) { 0L })
+            o.put(
+                "video_health",
+                JSONObject().put("frames", hd(0)).put("keyframes", hd(1)).put("gaps", hd(2)).put("missing", hd(3))
+                    .put("late_dropped", hd(4)).put("corrupt", hd(5)).put("evicted", hd(6))
+                    .put("idr_sent", hd(7)).put("idr_resent", hd(8)),
+            )
             o.putF("display_hz", if (c.hzN > 0) c.hzSum / c.hzN else Double.NaN)
             o.put("thermal", JSONObject().put("status", c.thermalMax).putF("headroom", c.headroomMin.toDouble()))
             o.put(

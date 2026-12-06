@@ -386,7 +386,7 @@ impl DesktopDuplicator {
             crate::control::log(
                 crate::control::Level::Info,
                 &format!(
-                    "capture: GPU sync before ReleaseFrame/AMF submit = {} (RV_GPU_SYNC=0 disables); NV12/BGRA ring slots are lease-tracked",
+                    "capture: GPU sync before ReleaseFrame/AMF submit = {} (default off, RV_GPU_SYNC=1 enables; costs ~3 ms/frame); NV12/BGRA ring slots are lease-tracked",
                     if crate::gpu_sync::sync_enabled() { "on (ID3D11Query EVENT)" } else { "off" }
                 ),
             );

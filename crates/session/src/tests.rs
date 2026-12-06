@@ -866,6 +866,93 @@ fn client_requests_idr_on_frame_id_gap() {
     assert_eq!(host_requests_seen(&mut r), 1);
 }
 
+fn reliable_rig() -> Rig {
+    let mut r = rig("123456", 0.0);
+    r.host.set_reliable(true);
+    r.client.set_reliable(true);
+    r.connect();
+    events_c(&mut r);
+    host_requests_seen(&mut r);
+    r
+}
+
+#[test]
+fn reliable_client_requests_idr_on_frame_id_gap_and_rerequests_until_key() {
+    let mut r = reliable_rig();
+    for (id, key) in [(0u32, true), (1, false), (3, false)] {
+        let f = frame_bytes(id, 3_000);
+        r.host.send_video_frame(id, id * 8_333, &f, key).unwrap();
+        r.pump();
+    }
+    r.advance(Duration::from_millis(50));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1, "gap on a reliable link must request an IDR");
+    let h = r.client.health();
+    assert_eq!(h.gaps.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(h.missing_frames.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // No key frame answered: asked again after the re-request delay, still <= 4 per second.
+    r.advance(Duration::from_millis(300));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 0, "250 ms spacing + 700 ms re-request delay");
+    r.advance(Duration::from_millis(600));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1, "re-requested because no key frame arrived");
+    // The key frame ends the wait: nothing more is asked.
+    let f = frame_bytes(4, 3_000);
+    r.host.send_video_frame(4, 4 * 8_333, &f, true).unwrap();
+    r.pump();
+    r.advance(Duration::from_secs(3));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 0);
+    assert!(h.idr_resent.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn late_delta_frame_is_not_fed_to_the_decoder_and_forces_idr() {
+    let mut r = reliable_rig();
+    // frames 0 (key), then 2 completes before 1 (reordered) -> 1 must not reach the decoder.
+    let mut sent = Vec::new();
+    for (id, key) in [(0u32, true), (1, false), (2, false)] {
+        let f = frame_bytes(id, 2_000);
+        r.host.send_video_frame(id, id * 8_333, &f, key).unwrap();
+        sent.push(drain(&r.to_client));
+    }
+    for i in [0usize, 2, 1] {
+        for d in &sent[i] {
+            r.client.handle_datagram_at(d, r.now).unwrap();
+        }
+    }
+    let ids: Vec<u32> = events_c(&mut r)
+        .into_iter()
+        .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+        .collect();
+    assert_eq!(ids, vec![0, 2], "the late frame 1 is dropped, not decoded after 2");
+    assert_eq!(r.client.health().late_dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1);
+}
+
+#[test]
+fn key_frame_with_restarted_frame_counter_is_accepted() {
+    let mut r = reliable_rig();
+    for (id, key) in [(500u32, true), (501, false)] {
+        let f = frame_bytes(id, 1_000);
+        r.host.send_video_frame(id, 0, &f, key).unwrap();
+        r.pump();
+    }
+    events_c(&mut r);
+    let f = frame_bytes(0, 1_000);
+    r.host.send_video_frame(0, 0, &f, true).unwrap();
+    r.pump();
+    let n = events_c(&mut r).into_iter().filter(|e| matches!(e, ClientEvent::Frame(_))).count();
+    assert_eq!(n, 1, "a key frame always re-bases the id counter");
+}
+
 #[test]
 fn duplicate_msg3_is_ignored_by_established_host() {
     let mut r = rig("123456", 0.0);

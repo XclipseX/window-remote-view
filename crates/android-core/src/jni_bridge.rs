@@ -376,6 +376,20 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetLanStats
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Video-stream health counters of a session: `"<frames> <keyframes> <gaps> <missing> <late> <corrupt> <evicted>
+/// <idr_sent> <idr_resent>"` (empty if `handle` is unknown). For the HUD / benchmark.
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetVideoHealth<'l>(
+    env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+) -> jni::sys::jstring {
+    let text = lookup(handle).map(|e| e.worker.health_text()).unwrap_or_default();
+    env.new_string(&text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// `[rv-session TID, rv-udp-recv TID]` (0 = absent) for ADPF registration on the Kotlin side.
 #[no_mangle]
 pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetThreadIds<'l>(

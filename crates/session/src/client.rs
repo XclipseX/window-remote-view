@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rv_crypto::{derive_psk, HandshakeKind, Initiator, Keypair, Psk};
@@ -23,9 +25,56 @@ const IDR_BACKOFF_MIN: Duration = Duration::from_millis(500);
 const IDR_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// Requests spaced further apart than this start again at `IDR_BACKOFF_MIN`.
 const IDR_BACKOFF_RESET: Duration = Duration::from_secs(4);
+/// Reliable (USB) links: loss-driven requests start at 250 ms spacing (<= 4 per second) and back off to 1 s.
+const IDR_BACKOFF_MIN_RELIABLE: Duration = Duration::from_millis(250);
+const IDR_BACKOFF_MAX_RELIABLE: Duration = Duration::from_secs(1);
+/// An IDR was requested and no key frame has arrived this long afterwards (the request or the key frame was
+/// lost, or the host coalesced it): ask again (still subject to the backoff above).
+const IDR_REREQUEST_AFTER: Duration = Duration::from_millis(700);
 /// msg3 is re-sent (UDP, no ack) this many times, this far apart, until the host answers.
 const MSG3_RESENDS: u8 = 3;
 const MSG3_RESEND_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Lock-free video-stream health counters, shared with the app layer (HUD / benchmark / logs).
+/// Every way a frame can fail to reach the decoder in order is counted here.
+#[derive(Debug, Default)]
+pub struct VideoHealth {
+    /// Frames delivered to the decoder.
+    pub frames: AtomicU64,
+    pub keyframes: AtomicU64,
+    /// Frame-id jumps on a delta frame (the host dropped a frame, or every shard of it was lost).
+    pub gaps: AtomicU64,
+    /// Frame ids missing in those jumps.
+    pub missing_frames: AtomicU64,
+    /// Frames that completed after a newer one was already delivered (reordering): dropped, never decoded.
+    pub late_dropped: AtomicU64,
+    /// Reassembled frames whose length prefix was wrong.
+    pub corrupt: AtomicU64,
+    /// Frames evicted from the reassembler (shards never completed in time).
+    pub evicted: AtomicU64,
+    /// `RequestIdr` sent / of which re-sent because no key frame answered.
+    pub idr_sent: AtomicU64,
+    pub idr_resent: AtomicU64,
+}
+
+impl VideoHealth {
+    /// `"<frames> <keyframes> <gaps> <missing> <late> <corrupt> <evicted> <idr_sent> <idr_resent>"`.
+    pub fn format_wire(&self) -> String {
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        format!(
+            "{} {} {} {} {} {} {} {} {}",
+            g(&self.frames),
+            g(&self.keyframes),
+            g(&self.gaps),
+            g(&self.missing_frames),
+            g(&self.late_dropped),
+            g(&self.corrupt),
+            g(&self.evicted),
+            g(&self.idr_sent),
+            g(&self.idr_resent)
+        )
+    }
+}
 
 /// A fully reassembled video frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +130,9 @@ pub struct ClientSession<I: DatagramIo> {
     idr_backoff: Duration,
     last_idr_req: Option<Instant>,
     idr_requests: u64,
+    /// A `RequestIdr` went out and no key frame has arrived since (re-asked after [`IDR_REREQUEST_AFTER`]).
+    idr_outstanding: bool,
+    health: Arc<VideoHealth>,
     /// msg3 datagram kept for re-sending until the host sends something authenticated:
     /// (datagram, resends done, last send).
     m3_resend: Option<(Vec<u8>, u8, Instant)>,
@@ -110,6 +162,8 @@ impl<I: DatagramIo> ClientSession<I> {
             idr_backoff: IDR_BACKOFF_MIN,
             last_idr_req: None,
             idr_requests: 0,
+            idr_outstanding: false,
+            health: Arc::new(VideoHealth::default()),
             m3_resend: None,
         })
     }
@@ -124,23 +178,53 @@ impl<I: DatagramIo> ClientSession<I> {
         self.idr_requests
     }
 
-    /// Ask the host for a key frame because frames were lost (rate limited with backoff; never on
-    /// reliable links). Called from `tick`.
+    /// Shared video-stream health counters (see [`VideoHealth`]).
+    pub fn health(&self) -> Arc<VideoHealth> {
+        Arc::clone(&self.health)
+    }
+
+    fn backoff_bounds(&self) -> (Duration, Duration) {
+        if self.reliable {
+            (IDR_BACKOFF_MIN_RELIABLE, IDR_BACKOFF_MAX_RELIABLE)
+        } else {
+            (IDR_BACKOFF_MIN, IDR_BACKOFF_MAX)
+        }
+    }
+
+    /// Ask the host for a key frame because a frame was lost / dropped / reordered (rate limited with backoff;
+    /// <= 4 per second on USB, <= 2 per second on Wi-Fi). Also on reliable links: the pipe itself never loses
+    /// bytes, but the host (full channel, encoder skip) or the decoder side can still drop a frame, and a P chain
+    /// with a hole shows as a frozen / corrupted block until the next IDR. Called from `tick`.
     fn maybe_request_idr(&mut self, now: Instant) {
-        if !self.idr_pending || self.reliable || !self.is_established() {
+        if !self.is_established() {
             return;
         }
+        // The request, or the key frame that answers it, can be lost or coalesced: keep asking until one arrives.
+        if self.idr_outstanding
+            && !self.idr_pending
+            && self.last_idr_req.is_some_and(|t| now.saturating_duration_since(t) >= IDR_REREQUEST_AFTER)
+        {
+            self.idr_pending = true;
+            self.health.idr_resent.fetch_add(1, Ordering::Relaxed);
+        }
+        if !self.idr_pending {
+            return;
+        }
+        let (bmin, bmax) = self.backoff_bounds();
         if let Some(t) = self.last_idr_req {
             let since = now.saturating_duration_since(t);
-            if since < self.idr_backoff {
+            let eff = self.idr_backoff.clamp(bmin, bmax);
+            if since < eff {
                 return;
             }
-            self.idr_backoff = if since > IDR_BACKOFF_RESET { IDR_BACKOFF_MIN } else { (self.idr_backoff * 2).min(IDR_BACKOFF_MAX) };
+            self.idr_backoff = if since > IDR_BACKOFF_RESET { bmin } else { (eff * 2).min(bmax) };
         }
         if self.send_control_at(ControlMessage::RequestIdr, now).is_ok() {
             self.idr_pending = false;
+            self.idr_outstanding = true;
             self.last_idr_req = Some(now);
             self.idr_requests += 1;
+            self.health.idr_sent.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -149,6 +233,7 @@ impl<I: DatagramIo> ClientSession<I> {
     /// [`USB_IDLE_TIMEOUT`] and honoring host-to-client [`HS_STEP_RESET`] hints.
     pub fn set_reliable(&mut self, reliable: bool) {
         self.reliable = reliable;
+        self.idr_backoff = self.backoff_bounds().0;
     }
 
     pub fn is_established(&self) -> bool {
@@ -218,7 +303,8 @@ impl<I: DatagramIo> ClientSession<I> {
         self.frame_outcomes.clear();
         self.last_frame_id = None;
         self.idr_pending = false;
-        self.idr_backoff = IDR_BACKOFF_MIN;
+        self.idr_outstanding = false;
+        self.idr_backoff = self.backoff_bounds().0;
         self.last_idr_req = None;
         self.m3_resend = None;
         self.events.push_back(ClientEvent::Disconnected);
@@ -240,6 +326,7 @@ impl<I: DatagramIo> ClientSession<I> {
         }
         if delta > 0 {
             self.idr_pending = true;
+            self.health.evicted.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
@@ -351,32 +438,47 @@ impl<I: DatagramIo> ClientSession<I> {
             if self.meta.len() > 512 {
                 self.meta.clear();
             }
-            if buf.len() < 4 {
+            let len = if buf.len() >= 4 { u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize } else { usize::MAX };
+            if buf.len() < 4 || len > buf.len() - 4 {
+                // A frame that cannot be decoded is a hole in the P chain like any other lost frame.
+                self.record_frame_outcome(false);
+                self.health.corrupt.fetch_add(1, Ordering::Relaxed);
+                self.idr_pending = true;
                 return;
             }
-            let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            if len > buf.len() - 4 {
-                return;
-            }
-            self.record_frame_outcome(true);
             let keyframe = flags & codec_flags::FLAG_KEYFRAME != 0;
             // Frame-id gap (every shard of a frame lost, or the host dropped one) = broken P chain.
             if let Some(last) = self.last_frame_id {
                 let d = id.wrapping_sub(last);
                 if d == 0 || d >= 0x8000_0000 {
-                    // late / duplicate completion: keep the newest id
+                    // Completed after a newer frame was already handed to the decoder (reordering, or a
+                    // restarted frame counter). Feeding it now would reference the wrong picture: drop it and
+                    // resync with an IDR. A key frame is always accepted (it also re-bases the counter).
+                    if !keyframe {
+                        self.health.late_dropped.fetch_add(1, Ordering::Relaxed);
+                        self.record_frame_outcome(false);
+                        self.idr_pending = true;
+                        return;
+                    }
+                    self.last_frame_id = Some(id);
                 } else {
                     if d > 1 && !keyframe {
                         self.idr_pending = true;
+                        self.health.gaps.fetch_add(1, Ordering::Relaxed);
+                        self.health.missing_frames.fetch_add(u64::from(d - 1), Ordering::Relaxed);
                     }
                     self.last_frame_id = Some(id);
                 }
             } else {
                 self.last_frame_id = Some(id);
             }
+            self.record_frame_outcome(true);
+            self.health.frames.fetch_add(1, Ordering::Relaxed);
             if keyframe {
                 // Recovered: older losses are superseded by this key frame.
                 self.idr_pending = false;
+                self.idr_outstanding = false;
+                self.health.keyframes.fetch_add(1, Ordering::Relaxed);
             }
             // Strip the length prefix in place (one memmove, no second allocation + copy).
             buf.truncate(4 + len);
@@ -437,7 +539,8 @@ impl<I: DatagramIo> ClientSession<I> {
         self.frame_outcomes.clear();
         self.last_frame_id = None;
         self.idr_pending = false;
-        self.idr_backoff = IDR_BACKOFF_MIN;
+        self.idr_outstanding = false;
+        self.idr_backoff = self.backoff_bounds().0;
         self.last_idr_req = None;
         self.events
             .push_back(ClientEvent::Established { host_static });
@@ -469,7 +572,15 @@ impl<I: DatagramIo> ClientSession<I> {
         Ok(())
     }
 
+    /// Explicit key-frame request (e.g. the decoder's wait-for-IDR). Counts as the outstanding request, so the
+    /// loss-driven path does not send a second one right behind it, and is re-asked if no key frame answers.
     pub fn request_idr(&mut self) -> Result<()> {
-        self.send_control(ControlMessage::RequestIdr)
+        let now = Instant::now();
+        self.send_control_at(ControlMessage::RequestIdr, now)?;
+        self.idr_pending = false;
+        self.idr_outstanding = true;
+        self.last_idr_req = Some(now);
+        self.health.idr_sent.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }

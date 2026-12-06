@@ -203,13 +203,16 @@ pub enum HostCmd {
         amf_depth: Option<u8>,
         #[serde(skip_serializing_if = "Option::is_none")]
         gpu_sync: Option<bool>,
+        /// `Some(0)` = intra refresh off for the phase, `Some(n)` = full cycle of `n` frames.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        intra_refresh_frames: Option<u32>,
     },
     Stop,
 }
 
 impl HostCmd {
     pub fn bench(action: &'static str) -> Self {
-        HostCmd::Bench { action, name: None, variant: None, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None }
+        HostCmd::Bench { action, name: None, variant: None, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh_frames: None }
     }
 }
 
@@ -311,7 +314,7 @@ mod tests {
         assert!(matches!(parse_event(l), Some(HostEvent::Bench(b)) if b.report.is_some() && b.md_path.is_some()));
         assert_eq!(HostCmd::bench("start").to_line(), "{\"cmd\":\"bench\",\"action\":\"start\"}\n");
         assert_eq!(
-            HostCmd::Bench { action: "phase", name: Some("scroll".into()), variant: Some("B".into()), amf_input: Some("bgra"), game_priority: Some(false), amf_pipeline: None, amf_depth: None, gpu_sync: None }.to_line(),
+            HostCmd::Bench { action: "phase", name: Some("scroll".into()), variant: Some("B".into()), amf_input: Some("bgra"), game_priority: Some(false), amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh_frames: None }.to_line(),
             "{\"cmd\":\"bench\",\"action\":\"phase\",\"name\":\"scroll\",\"variant\":\"B\",\"amf_input\":\"bgra\",\"game_priority\":false}\n"
         );
     }

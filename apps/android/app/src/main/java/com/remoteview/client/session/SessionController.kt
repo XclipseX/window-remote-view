@@ -153,6 +153,8 @@ class SessionController(
             if (released || !hudEnabled) return
             val pres = presenter
             val (w, h) = _streamSize.value
+            val dec = decoder
+            val vh = videoHealth()
             _hud.value = HudState(
                 stats = pres?.stats?.snapshot(System.nanoTime()) ?: com.remoteview.client.render.FrameStatsSnapshot(),
                 decoderName = decoder?.info?.codecName ?: "-",
@@ -163,9 +165,27 @@ class SessionController(
                 decodeMs = decoder?.avgDecodeMs ?: 0f,
                 bitrateKbps = bitrateKbps,
                 lossPercent = lossPercent,
+                predecodeDropped = dec?.framesDropped?.get() ?: 0L,
+                decoderLost = dec?.framesLost?.get() ?: 0L,
+                keyRequests = dec?.keyRequests?.get() ?: 0L,
+                idrSent = vh.getOrElse(7) { 0L },
+                gaps = vh.getOrElse(2) { 0L },
+                lateDropped = vh.getOrElse(4) { 0L },
+                corruptOrEvicted = vh.getOrElse(5) { 0L } + vh.getOrElse(6) { 0L },
             )
             mainHandler.postDelayed(this, HUD_INTERVAL_MS)
         }
+    }
+
+    /**
+     * Bộ đếm sức khoẻ video của lõi Rust: [frames, keyframes, gaps, missing, late, corrupt, evicted, idrSent, idrResent]
+     * (danh sách rỗng nếu lõi cũ chưa có hàm / chưa có phiên).
+     */
+    fun videoHealth(): List<Long> {
+        val h = nativeHandle
+        if (!NativeBridge.available || h == 0L) return emptyList()
+        val raw = runCatching { NativeBridge.nativeGetVideoHealth(h) }.getOrNull().orEmpty()
+        return raw.trim().split(' ').mapNotNull { it.toLongOrNull() }
     }
 
     /** Bật/tắt bộ đo FPS. Gọi từ main thread. */
@@ -315,6 +335,10 @@ class SessionController(
         override fun lossPercent() = this@SessionController.lossPercent
         override fun presentedCount() = presenter?.presented?.get() ?: 0L
         override fun droppedCount() = presenter?.droppedStale?.get() ?: 0L
+        override fun predecodeDroppedCount() = decoder?.framesDropped?.get() ?: 0L
+        override fun decoderLostCount() = decoder?.framesLost?.get() ?: 0L
+        override fun keyRequestCount() = decoder?.keyRequests?.get() ?: 0L
+        override fun videoHealth() = this@SessionController.videoHealth()
     })
     private var surface: Surface? = null
     @Volatile private var effectiveFps = baseFps

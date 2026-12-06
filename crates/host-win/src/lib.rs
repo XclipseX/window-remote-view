@@ -16,6 +16,7 @@ pub mod encode_limits;
 pub mod engine;
 pub mod frame_stats;
 pub mod gpu_sync;
+pub mod health;
 pub mod input;
 pub mod logfile;
 pub mod service_proto;

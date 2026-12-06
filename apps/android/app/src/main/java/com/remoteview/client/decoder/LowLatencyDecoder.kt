@@ -213,6 +213,14 @@ class LowLatencyDecoder(
     val framesIn = AtomicLong()
     val framesOut = AtomicLong()
     val framesDropped = AtomicLong()
+    /**
+     * Khung bị mất KHÔNG theo cách an toàn (không có input buffer, queueInputBuffer ném lỗi, khung quá lớn,
+     * CodecException tạm thời): tham chiếu của các khung P sau đó đã hỏng -> bắt buộc chờ IDR ([markLostLocked]).
+     * Khác [framesDropped] (gồm cả các khung P bỏ có chủ đích trong lúc chờ IDR).
+     */
+    val framesLost = AtomicLong()
+    /** Số lần decoder tự xin IDR (onKeyFrameNeeded). */
+    val keyRequests = AtomicLong()
 
     private val lifecycleLock = Any()
     private val lock = Any() // bảo vệ hàng đợi
@@ -401,6 +409,7 @@ class LowLatencyDecoder(
                 synchronized(lock) { pendingInputs.clear(); clearFramesLocked(); waitingForKey = true }
                 clearTimingRing(resetStats = false)
                 c.start()
+                keyRequests.incrementAndGet()
                 listener.onKeyFrameNeeded()
             } catch (e: Exception) {
                 Log.w(TAG, "flush thất bại, recreate: $e")
@@ -528,6 +537,7 @@ class LowLatencyDecoder(
             clearFramesLocked()
             waitingForKey = true
             RvLog.w("decoder: backlog $n khung không có IDR -> bỏ hết, chờ IDR")
+            keyRequests.incrementAndGet()
             listener.onKeyFrameNeeded()
         } else if (lastKey < 0) {
             // Đã quá cũ nhưng chưa tới trần cứng và không có điểm cắt an toàn: bỏ hết + xin IDR (độ trễ quan trọng hơn).
@@ -535,9 +545,24 @@ class LowLatencyDecoder(
             clearFramesLocked()
             waitingForKey = true
             RvLog.w("decoder: backlog $n khung (cũ nhất ${ageMs}ms) không có IDR -> bỏ hết, chờ IDR")
+            keyRequests.incrementAndGet()
             listener.onKeyFrameNeeded()
         }
         // lastKey == 0 và chưa chạm trần: IDR đã là khung cũ nhất, không có gì an toàn để bỏ -> đợi decoder.
+    }
+
+    /**
+     * Một khung đã được lấy khỏi hàng đợi nhưng KHÔNG tới được codec: mọi khung P sau nó tham chiếu một ảnh
+     * mà decoder chưa từng thấy (vùng hình đứng yên / vỡ khối cho tới IDR kế tiếp). Chặn mọi khung P tới khi có IDR
+     * và xin IDR ngay. Gọi khi đang giữ [lock].
+     */
+    private fun markLostLocked(reason: String) {
+        framesLost.incrementAndGet()
+        framesDropped.incrementAndGet()
+        waitingForKey = true
+        keyRequests.incrementAndGet()
+        RvLog.w("decoder: mất khung ($reason) -> chờ IDR, xin IDR")
+        listener.onKeyFrameNeeded()
     }
 
     private fun acquireSlotLocked(len: Int): EncodedFrame {
@@ -575,12 +600,15 @@ class LowLatencyDecoder(
         ptsUs: Long, isKeyFrame: Boolean, isCodecConfig: Boolean,
     ): Boolean {
         try {
-            val buf = c.getInputBuffer(idx) ?: return true
+            val buf = c.getInputBuffer(idx)
+            if (buf == null) {
+                markLostLocked("không lấy được input buffer #$idx")
+                return true
+            }
             if (len > buf.capacity()) {
                 Log.w(TAG, "Frame ${len}B > input buffer ${buf.capacity()}B, bỏ")
                 pendingInputs.addFirst(idx)
-                waitingForKey = true
-                listener.onKeyFrameNeeded()
+                markLostLocked("khung ${len}B > input buffer ${buf.capacity()}B")
                 return true
             }
             buf.clear()
@@ -603,9 +631,11 @@ class LowLatencyDecoder(
             return true
         } catch (e: IllegalStateException) {
             Log.w(TAG, "queueInputBuffer: $e")
+            markLostLocked("queueInputBuffer: ${e.javaClass.simpleName}")
             return false
         } catch (e: MediaCodec.CodecException) {
             Log.w(TAG, "queueInputBuffer codec exception: $e")
+            markLostLocked("queueInputBuffer CodecException")
             return false
         }
     }
@@ -663,7 +693,11 @@ class LowLatencyDecoder(
             if (codec !== this@LowLatencyDecoder.codec) return
             Log.e(TAG, "CodecException transient=${e.isTransient} recoverable=${e.isRecoverable}: $e")
             RvLog.e("decoder: CodecException transient=${e.isTransient} recoverable=${e.isRecoverable}: ${e.diagnosticInfo}")
-            if (e.isTransient) return
+            if (e.isTransient) {
+                // Codec bỏ một số khung trong nội bộ: không biết khung nào -> coi như P chain đã đứt.
+                synchronized(lock) { markLostLocked("CodecException transient") }
+                return
+            }
             handler?.post {
                 if (e.isRecoverable) flush() else recreate(escalate = true)
             }

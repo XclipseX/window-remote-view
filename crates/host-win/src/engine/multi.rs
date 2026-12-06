@@ -22,6 +22,13 @@ use super::*;
 /// IDR storm: IDRs are the biggest bursts and cause more loss). Value = `mono_ms()` of the last grant.
 static LAST_IDR_GRANT_MS: AtomicU64 = AtomicU64::new(0);
 const IDR_COALESCE_MS: u64 = 250;
+/// Same for reliable (USB) clients: they ask at most ~4 times a second and the link has no loss storms,
+/// so only a flood is merged.
+const IDR_COALESCE_RELIABLE_MS: u64 = 120;
+/// `mono_ms()` at which a coalesced `RequestIdr` is granted after all (0 = none). A request that arrives right
+/// after a key frame was granted may describe a loss that happened AFTER that key frame was encoded, and the
+/// client asks only once per loss: swallowing it would leave the picture corrupted until the next IDR.
+static DEFERRED_IDR_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// With a Wi-Fi client streaming and no key frame for this long, force one (cheap on LAN; heals
 /// anything the client could not detect, e.g. a fully lost frame while the screen is static).
 const LAN_SAFETY_IDR: Duration = Duration::from_secs(5);
@@ -399,14 +406,21 @@ impl Client {
                 HostSessionEvent::Control(ControlMessage::RequestIdr) => {
                     // Wi-Fi clients ask on every loss (backoff on their side); coalesce so a burst of
                     // requests (or the one right after Established) yields ONE key frame.
+                    crate::health::on_idr_request();
                     let now = mono_ms();
                     let last = LAST_IDR_GRANT_MS.load(Ordering::Relaxed);
-                    if self.reliable || now.saturating_sub(last) >= IDR_COALESCE_MS {
+                    let window = if self.reliable { IDR_COALESCE_RELIABLE_MS } else { IDR_COALESCE_MS };
+                    if now.saturating_sub(last) >= window {
                         LAST_IDR_GRANT_MS.store(now, Ordering::Relaxed);
+                        crate::health::on_idr_granted();
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                         ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
-                    } else if self.last_fb_log.elapsed() >= Duration::from_secs(5) {
-                        debug!("client {}: RequestIdr coalesced ({} ms since last key frame request)", self.link, now.saturating_sub(last));
+                    } else {
+                        crate::health::on_idr_coalesced();
+                        DEFERRED_IDR_AT_MS.store((last + window).max(1), Ordering::Relaxed);
+                        if self.last_fb_log.elapsed() >= Duration::from_secs(5) {
+                            debug!("client {}: RequestIdr coalesced ({} ms since last key frame request); granted when the window ends", self.link, now.saturating_sub(last));
+                        }
                     }
                 }
                 HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
@@ -536,6 +550,10 @@ impl Client {
         match self.session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
             Err(e) => {
                 warn!("video send to {} ({} B, key={}): {e}", self.link, v.data.len(), v.key);
+                crate::health::on_send_failed();
+                // Part of the frame may have gone out: this client's chain is broken, so it only gets
+                // frames again from the next key frame.
+                self.need_key = true;
                 ctx.sh.idr.store(true, Ordering::Relaxed);
                 false
             }
@@ -856,6 +874,13 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             if lan.as_ref().is_some_and(|c| c.streaming) && last_key_sent.elapsed() >= LAN_SAFETY_IDR {
                 last_key_sent = Instant::now();
                 ctx.sh.idr.store(true, Ordering::Relaxed);
+            }
+            let due = DEFERRED_IDR_AT_MS.load(Ordering::Relaxed);
+            if due != 0 && mono_ms() >= due && DEFERRED_IDR_AT_MS.compare_exchange(due, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                LAST_IDR_GRANT_MS.store(mono_ms(), Ordering::Relaxed);
+                crate::health::on_idr_deferred();
+                ctx.sh.idr.store(true, Ordering::Relaxed);
+                ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
             }
         }
 

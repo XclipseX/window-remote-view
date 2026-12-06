@@ -397,7 +397,11 @@ private fun hudText(h: com.remoteview.client.session.HudState): String {
     val line2 = "RTT ${f1(h.rttMs)}ms · Dec ${f1(h.decodeMs)}ms · $mbps Mbps$loss"
     val res = if (h.width > 0 && h.height > 0) "${h.width}x${h.height}" else "-"
     val drop = if (h.dropped > 0) " · bỏ ${h.dropped}" else ""
-    return "$line1\n$line2\n${h.decoderName} · $res$drop"
+    // Sức khoẻ chuỗi tham chiếu: khung bỏ trước giải mã, IDR đã xin, khoảng trống frame_id, khung trễ/lỗi.
+    val health = if (h.predecodeDropped + h.idrSent + h.gaps + h.lateDropped + h.corruptOrEvicted + h.decoderLost > 0) {
+        "\npre-dec bỏ ${h.predecodeDropped} (mất ${h.decoderLost}) · IDR xin ${h.idrSent}+${h.keyRequests} · gap ${h.gaps} · trễ ${h.lateDropped} · lỗi ${h.corruptOrEvicted}"
+    } else ""
+    return "$line1\n$line2\n${h.decoderName} · $res$drop$health"
 }
 
 private fun debugText(d: com.remoteview.client.session.DebugSnapshot, now: Long): String {

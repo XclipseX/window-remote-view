@@ -37,4 +37,15 @@ data class HudState(
     val decodeMs: Float = 0f,
     val bitrateKbps: Int = 0,
     val lossPercent: Float = 0f,
+    /** Khung bị bỏ TRƯỚC khi giải mã (decoder chờ IDR / backlog / lỗi input) - khác [dropped] (bỏ sau giải mã). */
+    val predecodeDropped: Long = 0,
+    /** Khung mất không an toàn trong decoder (buộc chờ IDR). */
+    val decoderLost: Long = 0,
+    /** Số lần decoder xin IDR + số RequestIdr lõi Rust đã gửi (mất/lệch khung). */
+    val keyRequests: Long = 0,
+    val idrSent: Long = 0,
+    /** Khoảng trống frame_id, khung trễ bị bỏ, khung lỗi/evicted (lõi Rust). */
+    val gaps: Long = 0,
+    val lateDropped: Long = 0,
+    val corruptOrEvicted: Long = 0,
 )

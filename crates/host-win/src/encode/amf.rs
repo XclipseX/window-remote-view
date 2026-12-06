@@ -64,6 +64,20 @@ fn gop_frames_for_fps(fps: u32) -> i64 {
     (fps.max(1) as i64 * 10).clamp(60, 1200)
 }
 
+/// Per-frame refresh count (CTBs for HEVC at 64x64, MBs for H.264 at 16x16) that covers the whole picture
+/// in `cycle_frames` frames, and the cycle that integer rounding really yields. Pure, unit-tested.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn intra_refresh_units(codec: AmfCodec, width: u32, height: u32, cycle_frames: u32) -> (i64, u32) {
+    let blk = match codec {
+        AmfCodec::Hevc => 64u32,
+        AmfCodec::H264 => 16,
+    };
+    let total = u64::from(width.div_ceil(blk)) * u64::from(height.div_ceil(blk));
+    let per = total.div_ceil(u64::from(cycle_frames.max(1))).max(1);
+    let real_cycle = total.div_ceil(per).max(1) as u32;
+    (per as i64, real_cycle)
+}
+
 /// Caps a single Access Unit size (in bits). This is a rate-control *buffer* limit, not a quality
 /// knob: it must leave room for an IDR / scroll / scene-cut frame, which at the same QP is several
 /// times the average frame (a 2800x1752 IDR at QP<=36 is typically 150-400 KB). The old 1.5x
@@ -793,7 +807,7 @@ impl D3dNv12Ring {
 
     /// Converts `src` into the next free ring slot. Returns the NV12 texture, the lease that keeps its
     /// slot reserved (hold it until the encoder is done with the texture) and the milliseconds spent
-    /// waiting for the GPU to finish the conversion (0 when `RV_GPU_SYNC` is off).
+    /// waiting for the GPU to finish the conversion (0 while `RV_GPU_SYNC` is off, the default).
     pub(crate) fn convert(&mut self, src: &ID3D11Texture2D) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
         unsafe {
             let raw = src.as_raw();
@@ -843,7 +857,7 @@ impl D3dNv12Ring {
             drop(ManuallyDrop::into_inner(stream.pInputSurface));
             res.map_err(|e| d3d_err("VideoProcessorBlt", e))?;
 
-            // Submit AND (RV_GPU_SYNC, default on) wait for the VideoProcessor write to finish: the
+            // Submit AND (only with RV_GPU_SYNC=1; default off) wait for the VideoProcessor write to finish: the
             // duplication surface may then be released to DWM and AMF/VCN reads complete data.
             let waited_ms = self.sync.settle();
             Ok((tex.clone(), lease, waited_ms))
@@ -1078,6 +1092,20 @@ pub struct AmfEncoder {
     sync_hold: std::collections::VecDeque<Option<crate::gpu_sync::Lease>>,
     /// A forced IDR could not be submitted (encoder queue full): force it on the next frame.
     want_idr: bool,
+    /// Active gradual intra refresh: (units per frame, full cycle in frames). `None` = not active.
+    intra_refresh: Option<(i64, u32)>,
+    /// The last submit was refused (queue full / encoder stalled): the engine must retry that frame.
+    skipped: bool,
+    /// Consecutive outputs that were forced as IDR but carried no IDR NAL (the re-force is capped).
+    key_mismatch_streak: u32,
+}
+
+/// Intra-refresh settings the component accepted (see [`AmfEncoder::apply_intra_refresh`]).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct IntraRefreshApplied {
+    units_per_frame: i64,
+    cycle_frames: u32,
 }
 
 #[cfg(windows)]
@@ -1090,7 +1118,25 @@ unsafe impl Send for AmfEncoder {}
 impl AmfEncoder {
     /// Initializes a native AMD AMF DX11 hardware encoder (`Hevc` or `H264`) sharing the
     /// D3D11 device from `sample`.
-    pub fn new(codec: AmfCodec, mut cfg: EncoderConfig, sample: &CapturedFrame) -> Result<Self> {
+    ///
+    /// Gradual intra refresh (error resilience, not a quality setting) is requested when
+    /// [`crate::health::refresh_cycle_frames`] is non-zero; if the driver rejects it at configure or
+    /// init time the encoder is rebuilt once without it (the caller then falls back to a periodic IDR).
+    pub fn new(codec: AmfCodec, cfg: EncoderConfig, sample: &CapturedFrame) -> Result<Self> {
+        let cycle = crate::health::refresh_cycle_frames();
+        if cycle > 0 {
+            match Self::new_inner(codec, cfg, sample, cycle) {
+                Ok(e) => return Ok(e),
+                Err(e) => log(
+                    crate::control::Level::Warn,
+                    &format!("amf: init with intra refresh failed ({e}); retrying without it"),
+                ),
+            }
+        }
+        Self::new_inner(codec, cfg, sample, 0)
+    }
+
+    fn new_inner(codec: AmfCodec, mut cfg: EncoderConfig, sample: &CapturedFrame, refresh_cycle: u32) -> Result<Self> {
         cfg.width &= !1;
         cfg.height &= !1;
         if cfg.width < 16 || cfg.height < 16 {
@@ -1139,7 +1185,7 @@ impl AmfEncoder {
         };
         let mut encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
 
-        Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
+        let mut intra_refresh = Self::configure_component(&encoder, codec, &cfg, surface_fmt, refresh_cycle)?;
         if let Err(init_err) = encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32) {
             if surface_fmt == AMF_SURFACE_BGRA {
                 log(
@@ -1153,7 +1199,7 @@ impl AmfEncoder {
                 input = InputPath::Nv12(nv12);
                 surface_fmt = AMF_SURFACE_NV12;
                 encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
-                Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
+                intra_refresh = Self::configure_component(&encoder, codec, &cfg, surface_fmt, refresh_cycle)?;
                 encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32)?;
             } else if surface_fmt == AMF_SURFACE_NV12 && sample.nv12_size().is_none() && in_size_matches(sample, &cfg) {
                 // NV12 rejected by this runtime: last resort is the BGRA input (AMF converts itself).
@@ -1165,7 +1211,7 @@ impl AmfEncoder {
                 input = Self::setup_bgra_path(&context, &device, sample_tex, (cfg.width, cfg.height))?;
                 surface_fmt = AMF_SURFACE_BGRA;
                 encoder = AmfComponentHandle::create(lib.factory(), &context, comp_id)?;
-                Self::configure_component(&encoder, codec, &cfg, surface_fmt)?;
+                intra_refresh = Self::configure_component(&encoder, codec, &cfg, surface_fmt, refresh_cycle)?;
                 encoder.init(surface_fmt, cfg.width as i32, cfg.height as i32)?;
             } else {
                 return Err(init_err);
@@ -1190,6 +1236,9 @@ impl AmfEncoder {
             pending: std::collections::VecDeque::new(),
             sync_hold: std::collections::VecDeque::new(),
             want_idr: false,
+            intra_refresh: intra_refresh.map(|a| (a.units_per_frame, a.cycle_frames)),
+            skipped: false,
+            key_mismatch_streak: 0,
         };
         log(
             crate::control::Level::Info,
@@ -1316,7 +1365,8 @@ impl AmfEncoder {
         codec: AmfCodec,
         cfg: &EncoderConfig,
         surface_fmt: AMF_SURFACE_FORMAT,
-    ) -> Result<()> {
+        refresh_cycle: u32,
+    ) -> Result<Option<IntraRefreshApplied>> {
         let fps = cfg.fps.max(1);
         let target_bps = (cfg.bitrate_bps as i64).max(100_000);
         let peak_bps = target_bps;
@@ -1475,7 +1525,73 @@ impl AmfEncoder {
                 set_opt(AVC_OUT_MATRIX_COEFF, AMFVariantStruct::from_i64(AMF_COLOR_MATRIX_BT709));
             }
         }
-        Ok(())
+        Ok(Self::apply_intra_refresh(encoder, codec, cfg, refresh_cycle))
+    }
+
+    /// Requests gradual intra refresh (a rolling band of intra-coded CTBs / MBs: every region is re-coded
+    /// as intra once per `refresh_cycle` frames, so a stale or corrupted block heals within ~1 s without any
+    /// signalling). Error-resilience setting only: profile, preset, usage and rate control are untouched.
+    /// Never fails the encoder: a rejected / ignored property is logged and `None` is returned (the caller then
+    /// relies on RequestIdr + the periodic-IDR fallback). A past commit saw `AMF_INVALID_ARG` for value 0 on
+    /// this driver, so the read-back after the write decides whether it is really active.
+    fn apply_intra_refresh(
+        encoder: &AmfComponentHandle,
+        codec: AmfCodec,
+        cfg: &EncoderConfig,
+        refresh_cycle: u32,
+    ) -> Option<IntraRefreshApplied> {
+        if refresh_cycle == 0 {
+            crate::bench::note("amf.intra_refresh", "off");
+            return None;
+        }
+        let (units, _) = intra_refresh_units(codec, cfg.width, cfg.height, refresh_cycle);
+        let names: &[&str] = match codec {
+            AmfCodec::Hevc => &[HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT],
+            AmfCodec::H264 => &[AVC_INTRA_REFRESH_NUM_MBS_PER_SLOT, AVC_INTRA_REFRESH_NUM_MBS_PER_SLOT_ALT],
+        };
+        for name in names {
+            let res = encoder.set_property(name, AMFVariantStruct::from_i64(units));
+            if res != AMF_OK {
+                log(
+                    crate::control::Level::Warn,
+                    &format!("amf: intra refresh SetProperty({name}={units}) returned {} ({res})", result_name(res)),
+                );
+                continue;
+            }
+            let readback = encoder.get_i64(name);
+            if readback == Some(0) {
+                log(crate::control::Level::Warn, &format!("amf: {name} accepted but reads back 0: intra refresh not active"));
+                continue;
+            }
+            let units = readback.filter(|v| *v > 0).unwrap_or(units);
+            let total = intra_refresh_units(codec, cfg.width, cfg.height, 1).0 as u64;
+            let cycle = total.div_ceil(units as u64).max(1) as u32;
+            log(
+                crate::control::Level::Info,
+                &format!(
+                    "amf: intra refresh ACTIVE: {name}={units} per frame, full refresh cycle ~{cycle} frames (requested {refresh_cycle}, readback {})",
+                    readback.map_or("n/a".to_string(), |v| v.to_string())
+                ),
+            );
+            crate::bench::note("amf.intra_refresh", format!("{name}={units}/frame cycle~{cycle}f"));
+            return Some(IntraRefreshApplied { units_per_frame: units, cycle_frames: cycle });
+        }
+        log(
+            crate::control::Level::Warn,
+            "amf: intra refresh unavailable on this driver; RequestIdr + periodic-IDR fallback only",
+        );
+        crate::bench::note("amf.intra_refresh", "unavailable (driver rejected)");
+        None
+    }
+
+    /// See [`super::VideoEncoder::take_skipped`].
+    pub fn take_skipped(&mut self) -> bool {
+        std::mem::take(&mut self.skipped)
+    }
+
+    /// Full intra-refresh cycle in frames when gradual intra refresh is active.
+    pub fn intra_refresh_cycle(&self) -> Option<u32> {
+        self.intra_refresh.map(|(_, c)| c)
     }
 
     /// Logs once what the component reports for the colour properties after `Init` (read back with
@@ -1711,6 +1827,7 @@ impl AmfEncoder {
             return Ok(if data.is_empty() {
                 Vec::new()
             } else {
+                let key = self.resolve_key(key, &data);
                 vec![super::EncodedUnit { data, key, submitted, done: std::time::Instant::now() }]
             });
         }
@@ -1727,8 +1844,11 @@ impl AmfEncoder {
                 crate::bench::on_stage(crate::bench::Stage::Backpressure, t_bp.elapsed().as_secs_f64() * 1000.0);
             }
             if self.pending.len() >= self.depth {
-                // Encoder stalled: skip this source frame (the next one carries newer content).
+                // Encoder stalled: skip this source frame (the next one carries newer content). The engine is told
+                // to retry it: if the screen goes static right after, nothing newer would ever arrive.
                 self.want_idr = force;
+                self.skipped = true;
+                crate::health::on_encoder_skipped();
                 return Ok(out);
             }
         } else if bench {
@@ -1756,6 +1876,8 @@ impl AmfEncoder {
             }
             AMF_INPUT_FULL => {
                 self.want_idr = key;
+                self.skipped = true;
+                crate::health::on_encoder_skipped();
             }
             other => return Err(amf_err("Component::SubmitInput", other)),
         }
@@ -1771,6 +1893,35 @@ impl AmfEncoder {
         Ok(out)
     }
 
+    /// The key flag the client will see: what the bitstream really contains, not what was asked for. A forced
+    /// IDR the driver silently turned into a plain P frame would otherwise be labelled "key" (the client then
+    /// clears its wait-for-IDR state on a frame that heals nothing); the force is repeated on the next frame
+    /// (at most 3 times in a row, so a driver that never emits the IDR NAL type cannot make every frame intra).
+    fn resolve_key(&mut self, requested: bool, data: &[u8]) -> bool {
+        let Some(real) = super::annexb_is_key(self.codec == AmfCodec::Hevc, data) else {
+            return requested;
+        };
+        if real == requested {
+            self.key_mismatch_streak = 0;
+            return real;
+        }
+        if real {
+            return true; // an IDR nobody asked for (GOP boundary): harmless, the client takes it as a resync point
+        }
+        crate::health::on_key_mismatch();
+        self.key_mismatch_streak += 1;
+        if self.key_mismatch_streak <= 3 {
+            log(
+                crate::control::Level::Warn,
+                &format!("amf: IDR was forced but the output has no IDR NAL (streak {}); forcing again on the next frame", self.key_mismatch_streak),
+            );
+            self.want_idr = true;
+            false
+        } else {
+            requested // give up re-forcing: trust the request rather than loop on intra frames
+        }
+    }
+
     fn collect_outputs(&mut self, out: &mut Vec<super::EncodedUnit>, max_wait: std::time::Duration) -> Result<()> {
         let mut wait = max_wait;
         while !self.pending.is_empty() {
@@ -1778,7 +1929,8 @@ impl AmfEncoder {
                 Some(bytes) => {
                     self.log_first_sps(&bytes);
                     if let Some(p) = self.pending.pop_front() {
-                        out.push(super::EncodedUnit { data: bytes, key: p.key, submitted: p.submitted, done: std::time::Instant::now() });
+                        let key = self.resolve_key(p.key, &bytes);
+                        out.push(super::EncodedUnit { data: bytes, key, submitted: p.submitted, done: std::time::Instant::now() });
                     }
                     wait = std::time::Duration::ZERO;
                 }
@@ -1820,6 +1972,8 @@ impl AmfEncoder {
             }
             AMF_INPUT_FULL => {
                 // Transient backpressure: return whatever we drained (if any) without failing the encoder.
+                self.skipped = true;
+                crate::health::on_encoder_skipped();
                 return Ok(if force_idr { Vec::new() } else { drained.unwrap_or_default() });
             }
             other => return Err(amf_err("Component::SubmitInput", other)),
@@ -1951,6 +2105,21 @@ impl AmfEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_refresh_units_cover_the_picture_in_the_requested_cycle() {
+        // 2800x1752 HEVC: 44 x 28 = 1232 CTBs; 120 frames -> 11 CTBs/frame -> 112-frame real cycle.
+        assert_eq!(intra_refresh_units(AmfCodec::Hevc, 2800, 1752, 120), (11, 112));
+        // H.264 1920x1080: 120 x 68 = 8160 MBs; 120 frames -> 68/frame.
+        assert_eq!(intra_refresh_units(AmfCodec::H264, 1920, 1080, 120), (68, 120));
+        // never zero, never a cycle longer than requested
+        let (per, cycle) = intra_refresh_units(AmfCodec::Hevc, 64, 64, 1200);
+        assert_eq!((per, cycle), (1, 1));
+        for c in [8u32, 30, 60, 120, 600, 1200] {
+            let (per, real) = intra_refresh_units(AmfCodec::Hevc, 2800, 1752, c);
+            assert!(per >= 1 && real <= c, "cycle {c}: per {per} real {real}");
+        }
+    }
 
     #[test]
     fn pipeline_depth_parsing() {

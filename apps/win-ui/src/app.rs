@@ -2029,6 +2029,7 @@ impl App {
                     ui.checkbox(&mut self.bench.opts.ab_prio, "A/B: tắt ưu tiên GPU cho game (+15 s)");
                     ui.checkbox(&mut self.bench.opts.ab_pipe, "A/B: AMF không pipeline (đồng bộ như cũ) (+15 s)");
                     ui.checkbox(&mut self.bench.opts.ab_depth, "A/B: AMF pipeline sâu 3 thay vì 2 (gradient, và game nếu bật) (+15-30 s)");
+                    ui.checkbox(&mut self.bench.opts.ab_refresh, "A/B: tắt intra refresh (đo chi phí bitrate của cơ chế tự phục hồi) (+15 s)");
                     ui.checkbox(&mut self.bench.opts.tear, "Kiểm tra xé hình: màu phẳng đổi liên tục, host đếm khung bị xé; A/B tắt đồng bộ GPU (+20 s)");
                 });
                 let total = crate::bench::total_secs(&crate::bench::plan(self.bench.opts));
