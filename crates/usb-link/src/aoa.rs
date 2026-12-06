@@ -215,6 +215,10 @@ pub struct AoaDevice {
     iface: u8,
     bus: u8,
     address: u8,
+    /// Negotiated bus speed ("super", "high", ...), for the "USB 2.0 cable" diagnostic.
+    speed: &'static str,
+    /// `wMaxPacketSize` of the bulk OUT endpoint (512 = High-Speed, 1024 = SuperSpeed).
+    max_packet_out: u16,
 }
 
 /// Where an opened accessory lives (for link-stats diagnostics).
@@ -225,11 +229,13 @@ pub struct DeviceLocation {
     pub iface: u8,
     pub ep_in: u8,
     pub ep_out: u8,
+    pub speed: &'static str,
+    pub max_packet_out: u16,
 }
 
 impl AoaDevice {
     pub fn location(&self) -> DeviceLocation {
-        DeviceLocation { bus: self.bus, address: self.address, iface: self.iface, ep_in: self.ep_in, ep_out: self.ep_out }
+        DeviceLocation { bus: self.bus, address: self.address, iface: self.iface, ep_in: self.ep_in, ep_out: self.ep_out, speed: self.speed, max_packet_out: self.max_packet_out }
     }
 
     /// Finds an Android device, switches it to accessory mode if needed and
@@ -363,13 +369,19 @@ impl AoaDevice {
         'outer: for iface in cfg.interfaces() {
             for alt in iface.descriptors() {
                 let (mut i, mut o) = (None, None);
+                let mut o_mps = 0u16;
                 for ep in alt.endpoint_descriptors() {
                     if ep.transfer_type() != rusb::TransferType::Bulk {
                         continue;
                     }
                     match ep.direction() {
                         Direction::In => i = i.or(Some(ep.address())),
-                        Direction::Out => o = o.or(Some(ep.address())),
+                        Direction::Out => {
+                            if o.is_none() {
+                                o = Some(ep.address());
+                                o_mps = ep.max_packet_size();
+                            }
+                        }
                     }
                 }
                 if let (Some(i), Some(o)) = (i, o) {
@@ -378,12 +390,20 @@ impl AoaDevice {
                     if alt.class_code() == 0xFF && alt.sub_class_code() == 0x42 {
                         continue;
                     }
-                    found = Some((alt.interface_number(), i, o));
+                    found = Some((alt.interface_number(), i, o, o_mps));
                     break 'outer;
                 }
             }
         }
-        let (iface, ep_in, ep_out) = found.ok_or(LinkError::NoEndpoints)?;
+        let (iface, ep_in, ep_out, max_packet_out) = found.ok_or(LinkError::NoEndpoints)?;
+        let speed = match dev.speed() {
+            rusb::Speed::SuperPlus => "super+",
+            rusb::Speed::Super => "super",
+            rusb::Speed::High => "high",
+            rusb::Speed::Full => "full",
+            rusb::Speed::Low => "low",
+            _ => "unknown",
+        };
         let handle = dev.open()?;
         let _ = handle.set_auto_detach_kernel_driver(true); // unsupported on Windows
         handle.claim_interface(iface)?;
@@ -402,6 +422,8 @@ impl AoaDevice {
             iface,
             bus,
             address,
+            speed,
+            max_packet_out,
         })
     }
 

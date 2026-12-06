@@ -697,6 +697,16 @@ fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str) -> Result<(Transpo
             Ok(dev) => {
                 let loc = dev.location();
                 info!("USB: AOA accessory open bus={} addr={} iface={} ep_in=0x{:02x} ep_out=0x{:02x}", loc.bus, loc.address, loc.iface, loc.ep_in, loc.ep_out);
+                info!(
+                    "USB: link speed={} bulk_out_wMaxPacketSize={}{}",
+                    loc.speed,
+                    loc.max_packet_out,
+                    if loc.speed == "high" || loc.speed == "full" || loc.speed == "low" {
+                        " (WARN: not SuperSpeed - check the cable/port; USB 2.0 caps throughput ~280-330 Mbps)"
+                    } else {
+                        ""
+                    }
+                );
                 info!("USB: AOA accessory open (identity {}/{} v{}, description \"{}\")", info.manufacturer, info.model, info.version, info.description);
                 return Ok((Transport::stream(UsbDatagramLink::from_aoa(dev)), "usb"));
             }
