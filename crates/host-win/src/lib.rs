@@ -11,6 +11,7 @@ pub mod bench_sys;
 pub mod capture;
 pub mod control;
 pub mod cursor;
+pub mod dump;
 pub mod encode;
 pub mod encode_limits;
 pub mod engine;

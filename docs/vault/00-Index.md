@@ -48,3 +48,4 @@ updated: 2026-12-06
 - [[sessions/2026-12-06]] — boot: khay luôn có, cài đặt worker boot = GUI ([[bugs/2026-12-06-boot-no-tray-and-boot-worker-settings-drift]])
 - [[bugs/2026-12-06-service-not-self-updating-bench-unknown-cmd]] — dịch vụ bản cũ không tự cập nhật (unknown cmd bench)
 - [[bugs/2026-12-06-encode-sync-throttle-static-fps-bench-hints]] — encode đồng bộ giới hạn FPS, static 73 fps, gợi ý bench sai; [[decisions/ADR-0012-amf-pipelined-submit]]
+- [[sessions/2026-12-06]] — xác minh+áp dụng fix Gemini (view cache, no-op skip, MTK timeout, QP, `dump_bitstream.txt`/`RV_DUMP_BITSTREAM`)

@@ -38,3 +38,7 @@ Không tìm thấy: USB link (`usb-link/link.rs`) không bỏ gói (hàng ghi ch
 - Log client `video-health`: `gaps/late/evicted` tăng = có khung mất; `idr_sent` > 0 kèm hết đứng hình = cơ chế hoạt động.
 - Bench: bảng "Tự phục hồi (cơ chế)", "IDR yêu cầu/cấp", "Khung mã hoá bị rớt"; chạy pha F để biết giá bitrate của intra refresh.
 - Rủi ro đã biết: Kotlin chưa build được ở đây (đọc kỹ); thay tên property AMF H.264 chưa kiểm chứng trên driver thật (fail an toàn).
+
+
+## Bổ sung: phân tích Gemini, đã xác minh (sau c1fefbd)
+Ngoài chuỗi tham chiếu bị mất, hai nguyên nhân host-side được xác minh trong code: (a) no-op skip bỏ 29/30 khung có `TotalMetadataBufferSize==0` dù `AccumulatedFrames>0` (vùng đứng yên trên IddCx/SudoVDA) -> đã gỡ; (b) view VideoProcessor cache trên surface duplication sống qua `ReleaseFrame()` -> `convert_ephemeral`. Công cụ bisect: `dump_bitstream.txt`/`RV_DUMP_BITSTREAM` (xem [[sessions/2026-12-06]]): phát file .h265 bằng `ffplay`; sạch => lỗi ở truyền/giải mã (Android), có khối đứng => lỗi ở capture/encoder. Credit: Google Gemini (phân tích), kiểm chứng + port: Claude.

@@ -34,3 +34,7 @@ Hạn chế: nếu >90% khung bị coi "xé" thì mẫu thử không phủ kín 
 2. Chơi game có VSync BẬT rồi TẮT: còn xé khi VSync bật => lỗi nằm ở encoder/VCN/client; chỉ xé khi VSync tắt => nguồn.
 3. Thử `RV_GPU_SYNC=0` để so (nếu hết xé và không đổi gì thì không phải nguyên nhân chính); `RV_AMF_PIPELINE=0` để loại trừ pipelining.
 4. Log mở đầu: `capture: GPU sync before ReleaseFrame/AMF submit = on`.
+
+
+## Bổ sung: DXGI duplication contract (Gemini, đã xác minh)
+Mọi tham chiếu COM tới texture duplication (kể cả view) phải được thả TRƯỚC `ReleaseFrame()`. `D3dNv12Ring::convert` cũ cache view nên vi phạm; capture_win nay dùng `convert_ephemeral` + `drop(tex)` trước `ReleaseFrame()`. Chưa kiểm chứng trên phần cứng AMD: chạy bench pha tear sau bản build kế tiếp. Chi tiết: [[sessions/2026-12-06]].

@@ -809,32 +809,45 @@ impl D3dNv12Ring {
     /// slot reserved (hold it until the encoder is done with the texture) and the milliseconds spent
     /// waiting for the GPU to finish the conversion (0 while `RV_GPU_SYNC` is off, the default).
     pub(crate) fn convert(&mut self, src: &ID3D11Texture2D) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
+        self.convert_inner(src, true)
+    }
+
+    /// Like `convert`, for the transient DXGI Desktop Duplication surface: the input view is NOT
+    /// cached and is dropped right after the blit, so no COM reference to the duplication texture
+    /// survives until the caller's `ReleaseFrame()` (DXGI contract).
+    pub(crate) fn convert_ephemeral(&mut self, src: &ID3D11Texture2D) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
+        self.convert_inner(src, false)
+    }
+
+    fn convert_inner(&mut self, src: &ID3D11Texture2D, cache_view: bool) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
         unsafe {
+            let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                },
+            };
             let raw = src.as_raw();
-            let view_idx = match self.in_views.iter().position(|(p, _)| *p == raw) {
-                Some(i) => i,
+            let cached = if cache_view { self.in_views.iter().position(|(p, _)| *p == raw) } else { None };
+            let in_view: ID3D11VideoProcessorInputView = match cached {
+                Some(i) => self.in_views[i].1.clone(),
                 None => {
-                    let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                        FourCC: 0,
-                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
-                        },
-                    };
                     let mut view = None;
                     self.vdev
                         .CreateVideoProcessorInputView(src, &self.venum, &vd, Some(&mut view))
                         .map_err(|e| d3d_err("CreateVideoProcessorInputView", e))?;
                     let view =
                         view.ok_or_else(|| HostError::Encoder("amf: VP input view null".into()))?;
-                    if self.in_views.len() >= 4 {
-                        self.in_views.remove(0);
+                    if cache_view {
+                        if self.in_views.len() >= 4 {
+                            self.in_views.remove(0);
+                        }
+                        self.in_views.push((raw, view.clone()));
                     }
-                    self.in_views.push((raw, view));
-                    self.in_views.len() - 1
+                    view
                 }
             };
-            let (_, in_view) = &self.in_views[view_idx];
             let (slot, lease) = self.slots.acquire();
             let (tex, out_view) = &self.ring[slot];
 
@@ -845,7 +858,7 @@ impl D3dNv12Ring {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: ManuallyDrop::new(Some(in_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(in_view)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: ManuallyDrop::new(None),
@@ -1448,9 +1461,9 @@ impl AmfEncoder {
                 set_opt(HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, AMFVariantStruct::from_bool(false));
                 set_opt(HEVC_ENABLE_VBAQ, AMFVariantStruct::from_bool(false));
                 set_opt(HEVC_MIN_QP_I, AMFVariantStruct::from_i64(14));
-                set_opt(HEVC_MAX_QP_I, AMFVariantStruct::from_i64(36));
+                set_opt(HEVC_MAX_QP_I, AMFVariantStruct::from_i64(34));
                 set_opt(HEVC_MIN_QP_P, AMFVariantStruct::from_i64(14));
-                set_opt(HEVC_MAX_QP_P, AMFVariantStruct::from_i64(38));
+                set_opt(HEVC_MAX_QP_P, AMFVariantStruct::from_i64(36));
                 set_opt(HEVC_QUERY_TIMEOUT, AMFVariantStruct::from_i64(query_timeout_ms()));
             }
             AmfCodec::H264 => {

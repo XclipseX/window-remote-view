@@ -282,11 +282,6 @@ pub struct DesktopDuplicator {
     nv12_disabled: bool,
     /// 0 = nothing logged yet, 1 = NV12 direct path logged, 2 = BGRA copy path logged.
     path_logged: u8,
-    /// This output has delivered non-empty dirty/move metadata at least once: only then is an
-    /// empty-metadata present trusted to mean "nothing changed" (some indirect-display drivers never
-    /// report metadata).
-    meta_seen: bool,
-    noop_run: u32,
     /// QPC ticks of the previous delivered frame's `LastPresentTime` (benchmark: DWM present cadence).
     last_present_qpc: i64,
 }
@@ -409,8 +404,6 @@ impl DesktopDuplicator {
                 nv12: None,
                 nv12_disabled: false,
                 path_logged: 0,
-                meta_seen: false,
-                noop_run: 0,
                 last_present_qpc: 0,
             })
         }
@@ -450,7 +443,7 @@ impl DesktopDuplicator {
             self.nv12 = Some(Nv12Conv { ring, in_size, out_size });
         }
         match self.nv12.as_mut() {
-            Some(c) => c.ring.convert(tex),
+            Some(c) => c.ring.convert_ephemeral(tex),
             None => Err(HostError::Os("nv12 converter missing".into())),
         }
     }
@@ -514,21 +507,10 @@ impl DesktopDuplicator {
             // Dirty/move rects are only used as a "did anything change" signal: the full list is
             // never fetched (no per-frame GetFrameDirtyRects call). The count is a byte-size
             // estimate, kept for diagnostics.
+            // NOTE: frames with TotalMetadataBufferSize == 0 but AccumulatedFrames > 0 are delivered:
+            // IddCx virtual displays and flip-model games often present real pixel updates without
+            // dirty/move metadata, and skipping them left frozen regions on screen.
             let meta = info.TotalMetadataBufferSize;
-            if meta > 0 {
-                self.meta_seen = true;
-                self.noop_run = 0;
-            } else if self.delivered_first && self.meta_seen && info.AccumulatedFrames > 0 {
-                // A present that changed no pixel region (redundant present / pointer-only
-                // recomposition): skip convert + encode. Safety valve: every 30th such frame is
-                // delivered anyway so a driver with incomplete metadata can never freeze the stream.
-                self.noop_run += 1;
-                if !self.noop_run.is_multiple_of(30) {
-                    let _ = self.dup.ReleaseFrame();
-                    crate::bench::on_capture_skip(false);
-                    return Ok(None);
-                }
-            }
             let dirty = meta / std::mem::size_of::<RECT>() as u32;
             if crate::bench::active() && meta > 0 {
                 // Benchmark diagnostics only: how much of the screen did this present change, and where?
@@ -564,6 +546,8 @@ impl DesktopDuplicator {
                             // `convert` already waited for the GPU (RV_GPU_SYNC): DWM may now reuse the
                             // duplication surface without racing the VideoProcessor read.
                             let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+                            // DXGI contract: no COM reference to the duplication surface may outlive ReleaseFrame().
+                            drop(tex);
                             self.dup.ReleaseFrame()?;
                             if crate::bench::tear_active() {
                                 self.tear_check(&nv, out);
@@ -624,6 +608,7 @@ impl DesktopDuplicator {
             }
             let copy = self.copies[slot].clone().expect("copy texture");
             self.ctx.CopyResource(&copy, &tex);
+            drop(tex);
             // Finish the copy on the GPU before DWM gets the duplication surface back.
             self.sync.settle();
             self.dup.ReleaseFrame()?;

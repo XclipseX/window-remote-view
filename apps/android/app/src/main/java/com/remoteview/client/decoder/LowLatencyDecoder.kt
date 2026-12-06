@@ -823,13 +823,11 @@ class LowLatencyDecoder(
             )
             Vendor.MTK -> listOf(
                 // Dimensity C2 (MT6989 / Tab S10+): tắt toàn bộ VPP (MEMC/scaler/tuner giữ 1-2 khung),
-                // giữ xung CPU điều phối giải mã và cắt timeout BufferQueue; lọc an toàn qua supportedVendorParameters.
+                // giữ xung CPU điều phối giải mã (KHÔNG ép buffer.fetch.timeout/bq.guard xuống 2 ms: decode 2.8K@120Hz thực tế 8-13 ms); lọc an toàn qua supportedVendorParameters.
                 Tier(
                     "mtk-0", true, fps,
                     listOf(
                         "vendor.mtk.vdec.cpu.boost.mode.value" to 1,
-                        "vendor.mtk.vdec.buffer.fetch.timeout.ms.value" to 2,
-                        "vendor.mtk.vdec.bq.guard.interval.time.value" to 2,
                         "vendor.mtk.ext.vdec.vpp.disabled.value" to 1,
                         "vendor.mtk.ext.vdec.vpp.motion.intpl.disabled.value" to 1,
                         "vendor.mtk.ext.vdec.vpp.quality.tuner.disabled.value" to 1,

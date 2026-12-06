@@ -1057,6 +1057,19 @@ impl RcFpsAdapter {
     const FAST_CHECK: Duration = Duration::from_millis(100);
 
     fn new(target: u32, now: Instant) -> Self {
+        // Default OFF: live HevcFrameRate changes (every >=100 ms) can perturb AMF VBR/VBV mid-GOP.
+        // Opt in with `RV_RC_FPS_ADAPT=1`.
+        Self { cur: target.max(1), win_start: now, win_frames: 0, low_windows: 0, unsupported: !Self::env_enabled() }
+    }
+
+    fn env_enabled() -> bool {
+        std::env::var("RV_RC_FPS_ADAPT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    }
+
+    #[cfg(test)]
+    fn new_enabled(target: u32, now: Instant) -> Self {
         Self { cur: target.max(1), win_start: now, win_frames: 0, low_windows: 0, unsupported: false }
     }
 
@@ -1131,6 +1144,7 @@ fn video_thread(
     let mut dirty = false;
     let mut seen_floor_fps: Option<u32> = None;
     let mut rc_adapt = RcFpsAdapter::new(60, Instant::now());
+    let mut bitstream_dump = crate::dump::BitstreamDumper::from_env_or_flag();
     // stats window
     let (mut w_start, mut w_frames, mut w_bytes, mut w_enc) = (Instant::now(), 0u32, 0u64, Duration::ZERO);
     // Finished access units waiting to be forwarded (pipelined encoders deliver them out of band).
@@ -1303,9 +1317,15 @@ fn video_thread(
                         crate::health::on_delta_discarded();
                         continue;
                     }
+                    let ts_us = u.done.saturating_duration_since(start).as_micros() as u32;
+                    if let Some(d) = bitstream_dump.as_mut() {
+                        if !d.record(frame_id, u.key, &u.data, ts_us) {
+                            bitstream_dump = None;
+                        }
+                    }
                     let out = VideoOut {
                         frame_id,
-                        ts_us: u.done.saturating_duration_since(start).as_micros() as u32,
+                        ts_us,
                         key: u.key,
                         codec_flag,
                         data: u.data,
@@ -3154,7 +3174,7 @@ mod tests {
     #[test]
     fn rc_fps_adapter_rises_fast_and_falls_slowly() {
         let t0 = Instant::now();
-        let mut a = RcFpsAdapter::new(120, t0);
+        let mut a = RcFpsAdapter::new_enabled(120, t0);
         // 60 fps content: first 0.5 s window is low (no change yet), second one lowers it.
         let mut now = t0;
         let mut changes = Vec::new();
