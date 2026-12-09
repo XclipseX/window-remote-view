@@ -294,7 +294,7 @@ class MainActivity : ComponentActivity() {
      * Ưu tiên: USB accessory -> ADB reverse -> USB tether/LAN -> server.
      * Thăm dò ở thread nền; hai nhánh đầu chạy phiên "Màn hình phụ (USB)".
      */
-    private fun startUsbDisplay(preferredAccessory: UsbAccessory? = null) {
+    private fun startUsbDisplay(preferredAccessory: UsbAccessory? = null, explicitOtp: String? = null) {
         if (usbStarting || session != null) {
             RvLog.i("startUsbDisplay bỏ qua: starting=$usbStarting session=${session != null}")
             return
@@ -304,37 +304,43 @@ class MainActivity : ComponentActivity() {
         val acc = preferredAccessory ?: AccessoryLink.findAccessory(this)
         val accOtp = AccessoryLink.otpOf(acc)
         RvLog.i("startUsbDisplay: accessory=${acc != null} otpTựĐộng=${accOtp != null}")
-        // USB accessory: OTP lấy từ accessory.serial, không hỏi PIN. PIN chỉ còn cho ADB reverse / host cũ.
-        if (accOtp == null && !StreamSettings.isValidOtp(settings.usbOtp)) {
-            pinPrompt = PinPrompt(null)
-            return
-        }
+        // ADB reverse mặc định dùng PIN mở ("000000") khớp host PIN-less; chỉ hỏi PIN khi host chạy --otp và từ chối.
+        val adbOtp = explicitOtp ?: LAN_OPEN_OTP
         usbStarting = true
         Thread({
             val route = LinkSelector.select(applicationContext, UsbTetherDetector(), acc)
             RvLog.i("LinkSelector -> ${route::class.java.simpleName}")
             runOnUiThread {
                 usbStarting = false
-                if (session != null || isDestroyed) return@runOnUiThread
+                if (session != null || isDestroyed) {
+                    if (route is Route.Usb) route.link.close()
+                    return@runOnUiThread
+                }
                 when (route) {
                     is Route.Usb -> {
                         var currentAoaLink: AccessoryLink? = route.link as? AccessoryLink
+                        var aoaZeroByteFails = 0
+                        var aoaBroken = false
                         val otp = if (currentAoaLink != null) {
                             accOtp ?: AccessoryLink.otpOf(AccessoryLink.findAccessory(this))
-                        } else null
+                        } else adbOtp
                         val s = SessionController(this, settings, usbDisplay = true, otp = otp)
                         s.onEstablished = {
                             if (session === s) {
+                                aoaZeroByteFails = 0
+                                aoaBroken = false
                                 resetUsbAutoRetry()
                                 usbError = null
                             }
                         }
-                        s.onAoaSilentFallback = {
+                        s.onAoaSilentFallback = { adbLink ->
                             if (session === s && !isDestroyed) {
-                                val adbOtp = settings.usbOtp.takeIf { StreamSettings.isValidOtp(it) } ?: "000000"
+                                aoaBroken = true
                                 currentAoaLink = null
                                 s.onLinkLost("AOA không phản hồi, chuyển sang ADB reverse")
-                                s.attachLink(AdbReverseLink(), otpOverride = adbOtp)
+                                s.attachLink(adbLink, otpOverride = adbOtp)
+                            } else {
+                                adbLink.close()
                             }
                         }
                         val isPermAuthError = { msg: String? ->
@@ -351,7 +357,19 @@ class MainActivity : ComponentActivity() {
                                     // Lỗi USB KHÔNG phải "dừng": giữ màn hình phiên + khung cuối, nối lại vô hạn
                                     // cho tới khi người dùng bấm thoát (Back). Chỉ bị từ chối quyền hoặc lỗi auth/OTP vĩnh viễn mới thoát.
                                     if (currentAoaLink?.permissionDenied != true && !isPermAuthError(reason)) {
-                                        beginUsbRelink(s, currentAoaLink != null, reason) { newLink ->
+                                        val wasAoa = currentAoaLink != null
+                                        val aoaZeroByte = wasAoa && (currentAoaLink?.bytesIn ?: 0L) == 0L
+                                        val isEnodev = reason?.contains("ENODEV", ignoreCase = true) == true
+                                        if (aoaZeroByte) {
+                                            aoaZeroByteFails++
+                                            if (isEnodev || aoaZeroByteFails >= 2) {
+                                                if (!aoaBroken) {
+                                                    RvLog.w("usb: AOA đóng ngay ở 0 byte (${reason ?: "-"}) -> ưu tiên chuyển sang ADB reverse")
+                                                }
+                                                aoaBroken = true
+                                            }
+                                        }
+                                        beginUsbRelink(s, wasAoa, aoaBroken, adbOtp, reason) { newLink ->
                                             currentAoaLink = newLink as? AccessoryLink
                                         }
                                         return@runOnUiThread
@@ -381,7 +399,7 @@ class MainActivity : ComponentActivity() {
                                     val detached = currentAoaLink?.detachedByCable == true
                                     val stillAttached = !detached && currentAoaLink != null && AccessoryLink.isAttached(this)
                                     if (otp != null && currentAoaLink != null && currentAoaLink?.permissionDenied != true && !isPermAuthError(msg)) {
-                                        beginUsbRelink(s, true, msg) { newLink ->
+                                        beginUsbRelink(s, true, aoaBroken, adbOtp, msg) { newLink ->
                                             currentAoaLink = newLink as? AccessoryLink
                                         }
                                     } else if (stillAttached && !isPermAuthError(msg) && currentAoaLink?.permissionDenied != true && settings.autoConnectUsb) {
@@ -502,7 +520,7 @@ class MainActivity : ComponentActivity() {
                         } else {
                             autoTriedKey = null
                             resetUsbAutoRetry()
-                            startUsbDisplay()
+                            startUsbDisplay(explicitOtp = otp)
                         }
                     },
                     onPinDismiss = { pinPrompt = null },
@@ -613,6 +631,8 @@ class MainActivity : ComponentActivity() {
     private fun beginUsbRelink(
         s: SessionController,
         wasAoa: Boolean,
+        preferAdb: Boolean,
+        adbOtp: String,
         reason: String?,
         onNewLink: (DatagramLink) -> Unit = {},
     ) {
@@ -626,14 +646,22 @@ class MainActivity : ComponentActivity() {
         relinkSession = s
         val appCtx = applicationContext
         val th = Thread({
+            var attempts = 0
             while (!stop.get()) {
-                try { Thread.sleep(300) } catch (_: InterruptedException) { /* đánh thức bởi ATTACHED */ }
+                try { Thread.sleep(if (preferAdb && attempts > 0) 400L else 300L) } catch (_: InterruptedException) { /* đánh thức bởi ATTACHED */ }
                 if (stop.get()) break
+                attempts++
                 val acc = AccessoryLink.findAccessory(appCtx)
-                val allowAdb = !wasAoa || (SystemClock.elapsedRealtime() - t0 >= 1000L)
+                val allowAdb = preferAdb || !wasAoa || (SystemClock.elapsedRealtime() - t0 >= 1000L)
                 val link: DatagramLink? = when {
+                    // Khi AOA vừa đóng ngay với ENODEV / 0 byte (accessory treo trong khi host đang ở chế độ USB thường 04e8:6864),
+                    // thử ADB reverse TRƯỚC và giữ nguyên socket đã kết nối; chỉ thử lại AOA thưa mỗi ~2 giây (5 vòng).
+                    preferAdb && allowAdb -> {
+                        AdbReverseLink.tryConnect()
+                            ?: if (acc != null && attempts % 5 == 0) AccessoryLink(appCtx, acc) else null
+                    }
                     acc != null -> AccessoryLink(appCtx, acc)
-                    allowAdb && AdbReverseLink.probe() -> AdbReverseLink()
+                    allowAdb -> AdbReverseLink.tryConnect()
                     else -> null
                 }
                 if (link == null) continue
@@ -648,9 +676,7 @@ class MainActivity : ComponentActivity() {
                     relinkSession = null
                     usbHost = acc?.let { UsbHostInfo(it.description ?: "", it.serial) } ?: usbHost
                     onNewLink(link)
-                    val otpOverride = if (link is AdbReverseLink) {
-                        settings.usbOtp.takeIf { StreamSettings.isValidOtp(it) } ?: "000000"
-                    } else null
+                    val otpOverride = if (link is AdbReverseLink) adbOtp else null
                     s.attachLink(link, otpOverride = otpOverride)
                 }
                 return@Thread

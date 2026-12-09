@@ -28,3 +28,20 @@ status: fixed
 - **`apps/android/.../SessionController.kt` & `MainActivity.kt`**:
   - Thêm bộ giám sát AOA im lặng (`aoaFallbackCheck`, 3.5 s đầu + tối đa 3 lần cách nhau 4 s): nếu `AccessoryLink` mở mà `bytesIn == 0` và `AdbReverseLink.probe()` thấy host đang lắng nghe trên `127.0.0.1:47810`, tự chuyển phiên sang `AdbReverseLink` với `otpOverride` hợp lệ (`settings.usbOtp` hoặc `"000000"`).
   - Trong `beginUsbRelink`, cho phép dự phòng `AdbReverseLink` sau 1 s nếu không thấy accessory.
+
+## Đợt 2 (sau bản dựng `10ced7ee75ef`, log `RemoteView-logs-20261209-123054.zip`)
+
+### Triệu chứng thực tế
+- Trên host Windows (`remoteview-20261209-122844.log`): thiết bị cắm ở chế độ composite `Samsung 04e8:6864` (kèm `adb R52Y106D7TR`). Host gọi AOA gặp `Access denied` rồi chuyển ngay sang `USB: trying adb reverse tcp:47810` (chờ 10 giây mỗi chu kỳ).
+- Trên Galaxy Tab S10+ (`android-sm-x826b-20261209-123050.log`, `0.1.125` commit `10ced7e`): `UsbManager.accessoryList` vẫn giữ một `UsbAccessory` treo (`RemoteView/RemoteViewHost`). `openAccessory` trả `OK`, nhưng chỉ sau **2–3 ms** thread ghi chết ngay với `write failed: ENODEV (No such device)`.
+- Vì liên kết AOA chết sau 2 ms:
+  1. Bộ đếm dự phòng AOA im lặng 3,5 giây không bao giờ kịp kích hoạt.
+  2. `MainActivity.beginUsbRelink()` chạy mỗi 300 ms, thấy `acc != null` nên luôn chọn lại `AccessoryLink` (lặp 44 lần trong 15 giây) và không bao giờ chạm tới nhánh `AdbReverseLink`.
+- Đồng thời phát hiện thêm **2 lỗi ẩn ở đường ADB reverse**:
+  1. `AdbReverseLink.probe()` mở socket tới `127.0.0.1:47810` rồi đóng ngay lập tức — khiến `adb::listen_and_accept()` phía Windows `accept()` đúng socket thăm dò đã đóng và tắt `TcpListener`, làm phiên `AdbReverseLink` thật mở sau đó vài mili-giây bị từ chối/EOF.
+  2. `MainActivity` truyền `settings.usbOtp` cũ (nếu từng nhập) thay vì `"000000"`, trong khi host ở chế độ mặc định PIN-less (`ctx.otp_for("adb") == "000000"`).
+
+### Cách sửa đợt 2
+1. **`AdbReverseLink.kt`**: thêm `AdbReverseLink(preconnected: Socket?)` và `AdbReverseLink.tryConnect(timeoutMs)` giữ nguyên socket vừa kết nối cho phiên thật, loại bỏ hoàn toàn lỗi cướp `accept()` từ `probe()`. Cập nhật `LinkSelector.kt`, `SessionController.kt`, `MainActivity.kt` dùng `tryConnect()`.
+2. **`MainActivity.kt`**: khi `AccessoryLink` chết ngay ở 0 byte với `ENODEV` (hoặc 2 lần liên tiếp), bật cờ `aoaBroken = true` để `beginUsbRelink()` ưu tiên thử `AdbReverseLink.tryConnect()` **trước** `AccessoryLink` (chỉ thử lại AOA thưa mỗi ~2 giây), và mặc định dùng `LAN_OPEN_OTP` (`"000000"`) cho ADB reverse (chỉ dùng `explicitOtp` khi người dùng vừa nhập PIN từ hộp thoại `pinPrompt`).
+3. **`crates/usb-link/src/adb.rs`**: trong `adb::connect()`, `TcpListener::bind(127.0.0.1:47810)` **trước** khi chạy `adb reverse` để cổng luôn sẵn sàng ngay thời điểm tunnel được mở.

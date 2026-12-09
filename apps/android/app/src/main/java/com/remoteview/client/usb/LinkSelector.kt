@@ -28,7 +28,7 @@ object LinkSelector {
     ): Route {
         val acc = preferredAccessory ?: AccessoryLink.findAccessory(context)
         if (acc != null) return Route.Usb(AccessoryLink(context, acc))
-        if (AdbReverseLink.probe()) return Route.Usb(AdbReverseLink())
+        AdbReverseLink.tryConnect()?.let { return Route.Usb(it) }
         tether.detect()?.let { return Route.Tether(it.localAddress) }
         return Route.Server
     }

@@ -121,64 +121,125 @@ object LanNet {
     }
 
     /**
-     * Chọn mạng có Internet thật (ưu tiên Wi-Fi/Ethernet đã xác thực Internet, sau đó 4G/5G đã xác thực).
-     * Dùng cho kiểm tra/tải cập nhật để không bị kẹt DNS khi tiến trình đang [bindForLan] vào Wi-Fi nội bộ không có Internet.
+     * Danh sách các [Network] ứng viên có Internet theo thứ tự ưu tiên:
+     * 1. `activeNetwork` đã xác thực (tôn trọng VPN/mạng mặc định hệ thống, tránh lỗi ENONET khi đi vòng VPN),
+     * 2. Các mạng đã xác thực khác (VPN -> Wi-Fi/Ethernet -> 4G/5G),
+     * 3. `activeNetwork` có INTERNET (chưa gắn VALIDATED),
+     * 4. Các mạng INTERNET còn lại (lọc bỏ mạng restricted/suspended như IMS/MMS).
      */
     @SuppressLint("MissingPermission")
-    fun findInternetNetwork(ctx: Context): Network? {
+    fun candidateInternetNetworks(ctx: Context): List<Network> {
         return try {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            var wifiValidated: Network? = null
-            var otherValidated: Network? = null
-            var anyInternet: Network? = null
-            for (n in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(n) ?: continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                if (anyInternet == null) anyInternet = n
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                    ) {
-                        wifiValidated = n
-                        break
-                    } else if (otherValidated == null) {
-                        otherValidated = n
-                    }
+            val active = cm.activeNetwork
+            val bound = cm.boundNetworkForProcess
+            fun isUsable(n: Network): NetworkCapabilities? {
+                val caps = cm.getNetworkCapabilities(n) ?: return null
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) return null
+                if (Build.VERSION.SDK_INT >= 28 &&
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+                ) return null
+                return caps
+            }
+            fun score(n: Network, caps: NetworkCapabilities): Int {
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                val isWifiOrEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                val isActive = n == active
+                // Nếu tiến trình đang bind vào một mạng khác activeNetwork (thường là Wi-Fi LAN offline),
+                // hạ ưu tiên mạng đó khi nó không phải activeNetwork và chưa VALIDATED.
+                val isOfflineBound = (n == bound && n != active && !validated)
+                return when {
+                    isActive && validated -> 0
+                    validated && isVpn -> 1
+                    validated && isWifiOrEth -> 2
+                    validated -> 3
+                    isActive -> 4
+                    !isOfflineBound && isVpn -> 5
+                    !isOfflineBound && isWifiOrEth -> 6
+                    !isOfflineBound -> 7
+                    else -> 8
                 }
             }
-            wifiValidated ?: otherValidated ?: anyInternet
+            val scored = mutableListOf<Pair<Int, Network>>()
+            val seen = HashSet<Network>()
+            val all = buildList {
+                if (active != null) add(active)
+                addAll(cm.allNetworks)
+            }
+            for (n in all) {
+                if (!seen.add(n)) continue
+                val caps = isUsable(n) ?: continue
+                scored += score(n, caps) to n
+            }
+            scored.sortBy { it.first }
+            scored.map { it.second }
         } catch (_: Throwable) {
-            null
+            emptyList()
         }
     }
 
-    /**
-     * Mở [HttpURLConnection] đi qua mạng có Internet thật (không ảnh hưởng [bindProcessToNetwork] của phiên LAN)
-     * và tự theo redirect (301/302/303/307/308) trên đúng [Network] đó để tránh rơi về Wi-Fi nội bộ ở bước tải APK.
-     */
-    fun openInternetConnection(
-        ctx: Context?,
+    /** Chọn mạng có Internet tốt nhất (ứng viên đầu tiên của [candidateInternetNetworks]). */
+    fun findInternetNetwork(ctx: Context): Network? = candidateInternetNetworks(ctx).firstOrNull()
+
+    private fun openWithRedirects(
+        net: Network?,
         url: String,
         configure: (HttpURLConnection) -> Unit,
     ): HttpURLConnection {
-        val net = ctx?.let { findInternetNetwork(it) }
         var cur = URL(url)
         for (hop in 0..5) {
             val conn = ((net?.openConnection(cur) ?: cur.openConnection()) as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 configure(this)
             }
-            val code = conn.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val loc = conn.getHeaderField("Location")
+            try {
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (loc.isNullOrBlank()) throw IOException("HTTP $code (thiếu Location)")
+                    cur = URL(cur, loc)
+                    continue
+                }
+                return conn
+            } catch (e: Throwable) {
                 conn.disconnect()
-                if (loc.isNullOrBlank()) throw IOException("HTTP $code (thiếu Location)")
-                cur = URL(cur, loc)
-                continue
+                throw e
             }
-            return conn
         }
         throw IOException("Quá nhiều chuyển hướng HTTP")
+    }
+
+    /**
+     * Mở [HttpURLConnection] đi qua mạng có Internet thật (không ảnh hưởng [bindProcessToNetwork] của phiên LAN)
+     * và tự thử lần lượt các mạng ứng viên nếu mạng trước báo lỗi (vd. ENONET / DNS khi có VPN hoặc Wi-Fi LAN offline).
+     */
+    fun openInternetConnection(
+        ctx: Context?,
+        url: String,
+        configure: (HttpURLConnection) -> Unit,
+    ): HttpURLConnection {
+        val candidates: List<Network?> = if (ctx != null) {
+            val nets = candidateInternetNetworks(ctx)
+            if (nets.isEmpty()) listOf(null) else nets + listOf(null)
+        } else {
+            listOf(null)
+        }
+        var lastErr: Throwable? = null
+        for ((idx, net) in candidates.withIndex()) {
+            try {
+                return openWithRedirects(net, url, configure)
+            } catch (e: IOException) {
+                lastErr = e
+                if (idx + 1 < candidates.size) {
+                    RvLog.w("Internet(${net ?: "mặc định"}) lỗi ${e.javaClass.simpleName}: ${e.message} -> thử mạng kế tiếp")
+                }
+            }
+        }
+        throw (lastErr ?: IOException("Không có kết nối Internet"))
     }
 
     /** Bỏ gắn mạng (khi thoát app). */

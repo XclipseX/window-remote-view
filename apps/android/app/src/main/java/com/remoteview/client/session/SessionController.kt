@@ -110,7 +110,7 @@ class SessionController(
     /** Phiên đã bắt tay xong (STATE_ESTABLISHED). Gọi từ main thread. */
     var onEstablished: (() -> Unit)? = null
     /** Gọi trên main thread khi AOA mở nhưng không nhận được byte nào và phát hiện ADB reverse đang chờ trên host. */
-    var onAoaSilentFallback: (() -> Unit)? = null
+    var onAoaSilentFallback: ((AdbReverseLink) -> Unit)? = null
 
     @Volatile private var established = false
     /** true khi đã bắt tay xong (có handle + state ESTABLISHED): dùng cho nút "Gửi log lên máy tính". */
@@ -240,12 +240,16 @@ class SessionController(
             if (released || established || cur.bytesIn > 0L) return
             val attempt = ++aoaFallbackChecks
             Thread({
-                val adbReady = AdbReverseLink.probe(timeoutMs = 500)
+                val adbLink = AdbReverseLink.tryConnect(timeoutMs = 500)
                 mainHandler.post {
-                    if (released || established || link !== cur || cur.bytesIn > 0L) return@post
-                    if (adbReady) {
+                    if (released || established || link !== cur || cur.bytesIn > 0L) {
+                        adbLink?.close()
+                        return@post
+                    }
+                    if (adbLink != null) {
                         RvLog.w("AOA: không nhận phản hồi (0 byte, lần kiểm tra #$attempt) nhưng phát hiện ADB reverse -> chuyển sang ADB reverse")
-                        onAoaSilentFallback?.invoke()
+                        val cb = onAoaSilentFallback
+                        if (cb != null) cb.invoke(adbLink) else adbLink.close()
                     } else if (attempt < AOA_FALLBACK_MAX_CHECKS) {
                         mainHandler.postDelayed(this, AOA_FALLBACK_RETRY_MS)
                     }

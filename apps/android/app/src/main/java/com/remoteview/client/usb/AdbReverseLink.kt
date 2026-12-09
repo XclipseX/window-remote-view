@@ -10,17 +10,22 @@ import java.net.Socket
  * Dự phòng: host chạy `adb reverse tcp:47810 tcp:47810`, điện thoại kết nối 127.0.0.1:47810.
  * Cùng khung u32 big-endian như AOA. Cần bật Gỡ lỗi USB.
  */
-class AdbReverseLink : FramedStreamLink("adb") {
+class AdbReverseLink(preconnected: Socket? = null) : FramedStreamLink("adb") {
 
-    @Volatile private var socket: Socket? = null
+    @Volatile private var socket: Socket? = preconnected
 
     override fun start() {
         Thread({
             try {
-                val s = Socket()
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS)
-                socket = s
+                val s = socket ?: Socket().also {
+                    it.tcpNoDelay = true
+                    it.connect(InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS)
+                    socket = it
+                }
+                if (isClosed) {
+                    closeResources()
+                    return@Thread
+                }
                 runStreams(s.getInputStream(), s.getOutputStream())
             } catch (e: Exception) {
                 Log.w(TAG, "kết nối ADB reverse lỗi: ${e.message}")
@@ -40,7 +45,21 @@ class AdbReverseLink : FramedStreamLink("adb") {
         const val PORT = 47810
         private const val CONNECT_TIMEOUT_MS = 500
 
-        /** Thăm dò nhanh (gọi ở thread nền): host đã `adb reverse` và đang lắng nghe chưa? */
+        /**
+         * Kết nối trực tiếp tới 127.0.0.1:47810 và giữ nguyên socket đó cho [AdbReverseLink].
+         * Không mở rồi đóng socket thăm dò riêng vì `adb::connect` phía host chỉ `accept()` một lần
+         * rồi đóng listener — socket thăm dò đóng sớm sẽ cướp mất lượt `accept()` của phiên thật.
+         */
+        fun tryConnect(timeoutMs: Int = CONNECT_TIMEOUT_MS): AdbReverseLink? = try {
+            val s = Socket()
+            s.tcpNoDelay = true
+            s.connect(InetSocketAddress(HOST, PORT), timeoutMs)
+            AdbReverseLink(s)
+        } catch (_: Exception) {
+            null
+        }
+
+        /** Thăm dò nhanh (chỉ giữ để tương thích; ưu tiên [tryConnect] để không cướp lượt accept của host). */
         fun probe(timeoutMs: Int = 300): Boolean = try {
             Socket().use { it.connect(InetSocketAddress(HOST, PORT), timeoutMs); true }
         } catch (_: Exception) {

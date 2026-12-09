@@ -47,9 +47,7 @@ pub fn remove_reverse(port: u16) -> Result<()> {
     run_adb(&["reverse", "--remove", &format!("tcp:{port}")]).map(|_| ())
 }
 
-/// Listen on 127.0.0.1:`port` and accept one connection within `timeout`.
-pub fn listen_and_accept(port: u16, timeout: Duration) -> Result<TcpStream> {
-    let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+fn accept_with_timeout(l: TcpListener, timeout: Duration) -> Result<TcpStream> {
     l.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -69,8 +67,16 @@ pub fn listen_and_accept(port: u16, timeout: Duration) -> Result<TcpStream> {
     }
 }
 
-/// Full fallback: set up the reverse tunnel, wait for the tablet to connect.
+/// Listen on 127.0.0.1:`port` and accept one connection within `timeout`.
+pub fn listen_and_accept(port: u16, timeout: Duration) -> Result<TcpStream> {
+    let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+    accept_with_timeout(l, timeout)
+}
+
+/// Full fallback: bind the local TCP listener before `adb reverse` so incoming
+/// connections from the tablet never race the listener startup.
 pub fn connect(timeout: Duration) -> Result<UsbDatagramLink> {
+    let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], ADB_PORT)))?;
     reverse(ADB_PORT)?;
-    UsbDatagramLink::from_tcp(listen_and_accept(ADB_PORT, timeout)?)
+    UsbDatagramLink::from_tcp(accept_with_timeout(l, timeout)?)
 }
