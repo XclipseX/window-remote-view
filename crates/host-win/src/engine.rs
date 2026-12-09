@@ -740,15 +740,18 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
     Ok(LanHandle { io, rx: Arc::new(Mutex::new(rx)), peer, established, pace })
 }
 
-fn open_usb(a: &Args, token: &str) -> Result<(Transport, &'static str), String> {
-    open_usb_opts(a.mode == Mode::Adb, a.scan_all, token)
+fn open_usb(a: &Args, token: &str, sh: Option<&Shared>) -> Result<(Transport, &'static str), String> {
+    open_usb_opts(a.mode == Mode::Adb, a.scan_all, token, sh)
 }
 
-fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str) -> Result<(Transport, &'static str), String> {
+fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str, sh: Option<&Shared>) -> Result<(Transport, &'static str), String> {
     if !adb_only {
         let info = aoa::AccessoryInfo::new(&control::computer_name(), token);
         match aoa::AoaDevice::connect(&info, scan_all, Duration::from_secs(8)) {
             Ok(dev) => {
+                if let Some(sh) = sh {
+                    sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
+                }
                 let loc = dev.location();
                 info!("USB: AOA accessory open bus={} addr={} iface={} ep_in=0x{:02x} ep_out=0x{:02x}", loc.bus, loc.address, loc.iface, loc.ep_in, loc.ep_out);
                 info!(
@@ -766,12 +769,25 @@ fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str) -> Result<(Transpo
                 info!("USB: AOA accessory open (identity {}/{} v{}, description \"{}\")", info.manufacturer, info.model, info.version, info.description);
                 return Ok((Transport::stream(UsbDatagramLink::from_aoa(dev)), "usb"));
             }
-            Err(e) => warn!("USB: AOA failed: {e}"),
+            Err(e) => {
+                warn!("USB: AOA failed: {e}");
+                if let Some(sh) = sh {
+                    if e.is_driver_or_access_error() && !sh.usb_link_open.load(Ordering::Relaxed) {
+                        let fails = sh.usb_aoa_access_fails.fetch_add(1, Ordering::Relaxed) + 1;
+                        if fails >= 2 && !sh.usb_aoa_driver_broken.swap(true, Ordering::Relaxed) {
+                            warn!("USB: AOA bị từ chối/thiếu driver WinUSB cho interface 0 (thường gặp ở 18D1:2D01 khi bật Gỡ lỗi USB); báo GUI cài WinUSB cho MI_00 và thử dự phòng ADB reverse");
+                            sh.dev_refresh.store(true, Ordering::Relaxed);
+                        }
+                    } else {
+                        sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
+                    }
+                }
+            }
         }
     }
     if adb::device_present() {
         info!("USB: trying adb reverse tcp:{}", rv_usb_link::ADB_PORT);
-        let l = adb::connect(Duration::from_secs(30)).map_err(|e| e.to_string())?;
+        let l = adb::connect(Duration::from_secs(10)).map_err(|e| e.to_string())?;
         return Ok((Transport::stream(l), "adb"));
     }
     Err("no USB link: AOA failed and no adb device".into())
@@ -828,6 +844,12 @@ struct Shared {
     usb_kick: AtomicBool,
     /// Both mode: `mono_ms() + 1` when an open USB link broke (0 = none): probe fast for a while.
     usb_lost_ms: AtomicU64,
+    /// Set when AOA on an attached accessory repeatedly fails with `Access`/`NotSupported` or immediate
+    /// 0-byte `Input/Output Error` (typically `18D1:2D01` missing WinUSB on `MI_00`): causes `list_devices`
+    /// to report `driver_ok=false` so the GUI auto-installs WinUSB for `MI_00`.
+    usb_aoa_driver_broken: AtomicBool,
+    /// Consecutive `Access`/`NotSupported` failures when opening AOA while `usb_link_open == false`.
+    usb_aoa_access_fails: AtomicU32,
     /// Both mode: (name, address) of the connected Wi-Fi client, shown in the device list.
     lan_peer_name: Mutex<Option<(String, String)>>,
     /// LAN pairing is PIN-less ("open", fixed code 000000) for this worker; advertised in the beacon.
@@ -2031,6 +2053,17 @@ fn list_devices(scan_all: bool, sh: &Shared, adb: &[String], last_name: &mut Opt
     let peer_name = sh.peer_name.lock().unwrap().clone();
     let link_open = sh.usb_link_open.load(Ordering::Relaxed);
     let mut v = list_devices_with(scan_all, link_open, !link_open, adb, peer_name.as_deref(), last_name);
+    let has_accessory = v.iter().any(|d| d.accessory);
+    if !has_accessory {
+        sh.usb_aoa_driver_broken.store(false, Ordering::Relaxed);
+        sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
+    } else if !link_open && sh.usb_aoa_driver_broken.load(Ordering::Relaxed) {
+        for d in &mut v {
+            if d.accessory {
+                d.driver_ok = false;
+            }
+        }
+    }
     v.extend(lan_device_item(sh));
     v
 }
@@ -2263,6 +2296,8 @@ impl Ctx {
             Command::Connect { serial } => {
                 info!("connect requested (device {serial:?}): retrying USB now");
                 self.usb_backoff_until = Instant::now();
+                sh.usb_aoa_driver_broken.store(false, Ordering::Relaxed);
+                sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
                 sh.usb_kick.store(true, Ordering::Relaxed);
                 sh.dev_refresh.store(true, Ordering::Relaxed);
             }
@@ -2332,7 +2367,7 @@ impl Ctx {
             }
         };
         if want_usb {
-            match open_usb(&self.args, &self.usb_token) {
+            match open_usb(&self.args, &self.usb_token, Some(&self.sh)) {
                 Ok(t) => {
                     if let Some(t0) = self.usb_lost_at.take() {
                         info!("usb: nối lại sau {} ms", t0.elapsed().as_millis());
@@ -3001,6 +3036,8 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         usb_slot_free: AtomicBool::new(true),
         usb_kick: AtomicBool::new(false),
         usb_lost_ms: AtomicU64::new(0),
+        usb_aoa_driver_broken: AtomicBool::new(false),
+        usb_aoa_access_fails: AtomicU32::new(0),
         lan_peer_name: Mutex::new(None),
         lan_open: AtomicBool::new(a.otp.is_none()),
         lan_error: Mutex::new(None),
@@ -3389,6 +3426,8 @@ mod tests {
             usb_slot_free: AtomicBool::new(true),
             usb_kick: AtomicBool::new(false),
             usb_lost_ms: AtomicU64::new(0),
+            usb_aoa_driver_broken: AtomicBool::new(false),
+            usb_aoa_access_fails: AtomicU32::new(0),
             lan_peer_name: Mutex::new(None),
             lan_open: AtomicBool::new(true),
             lan_error: Mutex::new(None),

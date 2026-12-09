@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.remoteview.client.BuildConfig
 import com.remoteview.client.RvLog
+import com.remoteview.client.net.LanNet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,8 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
@@ -76,7 +76,7 @@ class UpdateController(context: Context, private val scope: CoroutineScope) {
         if (busy()) return
         if (manual) state = UpdateState.Checking
         job = scope.launch {
-            val r = withContext(Dispatchers.IO) { UpdateChecker.fetch() }
+            val r = withContext(Dispatchers.IO) { UpdateChecker.fetch(app) }
             when (r) {
                 is FetchResult.Ok -> {
                     prefs.edit().putLong("last_check", System.currentTimeMillis()).apply()
@@ -144,11 +144,14 @@ class UpdateController(context: Context, private val scope: CoroutineScope) {
     private suspend fun download(url: String, info: UpdateInfo) {
         val out = apkFile()
         val tmp = File(out.parentFile, UpdateChecker.APK_NAME + ".part")
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "RemoteView-Android")
+        val conn = try {
+            LanNet.openInternetConnection(app, url) {
+                it.connectTimeout = 15_000
+                it.readTimeout = 30_000
+                it.setRequestProperty("User-Agent", "RemoteView-Android")
+            }
+        } catch (e: UnknownHostException) {
+            throw IOException("Không có kết nối Internet để tải APK (${e.message ?: "lỗi DNS"}). Hãy kiểm tra Wi-Fi hoặc 4G/5G.", e)
         }
         try {
             if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")

@@ -13,6 +13,9 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.remoteview.client.RvLog
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Hỗ trợ Wi-Fi/LAN: chọn đúng [Network] cho socket UDP và kiểm tra quyền mạng nội bộ.
@@ -115,6 +118,67 @@ object LanNet {
         } catch (t: Throwable) {
             "bindForLan lỗi: ${t.javaClass.simpleName}: ${t.message}"
         }
+    }
+
+    /**
+     * Chọn mạng có Internet thật (ưu tiên Wi-Fi/Ethernet đã xác thực Internet, sau đó 4G/5G đã xác thực).
+     * Dùng cho kiểm tra/tải cập nhật để không bị kẹt DNS khi tiến trình đang [bindForLan] vào Wi-Fi nội bộ không có Internet.
+     */
+    @SuppressLint("MissingPermission")
+    fun findInternetNetwork(ctx: Context): Network? {
+        return try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            var wifiValidated: Network? = null
+            var otherValidated: Network? = null
+            var anyInternet: Network? = null
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (anyInternet == null) anyInternet = n
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ) {
+                        wifiValidated = n
+                        break
+                    } else if (otherValidated == null) {
+                        otherValidated = n
+                    }
+                }
+            }
+            wifiValidated ?: otherValidated ?: anyInternet
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Mở [HttpURLConnection] đi qua mạng có Internet thật (không ảnh hưởng [bindProcessToNetwork] của phiên LAN)
+     * và tự theo redirect (301/302/303/307/308) trên đúng [Network] đó để tránh rơi về Wi-Fi nội bộ ở bước tải APK.
+     */
+    fun openInternetConnection(
+        ctx: Context?,
+        url: String,
+        configure: (HttpURLConnection) -> Unit,
+    ): HttpURLConnection {
+        val net = ctx?.let { findInternetNetwork(it) }
+        var cur = URL(url)
+        for (hop in 0..5) {
+            val conn = ((net?.openConnection(cur) ?: cur.openConnection()) as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                configure(this)
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("HTTP $code (thiếu Location)")
+                cur = URL(cur, loc)
+                continue
+            }
+            return conn
+        }
+        throw IOException("Quá nhiều chuyển hướng HTTP")
     }
 
     /** Bỏ gắn mạng (khi thoát app). */

@@ -1,8 +1,10 @@
 package com.remoteview.client.update
 
+import android.content.Context
+import com.remoteview.client.net.LanNet
 import org.json.JSONObject
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.UnknownHostException
 import java.util.Locale
 
 /** Thông tin bản build mới nhất trên GitHub Releases (tag `latest-build`). */
@@ -29,15 +31,15 @@ object UpdateChecker {
     private val SHA_RE = Regex("Bản build tự động từ commit\\s+([0-9a-fA-F]{7,40})")
     private val DIGEST_RE = Regex("^sha256:([0-9a-fA-F]{64})$", RegexOption.IGNORE_CASE)
 
-    /** Gọi ở luồng nền (IO). */
-    fun fetch(): FetchResult {
+    /** Gọi ở luồng nền (IO). Truyền [ctx] để đi qua mạng có Internet thật kể cả khi đang bind Wi-Fi LAN nội bộ. */
+    fun fetch(ctx: Context? = null): FetchResult {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(RELEASE_API).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 15_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "RemoteView-Android")
+            conn = LanNet.openInternetConnection(ctx, RELEASE_API) {
+                it.connectTimeout = 10_000
+                it.readTimeout = 15_000
+                it.setRequestProperty("Accept", "application/vnd.github+json")
+                it.setRequestProperty("User-Agent", "RemoteView-Android")
             }
             when (val code = conn.responseCode) {
                 200 -> {
@@ -47,6 +49,8 @@ object UpdateChecker {
                 404 -> FetchResult.NotFound
                 else -> FetchResult.Error("HTTP $code")
             }
+        } catch (e: UnknownHostException) {
+            FetchResult.Error("Không có kết nối Internet để kiểm tra cập nhật (${e.message ?: "lỗi DNS"}). Hãy kiểm tra Wi-Fi hoặc 4G/5G.")
         } catch (e: Exception) {
             FetchResult.Error(e.message ?: e.javaClass.simpleName)
         } finally {

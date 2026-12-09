@@ -686,6 +686,10 @@ fn usb_opener_thread(sh: Arc<Shared>, scan_all: bool, token: String, tx: Sender<
             continue;
         }
         let kicked = sh.usb_kick.swap(false, Ordering::Relaxed);
+        if kicked {
+            sh.usb_aoa_driver_broken.store(false, Ordering::Relaxed);
+            sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
+        }
         let lost = sh.usb_lost_ms.load(Ordering::Relaxed);
         // Right after a USB loss (charging-role swap re-enumerates the device) probe every 200 ms
         // without waiting for the 2 s device poller; later fall back to "device present" + 2 s.
@@ -693,7 +697,7 @@ fn usb_opener_thread(sh: Arc<Shared>, scan_all: bool, token: String, tx: Sender<
         if !kicked && (Instant::now() < next_try || !(fast || sh.usb_present.load(Ordering::Relaxed))) {
             continue;
         }
-        match open_usb_opts(false, scan_all, &token) {
+        match open_usb_opts(false, scan_all, &token, Some(&sh)) {
             Ok(t) => {
                 if let Some(n) = gate.recovered() {
                     info!("usb: mở được link sau {n} lần thử");
@@ -736,6 +740,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
     let mut frame_stats = crate::frame_stats::FrameStats::new();
     let mut sync_needed = true;
     let mut last_key_sent = Instant::now();
+    let mut usb_io_fail_streak: u32 = 0;
     ctx.sh.lan_open.store(ctx.args.otp.is_none(), Ordering::Relaxed);
     info!(
         "both: LAN pairing mode = {} (host build {})",
@@ -827,10 +832,37 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             c.pump(ctx, !usb_est, usb_est);
         }
 
+        if usb.as_ref().is_some_and(|c| c.established) {
+            if usb_io_fail_streak != 0 {
+                usb_io_fail_streak = 0;
+            }
+            ctx.sh.usb_aoa_driver_broken.store(false, Ordering::Relaxed);
+            ctx.sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
+        }
+
         // ---- broken / finished links ----
         if usb.as_ref().is_some_and(|c| c.lost) {
-            warn!("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị…");
-            ctx.sh.usb_lost_ms.store(mono_ms() + 1, Ordering::Relaxed);
+            let immediate_aoa_io_err = usb.as_ref().is_some_and(|c| {
+                c.link == "usb"
+                    && !c.established
+                    && c.usb_stats.as_ref().is_some_and(|st| st.raw_in_bytes.load(Ordering::Relaxed) == 0)
+                    && c.lost_reason.contains("Input/Output Error")
+            });
+            if immediate_aoa_io_err {
+                usb_io_fail_streak = usb_io_fail_streak.saturating_add(1);
+                if usb_io_fail_streak >= 3 {
+                    warn!("usb: AOA mở được nhưng đọc bulk báo Input/Output Error 0 byte liên tiếp ({usb_io_fail_streak} lần) — giao diện AOA (MI_00) thiếu driver WinUSB; báo GUI cài WinUSB và tạm giãn nhịp thử lại");
+                    ctx.sh.usb_lost_ms.store(0, Ordering::Relaxed);
+                    ctx.sh.usb_aoa_driver_broken.store(true, Ordering::Relaxed);
+                } else {
+                    warn!("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị…");
+                    ctx.sh.usb_lost_ms.store(mono_ms() + 1, Ordering::Relaxed);
+                }
+            } else {
+                usb_io_fail_streak = 0;
+                warn!("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị…");
+                ctx.sh.usb_lost_ms.store(mono_ms() + 1, Ordering::Relaxed);
+            }
             usb = None; // closes the link before the opener may probe again
             ctx.sh.usb_link_open.store(false, Ordering::Relaxed);
             *ctx.sh.peer_name.lock().unwrap() = None;

@@ -38,6 +38,7 @@ import com.remoteview.client.render.DisplayLock
 import com.remoteview.client.render.FramePresenter
 import com.remoteview.client.ui.RemoteSurfaceView
 import com.remoteview.client.usb.AccessoryLink
+import com.remoteview.client.usb.AdbReverseLink
 import com.remoteview.client.usb.DatagramLink
 import com.remoteview.client.usb.DeviceName
 import com.remoteview.client.usb.DisplayCaps
@@ -95,7 +96,8 @@ class SessionController(
         val maxHz = DisplayCaps.nativeDisplay(activity).refreshHz
         if (maxHz > 0) minOf(settings.fps, maxHz) else settings.fps
     }
-    val helloJson: String get() = DisplayCaps.helloJson(activity, settings, usbDisplay, otp, deviceName)
+    @Volatile private var activeOtpOverride: String? = null
+    val helloJson: String get() = DisplayCaps.helloJson(activity, settings, usbDisplay, activeOtpOverride ?: otp, deviceName)
     private val deviceName: String = DeviceName.friendly(activity)
 
     private var audio: AudioPlayer? = null
@@ -107,6 +109,8 @@ class SessionController(
     var onNativeFailed: ((String?) -> Unit)? = null
     /** Phiên đã bắt tay xong (STATE_ESTABLISHED). Gọi từ main thread. */
     var onEstablished: (() -> Unit)? = null
+    /** Gọi trên main thread khi AOA mở nhưng không nhận được byte nào và phát hiện ADB reverse đang chờ trên host. */
+    var onAoaSilentFallback: (() -> Unit)? = null
 
     @Volatile private var established = false
     /** true khi đã bắt tay xong (có handle + state ESTABLISHED): dùng cho nút "Gửi log lên máy tính". */
@@ -229,6 +233,26 @@ class SessionController(
     @Volatile private var streamConfig: StreamConfig? = null
     private val videoLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var aoaFallbackChecks = 0
+    private val aoaFallbackCheck: Runnable = object : Runnable {
+        override fun run() {
+            val cur = link as? AccessoryLink ?: return
+            if (released || established || cur.bytesIn > 0L) return
+            val attempt = ++aoaFallbackChecks
+            Thread({
+                val adbReady = AdbReverseLink.probe(timeoutMs = 500)
+                mainHandler.post {
+                    if (released || established || link !== cur || cur.bytesIn > 0L) return@post
+                    if (adbReady) {
+                        RvLog.w("AOA: không nhận phản hồi (0 byte, lần kiểm tra #$attempt) nhưng phát hiện ADB reverse -> chuyển sang ADB reverse")
+                        onAoaSilentFallback?.invoke()
+                    } else if (attempt < AOA_FALLBACK_MAX_CHECKS) {
+                        mainHandler.postDelayed(this, AOA_FALLBACK_RETRY_MS)
+                    }
+                }
+            }, "rv-aoa-adb-probe").also { it.isDaemon = true; it.start() }
+        }
+    }
     @Volatile private var released = false
     /** true khi decoder hiện tại đã start() thành công (để StreamConfig cùng cấu hình vẫn dựng lại nếu lần trước hỏng). */
     @Volatile private var videoStarted = false
@@ -454,13 +478,16 @@ class SessionController(
      * Gắn liên kết USB (AOA / ADB reverse): datagram vào -> Rust, Rust ra -> liên kết.
      * Khi liên kết mở, tạo phiên native với caps (độ phân giải gốc + tần số quét) trong Hello.
      */
-    fun attachLink(l: DatagramLink) {
+    fun attachLink(l: DatagramLink, otpOverride: String? = null) {
         if (released) {
             l.close()
             return
         }
+        mainHandler.removeCallbacks(aoaFallbackCheck)
+        aoaFallbackChecks = 0
+        activeOtpOverride = otpOverride
         link = l
-        RvLog.i("attachLink: ${l.name}, native=${NativeBridge.available}, otp=${if (otp != null) "tự động" else "PIN lưu"}")
+        RvLog.i("attachLink: ${l.name}, native=${NativeBridge.available}, otp=${if ((otpOverride ?: otp) != null) "tự động" else "PIN lưu"}")
         // Gói Rust gửi ra phải được ghi vào liên kết NGAY từ khi phiên native tạo xong: đặt sender trước và gắn chủ sở hữu.
         NativeBridge.setDatagramSender(this) { bytes ->
             if (released || !NativeBridge.isDatagramSenderOwner(this)) return@setDatagramSender
@@ -508,6 +535,10 @@ class SessionController(
                     onNativeFailed?.invoke("lõi từ chối tạo phiên (OTP?)")
                 } else {
                     dbgHandshake = "đã tạo phiên, chờ host trả lời Hello"
+                    if (l is AccessoryLink) {
+                        mainHandler.removeCallbacks(aoaFallbackCheck)
+                        mainHandler.postDelayed(aoaFallbackCheck, AOA_FALLBACK_INITIAL_MS)
+                    }
                 }
             }
             override fun onDatagram(data: ByteArray) {
@@ -546,6 +577,8 @@ class SessionController(
     fun onLinkLost(reason: String?) {
         if (released) return
         RvLog.w("usb: mất liên kết (${reason ?: "-"}) -> giữ phiên, chờ nối lại")
+        mainHandler.removeCallbacks(aoaFallbackCheck)
+        aoaFallbackChecks = 0
         val old = link
         link = null
         established = false
@@ -1029,6 +1062,7 @@ class SessionController(
                 _reconnecting.value = true
             }
             NativeBridge.STATE_ESTABLISHED -> {
+                mainHandler.removeCallbacks(aoaFallbackCheck)
                 val h = nativeHandle
                 if (NativeBridge.available && h != 0L) NativeBridge.nativeRequestKeyFrame(h)
                 armConfigFallback()
@@ -1183,5 +1217,8 @@ class SessionController(
         /** >= 4 khung trong khoảng này (~> 50 fps) -> ghim lại tức thì. */
         const val PIN_BURST_MS = 60L
         const val LOG_UPLOAD_MIN_INTERVAL_MS = 3000L
+        const val AOA_FALLBACK_INITIAL_MS = 3500L
+        const val AOA_FALLBACK_RETRY_MS = 4000L
+        const val AOA_FALLBACK_MAX_CHECKS = 3
     }
 }

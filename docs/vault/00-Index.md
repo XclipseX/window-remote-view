@@ -1,6 +1,6 @@
 ---
 type: index
-updated: 2026-12-06
+updated: 2026-12-09
 ---
 # Project Index (Map of Content)
 
@@ -39,7 +39,10 @@ updated: 2026-12-06
 - [[bugs/2026-11-30-keys-not-typing]] – không gõ được phím: key-up rơi => modifier dính, textfocus SetThreadDesktop 0xAA, log `input: key:`
 - [[bugs/2026-11-30-external-keyboard-not-detected]] – bàn phím rời không nhận: lệch phiên bản (build cũ), log thiết bị + phân loại; bong bóng bàn phím
 
+- [[bugs/2026-12-09-usb-aoa-2d01-driver-ok-false-positive-and-adb-fallback]] – USB AOA `18D1:2D01` (bật Gỡ lỗi USB) báo `Input/Output Error`/`Access denied`, GUI tưởng `driver_ok=true`, dự phòng ADB reverse lệch kênh
+
 ## Recent sessions
+- [[sessions/2026-12-09]] (sửa lỗi USB AOA `18D1:2D01` thiếu WinUSB `MI_00` + tự dự phòng ADB reverse trên Android)
 - [[sessions/2026-12-06]] (giới hạn chip + Perfetto + giới hạn encoder; boot GUI/khay + worker boot cùng cài đặt; đánh giá Deep Research; benchmark trong ứng dụng; dịch vụ cũ tự cập nhật; bench #2: nguyên nhân 1% low, AMF depth, LTPO; xé hình: sync GPU + lease + bench tear)
 - [[sessions/2026-12-04]] (review tối ưu: Android CPU/GC/ADPF/LTPO/decoder, Wi-Fi/LAN, host perf)
 - [[sessions/2026-12-03]] (AMF Direct BGRA + WASAPI + LTPO; fix LAN/Firewall/Watchdog kép; cải tiến idle_fps -> FPS sàn tối thiểu)

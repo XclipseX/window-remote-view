@@ -39,7 +39,29 @@ pub enum LinkError {
     Closed,
 }
 
+impl LinkError {
+    /// True when the OS rejected opening/claiming the USB interface (`Access` or
+    /// `NotSupported`), typically because WinUSB is not bound to the AOA interface
+    /// (for example `18D1:2D01` composite `MI_00` while ADB holds `MI_01`).
+    pub fn is_driver_or_access_error(&self) -> bool {
+        matches!(self, LinkError::Usb(rusb::Error::Access | rusb::Error::NotSupported))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, LinkError>;
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn driver_or_access_error_classification() {
+        assert!(LinkError::Usb(rusb::Error::Access).is_driver_or_access_error());
+        assert!(LinkError::Usb(rusb::Error::NotSupported).is_driver_or_access_error());
+        assert!(!LinkError::Usb(rusb::Error::Timeout).is_driver_or_access_error());
+        assert!(!LinkError::NoDevice.is_driver_or_access_error());
+    }
+}
 
 /// TCP port used for the ADB-reverse fallback (host listens, tablet connects
 /// to its own `127.0.0.1:47810`).

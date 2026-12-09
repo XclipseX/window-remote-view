@@ -329,6 +329,14 @@ class MainActivity : ComponentActivity() {
                                 usbError = null
                             }
                         }
+                        s.onAoaSilentFallback = {
+                            if (session === s && !isDestroyed) {
+                                val adbOtp = settings.usbOtp.takeIf { StreamSettings.isValidOtp(it) } ?: "000000"
+                                currentAoaLink = null
+                                s.onLinkLost("AOA không phản hồi, chuyển sang ADB reverse")
+                                s.attachLink(AdbReverseLink(), otpOverride = adbOtp)
+                            }
+                        }
                         val isPermAuthError = { msg: String? ->
                             msg != null && (
                                 msg.contains("OTP", ignoreCase = true) ||
@@ -622,9 +630,10 @@ class MainActivity : ComponentActivity() {
                 try { Thread.sleep(300) } catch (_: InterruptedException) { /* đánh thức bởi ATTACHED */ }
                 if (stop.get()) break
                 val acc = AccessoryLink.findAccessory(appCtx)
+                val allowAdb = !wasAoa || (SystemClock.elapsedRealtime() - t0 >= 1000L)
                 val link: DatagramLink? = when {
                     acc != null -> AccessoryLink(appCtx, acc)
-                    !wasAoa && AdbReverseLink.probe() -> AdbReverseLink()
+                    allowAdb && AdbReverseLink.probe() -> AdbReverseLink()
                     else -> null
                 }
                 if (link == null) continue
@@ -639,7 +648,10 @@ class MainActivity : ComponentActivity() {
                     relinkSession = null
                     usbHost = acc?.let { UsbHostInfo(it.description ?: "", it.serial) } ?: usbHost
                     onNewLink(link)
-                    s.attachLink(link)
+                    val otpOverride = if (link is AdbReverseLink) {
+                        settings.usbOtp.takeIf { StreamSettings.isValidOtp(it) } ?: "000000"
+                    } else null
+                    s.attachLink(link, otpOverride = otpOverride)
                 }
                 return@Thread
             }
