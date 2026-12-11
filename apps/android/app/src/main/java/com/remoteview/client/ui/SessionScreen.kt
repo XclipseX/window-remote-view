@@ -384,7 +384,6 @@ fun SessionScreen(
         }
         if (showModifierBar) {
             val barTouchMode by controller.touchMode.collectAsState()
-            val barCtx = LocalContext.current
             ModifierBar(
                 keyboard = controller.keyboard,
                 modifier = Modifier.align(Alignment.TopCenter),
@@ -392,7 +391,7 @@ fun SessionScreen(
                 onToggleTouchMode = {
                     val next = controller.toggleTouchMode()
                     Toast.makeText(
-                        barCtx,
+                        ctx,
                         if (next == com.remoteview.client.input.TouchMode.TRACKPAD) "Chế độ Trackpad (chuột)" else "Chế độ Chạm trực tiếp 1:1",
                         Toast.LENGTH_SHORT,
                     ).show()
