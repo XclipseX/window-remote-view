@@ -437,13 +437,6 @@ struct DrainShared {
     /// Total frames submitted whose output has not yet been handed back to the video thread
     /// (equals `pending.len() + ready_in_channel`).
     uncollected: std::sync::atomic::AtomicUsize,
-    /// Optional direct push callback (registered by `video_thread`) to deliver finished frames
-    /// straight to `session_loop` on `rv-amf-drain` with ~0.02 ms pickup latency.
-    direct_sink: std::sync::Mutex<Option<super::OutputCallback>>,
-    codec: AmfCodec,
-    logged_sps: std::sync::atomic::AtomicBool,
-    want_idr: std::sync::atomic::AtomicBool,
-    key_mismatch_streak: std::sync::atomic::AtomicU32,
 }
 
 /// Dedicated background thread calling `AMFComponent::QueryOutput` independently of the capture/submit loop.
@@ -459,7 +452,7 @@ struct DrainWorker {
 
 #[cfg(windows)]
 impl DrainWorker {
-    fn spawn(comp: *mut AMFComponent, codec: AmfCodec) -> Option<Self> {
+    fn spawn(comp: *mut AMFComponent) -> Option<Self> {
         let shared = std::sync::Arc::new(DrainShared {
             state: std::sync::Mutex::new(DrainState {
                 pending: std::collections::VecDeque::new(),
@@ -467,11 +460,6 @@ impl DrainWorker {
             }),
             cvar: std::sync::Condvar::new(),
             uncollected: std::sync::atomic::AtomicUsize::new(0),
-            direct_sink: std::sync::Mutex::new(None),
-            codec,
-            logged_sps: std::sync::atomic::AtomicBool::new(false),
-            want_idr: std::sync::atomic::AtomicBool::new(false),
-            key_mismatch_streak: std::sync::atomic::AtomicU32::new(0),
         });
         let (tx, rx) = std::sync::mpsc::channel::<DrainMsg>();
         let sh = shared.clone();
@@ -483,17 +471,7 @@ impl DrainWorker {
         Some(Self { shared, rx, handle: Some(handle) })
     }
 
-    fn set_direct_sink(&self, cb: Option<super::OutputCallback>) {
-        *self.shared.direct_sink.lock().unwrap_or_else(|e| e.into_inner()) = cb;
-    }
-
-    fn take_want_idr(&self) -> bool {
-        self.shared.want_idr.swap(false, std::sync::atomic::Ordering::AcqRel)
-    }
-
     fn run(comp: SendCompPtr, shared: std::sync::Arc<DrainShared>, tx: std::sync::mpsc::Sender<DrainMsg>) {
-        crate::winperf::full_speed_this_thread("amf-drain");
-        crate::winperf::mmcss_games_this_thread("amf-drain");
         let mut quick_repeats = 0u32;
         loop {
             {
@@ -543,49 +521,7 @@ impl DrainWorker {
                         shared.uncollected.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
                     drop(popped);
-                    let direct = shared.direct_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(cb) = direct {
-                        if shared.codec == AmfCodec::Hevc
-                            && !shared.logged_sps.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            if let Some(nal) = find_hevc_sps_nal(&bytes) {
-                                if !shared.logged_sps.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                                    if let Some(hex) = extract_hevc_sps_hex(&bytes) {
-                                        log(crate::control::Level::Info, &format!("amf: hevc-sps={hex}"));
-                                    }
-                                    AmfEncoder::log_sps_vui(nal);
-                                }
-                            }
-                        }
-                        let resolved_key = match super::annexb_is_key(shared.codec == AmfCodec::Hevc, &bytes) {
-                            None => key,
-                            Some(real) if real == key => {
-                                shared.key_mismatch_streak.store(0, std::sync::atomic::Ordering::Relaxed);
-                                real
-                            }
-                            Some(true) => true,
-                            Some(false) => {
-                                crate::health::on_key_mismatch();
-                                let streak = shared.key_mismatch_streak.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                if streak <= 3 {
-                                    log(
-                                        crate::control::Level::Warn,
-                                        &format!("amf: IDR was forced but the output has no IDR NAL (streak {streak}); forcing again on the next frame"),
-                                    );
-                                    shared.want_idr.store(true, std::sync::atomic::Ordering::Release);
-                                    false
-                                } else {
-                                    key
-                                }
-                            }
-                        };
-                        let _ = shared.uncollected.fetch_update(
-                            std::sync::atomic::Ordering::AcqRel,
-                            std::sync::atomic::Ordering::Acquire,
-                            |n| Some(n.saturating_sub(1)),
-                        );
-                        cb(super::EncodedUnit { data: bytes, key: resolved_key, submitted, done: vcn_done });
-                    } else if tx.send(DrainMsg::Output { data: bytes, key, submitted, vcn_done }).is_err() {
+                    if tx.send(DrainMsg::Output { data: bytes, key, submitted, vcn_done }).is_err() {
                         break;
                     }
                 }
@@ -1538,7 +1474,7 @@ impl AmfEncoder {
         let pipelined = pipeline_enabled();
         let depth = pipeline_depth();
         let drain = if pipelined && drain_thread_enabled() {
-            match DrainWorker::spawn(encoder.as_ptr(), codec) {
+            match DrainWorker::spawn(encoder.as_ptr()) {
                 Some(w) => Some(w),
                 None => {
                     log(crate::control::Level::Warn, "amf: failed to spawn rv-amf-drain thread; falling back to legacy polling");
@@ -2158,16 +2094,6 @@ impl AmfEncoder {
         self.drain.is_some()
     }
 
-    /// Registers a direct output callback on `rv-amf-drain` (bypasses `video_thread` pickup delay).
-    pub fn set_direct_sink(&mut self, cb: Option<super::OutputCallback>) -> bool {
-        if let Some(d) = &self.drain {
-            d.set_direct_sink(cb);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Frames still queued inside VCN (not yet returned by `QueryOutput`).
     fn vcn_in_flight(&self) -> usize {
         if let Some(d) = &self.drain {
@@ -2197,7 +2123,6 @@ impl AmfEncoder {
         if self.drain.is_some() {
             self.collect_drain_outputs(&mut out, std::time::Duration::ZERO)?;
         }
-        if let Some(d) = &self.drain { if d.take_want_idr() { self.want_idr = true; } }
         let force = force_idr || self.want_idr;
         // Back-pressure: never hold more than `self.depth` frames (bounds latency and keeps the
         // input ring from being overwritten while the VCN still reads it).

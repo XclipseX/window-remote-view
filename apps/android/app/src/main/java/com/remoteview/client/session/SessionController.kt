@@ -73,25 +73,7 @@ class SessionController(
         activity, sink, settings.touchMode,
         onLocalMove = { dx, dy -> onLocalCursorDelta(dx, dy) },
     ) { s, fx, fy -> view?.applyZoom(s, fx, fy) }
-    private val directTouchMapper = DirectTouchMapper(sink)
-    private val _touchMode = MutableStateFlow(settings.touchMode)
-    /** Chế độ cảm ứng hiện tại (chuyển nóng ngay trong phiên, không cần ngắt kết nối). */
-    val touchMode: StateFlow<TouchMode> = _touchMode
-    private val activeDirectTouch: DirectTouchMapper?
-        get() = if (_touchMode.value == TouchMode.DIRECT) directTouchMapper else null
-
-    fun setTouchMode(mode: TouchMode) {
-        if (_touchMode.value == mode) return
-        _touchMode.value = mode
-        touch.mode = mode
-        view?.setDirectTouch(activeDirectTouch)
-    }
-
-    fun toggleTouchMode(): TouchMode {
-        val next = if (_touchMode.value == TouchMode.DIRECT) TouchMode.TRACKPAD else TouchMode.DIRECT
-        setTouchMode(next)
-        return next
-    }
+    private val directTouch = if (settings.touchMode == TouchMode.DIRECT) DirectTouchMapper(sink) else null
     private val baseFps: Int = run {
         val maxHz = DisplayCaps.nativeDisplay(activity).refreshHz
         if (maxHz > 0) minOf(settings.fps, maxHz) else settings.fps
@@ -460,7 +442,7 @@ class SessionController(
 
     fun bindView(v: RemoteSurfaceView) {
         view = v
-        v.bind(touch, stylus, keyboard, activeDirectTouch)
+        v.bind(touch, stylus, keyboard, directTouch)
         capture = PointerCaptureController(v, sink) { dx, dy -> onLocalCursorDelta(dx, dy) }.also { it.enable() }
     }
 

@@ -291,26 +291,6 @@ fun SessionScreen(
                         )
                     }
                 }
-                val curTouchMode by controller.touchMode.collectAsState()
-                Text(
-                    if (curTouchMode == com.remoteview.client.input.TouchMode.TRACKPAD)
-                        "Cảm ứng: Trackpad (chạm để đổi sang Chạm trực tiếp)"
-                    else
-                        "Cảm ứng: Chạm trực tiếp (chạm để đổi sang Trackpad)",
-                    color = Color(0xFFFFE082),
-                    fontSize = 13.sp,
-                    modifier = Modifier
-                        .padding(top = 6.dp)
-                        .clickable {
-                            val next = controller.toggleTouchMode()
-                            Toast.makeText(
-                                ctx,
-                                if (next == com.remoteview.client.input.TouchMode.TRACKPAD) "Chế độ Trackpad (chuột)" else "Chế độ Chạm trực tiếp 1:1",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                        .padding(vertical = 6.dp),
-                )
                 Text(
                     stringResource(R.string.session_fps_hud_toggle),
                     color = Color(0xFF9CFF9C),
@@ -383,19 +363,9 @@ fun SessionScreen(
             }
         }
         if (showModifierBar) {
-            val barTouchMode by controller.touchMode.collectAsState()
             ModifierBar(
                 keyboard = controller.keyboard,
                 modifier = Modifier.align(Alignment.TopCenter),
-                isTrackpad = barTouchMode == com.remoteview.client.input.TouchMode.TRACKPAD,
-                onToggleTouchMode = {
-                    val next = controller.toggleTouchMode()
-                    Toast.makeText(
-                        ctx,
-                        if (next == com.remoteview.client.input.TouchMode.TRACKPAD) "Chế độ Trackpad (chuột)" else "Chế độ Chạm trực tiếp 1:1",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                },
             )
         }
         val oskOpen by controller.oskOpen.collectAsState()

@@ -337,16 +337,7 @@ impl<I: DatagramIo> HostSession<I> {
         data: &[u8],
         keyframe: bool,
     ) -> Result<usize> {
-        // Lossy links (Wi-Fi/LAN, where `loss_floor > 0`): give keyframes extra FEC headroom (>= 8%).
-        // Burst pacing is NOT done here: the LAN client's datagrams already go through
-        // `engine/lanpace.rs::PacedSender` (token bucket on its own thread); sleeping on the session
-        // thread would add >= 1 ms per sleep on Windows to every large frame. USB is untouched.
-        let lossy_link = self.loss_floor > 0.0;
-        let loss = if keyframe && lossy_link {
-            self.loss.max(self.loss_floor).max(0.08)
-        } else {
-            self.loss.max(self.loss_floor)
-        };
+        let loss = self.loss.max(self.loss_floor);
         let codec = self.codec;
         // Prefix the real length: VideoPacket has no frame_len field, and
         // shards are zero-padded to equal size.

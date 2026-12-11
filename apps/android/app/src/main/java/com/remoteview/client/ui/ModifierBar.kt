@@ -33,8 +33,6 @@ import androidx.compose.ui.unit.IntOffset
 fun ModifierBar(
     keyboard: KeyboardBridge,
     modifier: Modifier = Modifier,
-    isTrackpad: Boolean = false,
-    onToggleTouchMode: (() -> Unit)? = null,
 ) {
     var dx by remember { mutableFloatStateOf(0f) }
     var dy by remember { mutableFloatStateOf(0f) }
@@ -65,9 +63,6 @@ fun ModifierBar(
             Key(stringResource(R.string.mod_ctrl_alt_del)) { keyboard.sendSecureAttention() }
             Key(stringResource(R.string.mod_esc)) { keyboard.tap(ScanCodeMap.ESC) }
             Key(stringResource(R.string.mod_prtsc)) { keyboard.tap(ScanCodeMap.PRTSC) }
-            if (onToggleTouchMode != null) {
-                Key(if (isTrackpad) "Chuột" else "Chạm", onClick = onToggleTouchMode)
-            }
         }
     }
 }

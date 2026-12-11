@@ -126,18 +126,6 @@ mod imp {
         }
     }
 
-    /// Registers a latency-critical video/capture/drain thread with MMCSS as "Games" so Windows
-    /// schedules it ahead of background tasks and cuts p99 capture/submit/drain tail latency.
-    pub fn mmcss_games_this_thread(name: &str) {
-        use windows::core::w;
-        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-        let mut idx = 0u32;
-        match unsafe { AvSetMmThreadCharacteristicsW(w!("Games"), &mut idx) } {
-            Ok(_) => crate::logfile::write_line("debug", &format!("{name}: thread registered with MMCSS (Games)")),
-            Err(e) => crate::logfile::write_line("debug", &format!("{name}: MMCSS(Games) registration failed: {e}")),
-        }
-    }
-
     /// Lowers the GPU scheduling priority of `device` when `game_priority` is on.
     pub fn apply_gpu_priority(device: &ID3D11Device, what: &str) {
         if !game_priority() {
@@ -205,8 +193,6 @@ pub fn eco_qos_this_thread(_name: &str) {}
 pub fn full_speed_this_thread(_name: &str) {}
 #[cfg(not(windows))]
 pub fn mmcss_audio_this_thread() {}
-#[cfg(not(windows))]
-pub fn mmcss_games_this_thread(_name: &str) {}
 #[cfg(not(windows))]
 pub fn foreground_is_fullscreen() -> bool {
     false

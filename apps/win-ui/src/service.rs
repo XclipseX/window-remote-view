@@ -960,40 +960,10 @@ mod imp {
 
             // Supervise running worker until it exits, session ID changes, wake/reconfig happens, or STOP.
             let mut intentional_stop = false;
-            let mut prev_tick_ms = mono_ms();
-            // Clear any duplicate PBT_APMRESUME* that arrived during spawn of this worker.
-            let _ = POWER_RESUMED.swap(false, Ordering::SeqCst);
             while !STOP.load(Ordering::SeqCst) && worker.running() {
-                let now_ms = mono_ms();
-                let tick_gap_ms = now_ms.saturating_sub(prev_tick_ms);
-                prev_tick_ms = now_ms;
-                // Windows advances monotonic timers across OS sleep; a >5 s jump in a 200 ms loop
-                // means the PC just woke from sleep — reset watchdog activity instead of false hang-kill.
-                let woke_by_jump = tick_gap_ms > 5_000;
-                if woke_by_jump {
-                    last_activity_ms.store(now_ms, Ordering::Relaxed);
-                    log(
-                        "info",
-                        &format!(
-                            "watchdog: detected {}s clock jump (sleep/wake); resetting watchdog timer",
-                            tick_gap_ms / 1000
-                        ),
-                    );
-                }
                 let cur_session = unsafe { WTSGetActiveConsoleSessionId() };
                 let session_moved = cur_session != 0xFFFF_FFFF && cur_session != 0 && cur_session != session;
-                // Debounce Windows' back-to-back PBT_APMRESUMEAUTOMATIC + PBT_APMRESUMESUSPEND pair:
-                // if this worker was just spawned (< 3 s ago), absorb the duplicate resume event.
-                let raw_power_woke = POWER_RESUMED.swap(false, Ordering::SeqCst);
-                let power_woke = if (raw_power_woke || woke_by_jump) && started.elapsed() >= Duration::from_secs(3) {
-                    true
-                } else {
-                    if raw_power_woke {
-                        log("info", "service: ignoring duplicate power-resume event within 3 s debounce window");
-                        last_activity_ms.store(now_ms, Ordering::Relaxed);
-                    }
-                    false
-                };
+                let power_woke = POWER_RESUMED.swap(false, Ordering::SeqCst);
                 let _ = SESSION_CHANGED.swap(false, Ordering::SeqCst);
                 let (want_stop, reason) = {
                     let g = daemon.lock().unwrap_or_else(|e| e.into_inner());
@@ -1017,7 +987,7 @@ mod imp {
                     break;
                 }
                 let idle_for = Duration::from_millis(
-                    now_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed)),
+                    mono_ms().saturating_sub(last_activity_ms.load(Ordering::Relaxed)),
                 );
                 if super::worker_hung(idle_for, super::WORKER_HANG_TIMEOUT) {
                     log(
