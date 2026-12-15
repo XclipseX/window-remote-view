@@ -188,6 +188,7 @@ pub struct GpuFrame {
     /// `Some(w, h)`: `texture` is NV12 at the encode size (aligned allocation, crop to w x h).
     pub nv12: Option<(u32, u32)>,
     pub device_id: u64,
+    pub(crate) frame_seq: u64,
     /// Keeps this texture's ring slot reserved while the frame (or a clone of the lease) lives.
     pub(crate) lease: Option<crate::gpu_sync::Lease>,
     device: ID3D11Device,
@@ -208,6 +209,7 @@ pub(crate) fn synthetic_frame(device: &ID3D11Device, ctx: &ID3D11DeviceContext, 
             texture,
             nv12: None,
             device_id: u64::MAX - 1,
+            frame_seq: 0,
             lease: None,
             device: device.clone(),
             ctx: ctx.clone(),
@@ -238,7 +240,10 @@ impl GpuFrame {
                 let t = t.ok_or_else(|| HostError::Os("CreateTexture2D returned null".into()))?;
                 *cache = Some((desc.Width, desc.Height, desc.Format, t));
             }
-            let staging = cache.as_ref().map(|c| c.3.clone()).expect("staging texture");
+            let Some((_, _, _, ref staging_tex)) = *cache else {
+                return Err(HostError::Os("staging texture missing".into()));
+            };
+            let staging = staging_tex.clone();
             self.ctx.CopyResource(&staging, &self.texture);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
@@ -284,6 +289,7 @@ pub struct DesktopDuplicator {
     path_logged: u8,
     /// QPC ticks of the previous delivered frame's `LastPresentTime` (benchmark: DWM present cadence).
     last_present_qpc: i64,
+    next_frame_seq: u64,
 }
 
 /// VideoProcessor converter from the duplication surface to NV12 (see [`DesktopDuplicator::acquire`]).
@@ -405,6 +411,7 @@ impl DesktopDuplicator {
                 nv12_disabled: false,
                 path_logged: 0,
                 last_present_qpc: 0,
+                next_frame_seq: 1,
             })
         }
     }
@@ -439,7 +446,7 @@ impl DesktopDuplicator {
         let stale = self.nv12.as_ref().is_none_or(|c| c.in_size != in_size || c.out_size != out_size);
         if stale {
             self.nv12 = None;
-            let ring = D3dNv12Ring::new(&self.device, in_size, out_size, 60)?;
+            let ring = D3dNv12Ring::new(&self.device, in_size, out_size, self.refresh_hz.max(60))?;
             self.nv12 = Some(Nv12Conv { ring, in_size, out_size });
         }
         match self.nv12.as_mut() {
@@ -564,6 +571,8 @@ impl DesktopDuplicator {
                                     ),
                                 );
                             }
+                            let seq = self.next_frame_seq;
+                            self.next_frame_seq = self.next_frame_seq.wrapping_add(1).max(1);
                             return Ok(Some(CapturedFrame {
                                 width: desc.Width,
                                 height: desc.Height,
@@ -573,6 +582,7 @@ impl DesktopDuplicator {
                                     texture: nv,
                                     nv12: Some(out),
                                     device_id: self.device_id,
+                                    frame_seq: seq,
                                     lease: Some(lease),
                                     device: self.device.clone(),
                                     ctx: self.ctx.clone(),
@@ -606,7 +616,9 @@ impl DesktopDuplicator {
                 self.device.CreateTexture2D(&d, None, Some(&mut t))?;
                 self.copies[slot] = t;
             }
-            let copy = self.copies[slot].clone().expect("copy texture");
+            let copy = self.copies[slot]
+                .clone()
+                .ok_or_else(|| HostError::Os("copy texture creation returned null".into()))?;
             self.ctx.CopyResource(&copy, &tex);
             drop(tex);
             // Finish the copy on the GPU before DWM gets the duplication surface back.
@@ -621,6 +633,8 @@ impl DesktopDuplicator {
                     "capture: path = BGRA copy of the duplication surface (encoder converts)",
                 );
             }
+            let seq = self.next_frame_seq;
+            self.next_frame_seq = self.next_frame_seq.wrapping_add(1).max(1);
             Ok(Some(CapturedFrame {
                 width: desc.Width,
                 height: desc.Height,
@@ -630,6 +644,7 @@ impl DesktopDuplicator {
                     texture: copy,
                     nv12: None,
                     device_id: self.device_id,
+                    frame_seq: seq,
                     lease: Some(lease),
                     device: self.device.clone(),
                     ctx: self.ctx.clone(),

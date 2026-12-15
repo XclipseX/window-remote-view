@@ -194,6 +194,15 @@ impl CapturedFrame {
             FrameData::Gpu(g) => Some(g.device_id),
         }
     }
+
+    /// Monotonic capture sequence number for this GPU frame (`None` for CPU/synthetic frames).
+    pub(crate) fn frame_seq(&self) -> Option<u64> {
+        match &self.data {
+            FrameData::Cpu(_) => None,
+            #[cfg(windows)]
+            FrameData::Gpu(g) => (g.frame_seq != 0).then_some(g.frame_seq),
+        }
+    }
 }
 
 /// Index of the output to capture: the one named `prefer` if still attached,

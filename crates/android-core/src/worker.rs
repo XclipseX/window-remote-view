@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,10 @@ use rv_crypto::Keypair;
 use rv_proto::ControlMessage;
 use rv_session::{ClientSession, DatagramIo, USB_HOST_ID};
 
-use crate::glue::{deliver, log_chunks, state, translate_event, EventSink, HelloConfig, InputTranslator, UiInput};
+use crate::glue::{deliver_client_event, log_chunks, state, EventSink, HelloConfig, InputTranslator, UiInput};
+
+const RX_POOL_MAX_BUFS: usize = 128;
+const RX_POOL_MAX_BUF_CAP: usize = 65_536;
 
 pub enum Command {
     Datagram(Vec<u8>),
@@ -62,6 +65,7 @@ pub struct WorkerHandle {
     tx: Sender<Command>,
     decode_us: Arc<AtomicU32>,
     health: Arc<rv_session::VideoHealth>,
+    rx_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -75,10 +79,28 @@ impl WorkerHandle {
         self.tx.clone()
     }
 
+    /// Borrow a recycled datagram buffer sized to `len` (zero heap allocation once warmed).
+    pub fn take_datagram_buf(&self, len: usize) -> Vec<u8> {
+        take_pooled_buf(&self.rx_pool, len)
+    }
+
+    /// Clone the shared datagram buffer pool handle (for reader threads / JNI push).
+    pub fn rx_pool(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        Arc::clone(&self.rx_pool)
+    }
+
     /// Lock-free update of the latest video decode duration in microseconds,
     /// reported to the host in periodic `FeedbackStats`.
     pub fn report_decode_us(&self, decode_us: u32) {
         self.decode_us.store(decode_us, Ordering::Relaxed);
+    }
+
+    pub fn decode_us_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.decode_us)
+    }
+
+    pub fn health_handle(&self) -> Arc<rv_session::VideoHealth> {
+        Arc::clone(&self.health)
     }
 
     /// Video-stream health counters as `"<frames> <keyframes> <gaps> <missing> <late> <corrupt> <evicted>
@@ -92,6 +114,27 @@ impl WorkerHandle {
         let _ = self.tx.send(Command::Shutdown);
         if let Some(j) = self.join.take() {
             let _ = j.join();
+        }
+    }
+}
+
+pub(crate) fn take_pooled_buf(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
+    let mut buf = pool
+        .lock()
+        .ok()
+        .and_then(|mut p| p.pop())
+        .unwrap_or_else(|| Vec::with_capacity(len.max(2048)));
+    buf.resize(len, 0);
+    buf
+}
+
+fn recycle_pooled_buf(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
+    if buf.capacity() <= RX_POOL_MAX_BUF_CAP {
+        if let Ok(mut p) = pool.lock() {
+            if p.len() < RX_POOL_MAX_BUFS {
+                buf.clear();
+                p.push(buf);
+            }
         }
     }
 }
@@ -146,16 +189,18 @@ where
     let (tx, rx) = mpsc::channel();
     let decode_us = Arc::new(AtomicU32::new(0));
     let decode_us_worker = Arc::clone(&decode_us);
+    let rx_pool = Arc::new(Mutex::new(Vec::with_capacity(32)));
+    let rx_pool_worker = Arc::clone(&rx_pool);
     let join = std::thread::Builder::new()
         .name("rv-session".into())
         .spawn(move || {
             crate::glue::tune_current_thread(crate::glue::ThreadRole::Session);
-            run(client, &mut sink, &cfg, rx, decode_us_worker, reliable);
+            run(client, &mut sink, &cfg, rx, decode_us_worker, rx_pool_worker, reliable);
             crate::glue::forget_current_thread(crate::glue::ThreadRole::Session);
             sink.state(state::CLOSED, None);
         })
         .map_err(|e| e.to_string())?;
-    Ok(WorkerHandle { tx, decode_us, health, join: Some(join) })
+    Ok(WorkerHandle { tx, decode_us, health, rx_pool, join: Some(join) })
 }
 
 struct LoopState {
@@ -173,6 +218,10 @@ struct LoopState {
     /// Sum of the "something went wrong" video counters at the last `video-health` log line.
     health_logged: u64,
     last_health_log: Instant,
+    /// Second-line JNI boundary epoch gate: drops non-key P-frames after connect or StreamConfig change.
+    video_gate_cfg: Option<(u8, u16, u16)>,
+    video_gate_await_key: bool,
+    rx_pool: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 /// Process a single command; returns `true` when the worker should shut down.
@@ -193,6 +242,7 @@ fn handle_cmd<I: DatagramIo>(
             } else if was_established && client.is_established() && !is_hs {
                 st.heard_since_established = true;
             }
+            recycle_pooled_buf(&st.rx_pool, d);
         }
         Command::Input(i) => {
             for ev in st.translator.translate(i) {
@@ -271,6 +321,7 @@ fn run<I: DatagramIo, S: EventSink>(
     cfg: &HelloConfig,
     rx: Receiver<Command>,
     decode_us: Arc<AtomicU32>,
+    rx_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     reliable: bool,
 ) {
     sink.state(state::CONNECTING, None);
@@ -299,6 +350,9 @@ fn run<I: DatagramIo, S: EventSink>(
         idr_logged: 0,
         health_logged: 0,
         last_health_log: Instant::now(),
+        video_gate_cfg: None,
+        video_gate_await_key: true,
+        rx_pool,
     };
 
     loop {
@@ -355,6 +409,8 @@ fn run<I: DatagramIo, S: EventSink>(
             match &ev {
                 rv_session::ClientEvent::Established { .. } => {
                     established_at = Some(Instant::now());
+                    st.video_gate_cfg = None;
+                    st.video_gate_await_key = true;
                     if let Err(e) = client.send_control(cfg.hello_message()) {
                         log::warn!("hello failed: {e}");
                     }
@@ -368,6 +424,8 @@ fn run<I: DatagramIo, S: EventSink>(
                     // Host vanished/restarted: go back to handshaking (retried by the tick below).
                     established_at = None;
                     st.heard_since_established = false;
+                    st.video_gate_cfg = None;
+                    st.video_gate_await_key = true;
                     st.upload.clear();
                     failed = false;
                     last_start = Instant::now();
@@ -377,16 +435,43 @@ fn run<I: DatagramIo, S: EventSink>(
                     attempt = 0;
                     let _ = client.start();
                 }
-                rv_session::ClientEvent::Frame(_)
-                | rv_session::ClientEvent::Audio(_)
-                | rv_session::ClientEvent::Control(_) => {
+                rv_session::ClientEvent::Frame(f) => {
+                    if established_at.is_some() {
+                        st.heard_since_established = true;
+                    }
+                    if st.video_gate_await_key && !f.keyframe {
+                        // Belt-and-suspenders JNI gate: never forward non-key P-frames across JNI
+                        // until an `is_key` frame arrives after connect / VideoConfig epoch change.
+                        if let rv_session::ClientEvent::Frame(dropped) = ev {
+                            client.recycle_frame_buf(dropped.data);
+                        }
+                        client.ensure_idr_requested(Instant::now());
+                        continue;
+                    }
+                    if f.keyframe {
+                        st.video_gate_await_key = false;
+                    }
+                }
+                rv_session::ClientEvent::Audio(_) => {
                     if established_at.is_some() {
                         st.heard_since_established = true;
                     }
                 }
+                rv_session::ClientEvent::Control(ctrl) => {
+                    if established_at.is_some() {
+                        st.heard_since_established = true;
+                    }
+                    if let ControlMessage::StreamConfig { codec, width, height, .. } = ctrl {
+                        let key = (*codec, *width, *height);
+                        if st.video_gate_cfg != Some(key) {
+                            st.video_gate_cfg = Some(key);
+                            st.video_gate_await_key = true;
+                        }
+                    }
+                }
             }
-            for o in translate_event(ev) {
-                deliver(sink, &o);
+            if let Some(frame_buf) = deliver_client_event(sink, ev) {
+                client.recycle_frame_buf(frame_buf);
             }
         }
 
@@ -878,4 +963,112 @@ mod tests {
             t0.elapsed()
         );
     }
+
+    #[test]
+    fn worker_enforces_video_config_epoch_gating_and_recycles_buffers() {
+        let (to_host, to_client) = (queue(), queue());
+        let mut host = HostSession::new(
+            MemIo::new(to_client.clone(), 0.0, 1),
+            Keypair::generate().unwrap(),
+            "654321",
+            USB_HOST_ID,
+        )
+        .unwrap();
+        let rec = Rec::default();
+        let mut w = spawn(MemIo::new(to_host.clone(), 0.0, 2), rec.clone(), cfg("654321")).unwrap();
+
+        let idr_frame = vec![0xAA; 3000];
+        let p_frame = vec![0xBB; 2000];
+        let idr2_frame = vec![0xCC; 3500];
+        let mut stage = 0u8;
+        let mut got_idr_req = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        while Instant::now() < deadline && stage < 3 {
+            for d in drain(&to_host) {
+                let _ = host.handle_datagram(&d);
+            }
+            while let Some(ev) = host.poll_event() {
+                match ev {
+                    HostEvent::Established { .. } => {
+                        host.set_codec(rv_proto::codec_flags::CODEC_H265);
+                        host.send_control(ControlMessage::StreamConfig {
+                            codec: rv_proto::codec_flags::CODEC_H265,
+                            width: 2800,
+                            height: 1752,
+                            fps: 120,
+                            bitrate_kbps: 80_000,
+                        })
+                        .unwrap();
+                        host.send_video_frame(0, 100, &idr_frame, true).unwrap();
+                        stage = 1;
+                    }
+                    HostEvent::Control(ControlMessage::RequestIdr) if stage == 2 => {
+                        got_idr_req = true;
+                        host.send_video_frame(1, 300, &idr2_frame, true).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            for d in drain(&to_client) {
+                let mut pooled = w.take_datagram_buf(d.len());
+                pooled.copy_from_slice(&d);
+                w.send(Command::Datagram(pooled));
+            }
+            if stage == 1 {
+                let v_count = rec
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(e, Outgoing::Video { .. }))
+                    .count();
+                if v_count == 1 {
+                    // Change StreamConfig -> send a non-key P-frame first -> must be gated & trigger RequestIdr.
+                    host.set_codec(rv_proto::codec_flags::CODEC_H264);
+                    host.send_control(ControlMessage::StreamConfig {
+                        codec: rv_proto::codec_flags::CODEC_H264,
+                        width: 1280,
+                        height: 800,
+                        fps: 60,
+                        bitrate_kbps: 20_000,
+                    })
+                    .unwrap();
+                    host.send_video_frame(0, 200, &p_frame, false).unwrap();
+                    stage = 2;
+                }
+            } else if stage == 2 && got_idr_req {
+                let v_count = rec
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(e, Outgoing::Video { .. }))
+                    .count();
+                if v_count == 2 {
+                    stage = 3;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(stage, 3, "failed to complete epoch gating cycle (got_idr_req={got_idr_req})");
+        assert!(!w.rx_pool().lock().unwrap().is_empty(), "expected rx_pool to hold recycled datagram buffers");
+        w.shutdown();
+
+        let videos: Vec<(Vec<u8>, i64, i32)> = rec
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Outgoing::Video { data, pts_us, flags } => Some((data.clone(), *pts_us, *flags)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(videos.len(), 2, "P-frame before IDR must be gated out");
+        assert_eq!(videos[0], (idr_frame, 100, 1));
+        assert_eq!(videos[1], (idr2_frame, 300, 1));
+    }
 }
+

@@ -16,7 +16,7 @@ pub const MAX_DATAGRAM: usize = u16::MAX as usize;
 /// so they can run from separate tasks (share via `Arc`).
 pub struct TcpDatagramTunnel {
     rd: Mutex<OwnedReadHalf>,
-    wr: Mutex<OwnedWriteHalf>,
+    wr: Mutex<(OwnedWriteHalf, Vec<u8>)>,
     peer: SocketAddr,
 }
 
@@ -29,7 +29,7 @@ impl TcpDatagramTunnel {
         s.set_nodelay(true)?; // latency over throughput
         let peer = s.peer_addr()?;
         let (rd, wr) = s.into_split();
-        Ok(Self { rd: Mutex::new(rd), wr: Mutex::new(wr), peer })
+        Ok(Self { rd: Mutex::new(rd), wr: Mutex::new((wr, Vec::with_capacity(2048))), peer })
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
@@ -41,10 +41,13 @@ impl TcpDatagramTunnel {
         if data.len() > MAX_DATAGRAM {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "datagram larger than 65535 bytes"));
         }
-        let mut frame = Vec::with_capacity(2 + data.len());
+        let mut g = self.wr.lock().await;
+        let (wr, frame) = &mut *g;
+        frame.clear();
+        frame.reserve(2 + data.len());
         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
         frame.extend_from_slice(data);
-        self.wr.lock().await.write_all(&frame).await
+        wr.write_all(frame).await
     }
 
     /// Receive the next datagram; `UnexpectedEof` when the peer closed.

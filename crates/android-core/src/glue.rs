@@ -56,12 +56,26 @@ pub fn thread_ids() -> [i32; 2] {
     [SESSION_TID.load(Relaxed), UDP_RECV_TID.load(Relaxed)]
 }
 
-/// Clear the published TID of `role` (thread exiting).
+/// Clear the published TID of `role` only if it still matches the exiting thread
+/// (prevents a torn-down session from clobbering a newly spawned session's TID).
 pub fn forget_current_thread(role: ThreadRole) {
-    use std::sync::atomic::Ordering::Relaxed;
-    match role {
-        ThreadRole::Session => SESSION_TID.store(0, Relaxed),
-        ThreadRole::UdpRecv => UDP_RECV_TID.store(0, Relaxed),
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        extern "C" {
+            fn gettid() -> i32;
+        }
+        // SAFETY: plain libc call on the current thread.
+        let tid = unsafe { gettid() };
+        let slot = match role {
+            ThreadRole::Session => &SESSION_TID,
+            ThreadRole::UdpRecv => &UDP_RECV_TID,
+        };
+        let _ = slot.compare_exchange(tid, 0, Relaxed, Relaxed);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = role;
     }
 }
 
@@ -365,6 +379,75 @@ pub fn deliver(sink: &mut dyn EventSink, o: &Outgoing) {
         Outgoing::State { state, message } => sink.state(*state, message.as_deref()),
         Outgoing::CursorShape { w, h, hot_x, hot_y, rgba } => sink.cursor_shape(*w, *h, *hot_x, *hot_y, rgba),
         Outgoing::CursorPos { x, y, visible } => sink.cursor_pos(*x, *y, *visible),
+    }
+}
+
+/// Deliver a [`ClientEvent`] directly to `sink` without allocating a `Vec<Outgoing>`.
+/// Returns `Some(frame_data)` for [`ClientEvent::Frame`] so the caller can recycle the
+/// frame buffer back into the reassembler pool.
+pub fn deliver_client_event(sink: &mut dyn EventSink, ev: ClientEvent) -> Option<Vec<u8>> {
+    match ev {
+        ClientEvent::Established { .. } => {
+            sink.state(state::ESTABLISHED, None);
+            None
+        }
+        ClientEvent::Frame(f) => {
+            let mut flags = 0;
+            if f.keyframe {
+                flags |= FLAG_KEYFRAME;
+            }
+            debug_assert!(matches!(
+                f.codec,
+                codec_flags::CODEC_H264 | codec_flags::CODEC_H265 | codec_flags::CODEC_AV1
+            ) || f.codec == 0);
+            sink.video(&f.data, i64::from(f.capture_ts_us), flags);
+            Some(f.data)
+        }
+        ClientEvent::Audio(a) => {
+            sink.audio(&a.payload, i64::from(a.capture_ts_us), AUDIO_CODEC_OPUS);
+            None
+        }
+        ClientEvent::Control(ControlMessage::DisplayConfigChange { w, h, fps }) => {
+            let msg = format!("{w}x{h}@{fps}");
+            sink.state(state::DISPLAY_CONFIG, Some(&msg));
+            None
+        }
+        ClientEvent::Control(ControlMessage::StreamConfig { codec, width, height, fps, bitrate_kbps }) => {
+            let msg = format!("{} {width}x{height}@{fps} {bitrate_kbps}kbps", codec_name(codec));
+            sink.state(state::STREAM_CONFIG, Some(&msg));
+            None
+        }
+        ClientEvent::Control(ControlMessage::CursorShape { w, h, hot_x, hot_y, rgba }) => {
+            sink.cursor_shape(i32::from(w), i32::from(h), i32::from(hot_x), i32::from(hot_y), &rgba);
+            None
+        }
+        ClientEvent::Control(ControlMessage::CursorPos { x, y, visible }) => {
+            sink.cursor_pos(i32::from(x), i32::from(y), visible);
+            None
+        }
+        ClientEvent::Control(ControlMessage::TextInputFocus { active, x, y, w, h, password }) => {
+            let msg = format!("{} {x} {y} {w} {h} {}", u8::from(active), u8::from(password));
+            sink.state(state::TEXT_FOCUS, Some(&msg));
+            None
+        }
+        ClientEvent::Control(ControlMessage::ExternalKeyboard { present }) => {
+            sink.state(state::EXTERNAL_KEYBOARD, Some(if present { "1" } else { "0" }));
+            None
+        }
+        ClientEvent::Control(ControlMessage::RequestLog) => {
+            sink.state(state::LOG_REQUEST, None);
+            None
+        }
+        ClientEvent::Control(ControlMessage::BenchCommand { action, phase, secs }) => {
+            let msg = format!("{action} {phase} {secs}");
+            sink.state(state::BENCH, Some(&msg));
+            None
+        }
+        ClientEvent::Control(_) => None,
+        ClientEvent::Disconnected => {
+            sink.state(state::DISCONNECTED, None);
+            None
+        }
     }
 }
 

@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JStaticMethodID, JString, JValue};
@@ -18,7 +19,7 @@ use rv_proto::ControlMessage;
 use rv_session::DatagramIo;
 
 use crate::glue::{kbps_to_quality, state, EventSink, HelloConfig, UiInput};
-use crate::lan::{self, DiscoveryHandle, UdpRecvGuard};
+use crate::lan::{self, DiscoveryHandle, UdpRecvGuard, UdpStats};
 use crate::worker::{self, Command, WorkerHandle};
 
 const BRIDGE_CLASS: &str = "com/remoteview/client/NativeBridge";
@@ -149,11 +150,25 @@ impl JavaCache {
 }
 
 /// `DatagramIo` that hands outgoing datagrams to `NativeBridge.onSendDatagramFromNative`.
-pub struct JniIo(&'static JavaCache);
+pub struct JniIo {
+    cache: &'static JavaCache,
+    session_id: i64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl JniIo {
+    fn is_active(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && ACTIVE_SESSION_ID.load(Ordering::Acquire) == self.session_id
+    }
+}
 
 impl DatagramIo for JniIo {
     fn send(&mut self, buf: &[u8]) {
-        let c = self.0;
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         c.call("send", |env, cls| {
             let arr = env.byte_array_from_slice(buf)?;
             JavaCache::void(env, cls, c.on_send, &[JValue::Object(&arr).as_jni()])
@@ -162,11 +177,38 @@ impl DatagramIo for JniIo {
 }
 
 /// `EventSink` that calls the other `*FromNative` callbacks.
-pub struct JniSink(&'static JavaCache);
+pub struct JniSink {
+    cache: &'static JavaCache,
+    session_id: i64,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl JniSink {
+    fn stateless(cache: &'static JavaCache) -> Self {
+        Self { cache, session_id: 0, cancelled: None }
+    }
+
+    fn for_session(cache: &'static JavaCache, session_id: i64, cancelled: Arc<AtomicBool>) -> Self {
+        Self { cache, session_id, cancelled: Some(cancelled) }
+    }
+
+    fn is_active(&self) -> bool {
+        match &self.cancelled {
+            None => true,
+            Some(c) => {
+                !c.load(Ordering::Acquire)
+                    && ACTIVE_SESSION_ID.load(Ordering::Acquire) == self.session_id
+            }
+        }
+    }
+}
 
 impl EventSink for JniSink {
     fn video(&mut self, data: &[u8], pts_us: i64, flags: i32) {
-        let c = self.0;
+        if data.is_empty() || !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         c.call("video", |env, cls| {
             // Zero-copy: wrap the Rust frame in a (read-only by contract) direct ByteBuffer for the
             // duration of the callback. Kotlin copies straight into the MediaCodec input buffer (or a
@@ -184,7 +226,10 @@ impl EventSink for JniSink {
     }
 
     fn audio(&mut self, data: &[u8], pts_us: i64, codec: i32) {
-        let c = self.0;
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         c.call("audio", |env, cls| {
             let arr = env.byte_array_from_slice(data)?;
             JavaCache::void(
@@ -197,7 +242,10 @@ impl EventSink for JniSink {
     }
 
     fn state(&mut self, st: i32, message: Option<&str>) {
-        let c = self.0;
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         c.call("state", |env, cls| {
             let msg: JObject = match message {
                 Some(m) => env.new_string(m)?.into(),
@@ -208,7 +256,10 @@ impl EventSink for JniSink {
     }
 
     fn cursor_shape(&mut self, w: i32, h: i32, hot_x: i32, hot_y: i32, rgba: &[u8]) {
-        let c = self.0;
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         let Some(id) = c.on_cursor_shape else { return };
         c.call("cursor_shape", |env, cls| {
             let arr = env.byte_array_from_slice(rgba)?;
@@ -228,7 +279,10 @@ impl EventSink for JniSink {
     }
 
     fn cursor_pos(&mut self, x: i32, y: i32, visible: bool) {
-        let c = self.0;
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         let Some(id) = c.on_cursor_pos else { return };
         c.call("cursor_pos", |env, cls| {
             JavaCache::void(
@@ -241,7 +295,10 @@ impl EventSink for JniSink {
     }
 
     fn stats(&mut self, rtt_ms: f32, bitrate_kbps: i32, loss_percent: f32) {
-        let c = self.0;
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
         c.call("stats", |env, cls| {
             JavaCache::void(
                 env,
@@ -259,17 +316,47 @@ impl EventSink for JniSink {
 
 // --- session registry: Kotlin holds an opaque id, never a raw pointer ---
 
-struct SessionEntry {
+struct SessionThreads {
     worker: WorkerHandle,
     udp_recv: Option<UdpRecvGuard>,
 }
 
+struct SessionEntry {
+    tx: Sender<Command>,
+    decode_us: Arc<std::sync::atomic::AtomicU32>,
+    health: Arc<rv_session::VideoHealth>,
+    rx_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    udp_stats: Option<Arc<UdpStats>>,
+    cancelled: Arc<AtomicBool>,
+    threads: Mutex<Option<SessionThreads>>,
+}
+
 static SESSIONS: Mutex<Option<HashMap<i64, Arc<SessionEntry>>>> = Mutex::new(None);
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+static ACTIVE_SESSION_ID: AtomicI64 = AtomicI64::new(0);
 static DISCOVERY: Mutex<Option<DiscoveryHandle>> = Mutex::new(None);
 
-fn register_session(entry: SessionEntry) -> jlong {
+fn alloc_session_token() -> (i64, Arc<AtomicBool>, i64) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let prev = ACTIVE_SESSION_ID.swap(id, Ordering::AcqRel);
+    (id, Arc::new(AtomicBool::new(false)), prev)
+}
+
+fn register_session(
+    id: i64,
+    cancelled: Arc<AtomicBool>,
+    worker: WorkerHandle,
+    udp_recv: Option<UdpRecvGuard>,
+) -> jlong {
+    let entry = SessionEntry {
+        tx: worker.sender(),
+        decode_us: worker.decode_us_handle(),
+        health: worker.health_handle(),
+        rx_pool: worker.rx_pool(),
+        udp_stats: udp_recv.as_ref().map(|g| Arc::clone(g.stats())),
+        cancelled,
+        threads: Mutex::new(Some(SessionThreads { worker, udp_recv })),
+    };
     if let Ok(mut g) = SESSIONS.lock() {
         g.get_or_insert_with(HashMap::new).insert(id, Arc::new(entry));
         return id;
@@ -283,7 +370,7 @@ fn lookup(handle: jlong) -> Option<Arc<SessionEntry>> {
 
 fn send_cmd(handle: jlong, c: Command) {
     if let Some(s) = lookup(handle) {
-        s.worker.send(c);
+        let _ = s.tx.send(c);
     }
 }
 
@@ -311,7 +398,7 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeConnect<'l>
         Err(e) => {
             let msg = format!("invalid target string: {e}");
             log::warn!("nativeConnect: {msg}");
-            JniSink(cache).state(state::FAILED, Some(&msg));
+            JniSink::stateless(cache).state(state::FAILED, Some(&msg));
             return 0;
         }
     };
@@ -320,17 +407,19 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeConnect<'l>
         Err(e) => {
             let msg = format!("invalid config json: {e}");
             log::warn!("nativeConnect: {msg}");
-            JniSink(cache).state(state::FAILED, Some(&msg));
+            JniSink::stateless(cache).state(state::FAILED, Some(&msg));
             return 0;
         }
     };
+    let (id, cancelled, prev_active) = alloc_session_token();
     let result = HelloConfig::parse(&json)
-        .and_then(|cfg| lan::spawn_udp_session(&target_str, cfg, JniSink(cache)));
+        .and_then(|cfg| lan::spawn_udp_session(&target_str, cfg, JniSink::for_session(cache, id, Arc::clone(&cancelled))));
     match result {
-        Ok((worker, udp_recv)) => register_session(SessionEntry { worker, udp_recv: Some(udp_recv) }),
+        Ok((worker, udp_recv)) => register_session(id, cancelled, worker, Some(udp_recv)),
         Err(e) => {
+            let _ = ACTIVE_SESSION_ID.compare_exchange(id, prev_active, Ordering::AcqRel, Ordering::Acquire);
             log::warn!("nativeConnect: {e}");
-            JniSink(cache).state(state::FAILED, Some(&e));
+            JniSink::stateless(cache).state(state::FAILED, Some(&e));
             0
         }
     }
@@ -349,12 +438,16 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeConnectLink
         Ok(s) => s.into(),
         Err(_) => return 0,
     };
-    let result = HelloConfig::parse(&json).and_then(|cfg| worker::spawn_reliable(JniIo(cache), JniSink(cache), cfg));
+    let (id, cancelled, prev_active) = alloc_session_token();
+    let io = JniIo { cache, session_id: id, cancelled: Arc::clone(&cancelled) };
+    let sink = JniSink::for_session(cache, id, Arc::clone(&cancelled));
+    let result = HelloConfig::parse(&json).and_then(|cfg| worker::spawn_reliable(io, sink, cfg));
     match result {
-        Ok(worker) => register_session(SessionEntry { worker, udp_recv: None }),
+        Ok(worker) => register_session(id, cancelled, worker, None),
         Err(e) => {
+            let _ = ACTIVE_SESSION_ID.compare_exchange(id, prev_active, Ordering::AcqRel, Ordering::Acquire);
             log::warn!("nativeConnectLink: {e}");
-            JniSink(cache).state(state::FAILED, Some(&e));
+            JniSink::stateless(cache).state(state::FAILED, Some(&e));
             0
         }
     }
@@ -369,7 +462,7 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetLanStats
     handle: jlong,
 ) -> jni::sys::jstring {
     let text = lookup(handle)
-        .and_then(|e| e.udp_recv.as_ref().map(|g| g.stats().format_wire()))
+        .and_then(|e| e.udp_stats.as_ref().map(|s| s.format_wire()))
         .unwrap_or_default();
     env.new_string(&text)
         .map(|s| s.into_raw())
@@ -384,7 +477,7 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeGetVideoHea
     _this: JObject<'l>,
     handle: jlong,
 ) -> jni::sys::jstring {
-    let text = lookup(handle).map(|e| e.worker.health_text()).unwrap_or_default();
+    let text = lookup(handle).map(|e| e.health.format_wire()).unwrap_or_default();
     env.new_string(&text)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -414,12 +507,18 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeDisconnect<
 ) {
     let entry = SESSIONS.lock().ok().and_then(|mut g| g.as_mut()?.remove(&handle));
     if let Some(entry) = entry {
-        if let Some(ref g) = entry.udp_recv {
-            g.stop();
+        entry.cancelled.store(true, Ordering::Release);
+        let _ = entry.tx.send(Command::Shutdown);
+        // Take ownership of the thread join handles here so only nativeDisconnect ever
+        // blocks joining worker/UDP-recv threads (never in-flight datagram/input callers).
+        let threads = entry.threads.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut th) = threads {
+            if let Some(ref g) = th.udp_recv {
+                g.stop();
+            }
+            th.worker.shutdown();
+            drop(th);
         }
-        // Last Arc owner joins the worker (and UDP recv thread) via Drop; in-flight users finish first.
-        entry.worker.send(Command::Shutdown);
-        drop(entry);
     }
 }
 
@@ -469,7 +568,7 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeUploadLog<'
         Err(_) => return 0,
     };
     let Ok(bytes) = env.convert_byte_array(&data) else { return 0 };
-    jboolean::from(s.worker.send(Command::UploadLog { name, data: bytes }))
+    jboolean::from(s.tx.send(Command::UploadLog { name, data: bytes }).is_ok())
 }
 
 /// Maps target bitrate in kbps (clamped `>= 500`) to a quality slider level (`1..=100`)
@@ -529,7 +628,7 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeReportDecod
     decode_us: jint,
 ) {
     if let Some(s) = lookup(handle) {
-        s.worker.report_decode_us(decode_us.max(0) as u32);
+        s.decode_us.store(decode_us.max(0) as u32, Ordering::Relaxed);
     }
 }
 
@@ -542,8 +641,17 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativePushDatagra
     handle: jlong,
     data: JByteArray<'l>,
 ) {
-    if let Ok(v) = env.convert_byte_array(&data) {
-        send_cmd(handle, Command::Datagram(v));
+    let Some(s) = lookup(handle) else { return };
+    let Ok(raw_len) = env.get_array_length(&data) else { return };
+    if raw_len <= 0 {
+        return;
+    }
+    let len = raw_len as usize;
+    let mut buf = crate::worker::take_pooled_buf(&s.rx_pool, len);
+    // SAFETY: `i8` and `u8` have identical size (1) and alignment (1); `buf` has length `len`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut i8, len) };
+    if env.get_byte_array_region(&data, 0, dst).is_ok() {
+        let _ = s.tx.send(Command::Datagram(buf));
     }
 }
 

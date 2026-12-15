@@ -8,13 +8,13 @@ import com.remoteview.client.decoder.FrameReleaser
 import com.remoteview.client.perf.RvTrace
 import java.util.concurrent.atomic.AtomicLong
 
-// UNBUILT: chưa biên dịch.
-
 /**
- * Trình chiếu "Latest-Frame Rendering":
- * - CHOREOGRAPHER: gom output của codec, mỗi vsync chỉ render khung MỚI NHẤT, các khung cũ
- *   trả về bằng releaseOutputBuffer(idx, false) (bỏ khung stale thay vì tích trễ).
- * - DIRECT: render ngay khi giải mã xong (releaseOutputBuffer(idx, System.nanoTime())), cắt trễ vsync.
+ * Trình chiếu "Latest-Frame Rendering" không cấp phát bộ nhớ (0-alloc @ 120Hz) cho đường quét HWC trực tiếp:
+ * - CHOREOGRAPHER: giữ duy nhất 1 khung MỚI NHẤT trong mailbox nguyên thuỷ (không ArrayList/IntArray/boxing);
+ *   nếu khung mới hơn tới trước vsync, trả ngay khung cũ bằng `releaseOutputBuffer(idx, false)` để không bao giờ
+ *   cạn pool output buffer của MediaCodec.
+ * - DIRECT: render ngay khi giải mã xong (`releaseOutputBuffer(idx, System.nanoTime())`), bàn giao thẳng
+ *   GraphicBuffer phần cứng tới HWC overlay plane, cắt trễ vsync.
  *
  * Tạo trên main thread. [onOutput] gọi từ thread callback của codec.
  */
@@ -38,15 +38,29 @@ class FramePresenter(
 
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
-    private val pending = ArrayList<Int>(4)
-    private val pendingIds = ArrayList<Int>(4) // cookie Perfetto song song với pending
+    // Mailbox 1 khe nguyên thuỷ: 0 boxing, 0 cấp phát mảng, giữ tối đa 1 output buffer chờ vsync.
+    private var latestIndex = -1
+    private var latestTraceId = 0
     private var scheduled = false
+    @Volatile private var stopped = false
     @Volatile private var lastFrameMs: Long = 0L
     @Volatile private var idle = false
     @Volatile private var idleWatchArmed = false
 
+    // Cấp phát sẵn Runnable tái dùng để 0 cấp phát closure trên đường nóng 120Hz.
+    private val scheduleChoreographer = Runnable {
+        if (!stopped) Choreographer.getInstance().postFrameCallback(this@FramePresenter)
+    }
+    private val removeChoreographer = Runnable {
+        Choreographer.getInstance().removeFrameCallback(this@FramePresenter)
+    }
+    private val notifyActiveRunnable = Runnable {
+        if (!stopped) onIdleChanged?.invoke(false)
+    }
+
     private val idleRunnable: Runnable = object : Runnable {
         override fun run() {
+            if (stopped) return
             val cb = onIdleChanged ?: return
             val elapsed = SystemClock.elapsedRealtime() - lastFrameMs
             if (elapsed >= IDLE_MS) {
@@ -61,52 +75,77 @@ class FramePresenter(
         }
     }
 
-    /** Callback từ LowLatencyDecoder.onOutput. */
+    /** Callback từ LowLatencyDecoder.onOutput (0 cấp phát). */
     fun onOutput(index: Int, ptsUs: Long) {
+        if (stopped) {
+            releaser.release(index, false)
+            return
+        }
         val traceId = RvTrace.id(ptsUs)
         RvTrace.begin(RvTrace.PRESENT, traceId)
         if (mode == Mode.DIRECT) {
             val now = System.nanoTime()
             releaser.releaseAt(index, now)
             RvTrace.end(RvTrace.PRESENT, traceId)
-            presented.incrementAndGet()
-            stats.record(now)
-            onPresented?.invoke(now)
-            noteFrame()
+            recordPresented(now)
             return
         }
+        var droppedIdx = -1
+        var droppedTrace = 0
+        var shouldSchedule = false
         synchronized(lock) {
-            pending.add(index)
-            pendingIds.add(traceId)
-            if (!scheduled) {
-                scheduled = true
-                main.post { Choreographer.getInstance().postFrameCallback(this) }
+            if (stopped) {
+                droppedIdx = index
+                droppedTrace = traceId
+            } else {
+                if (latestIndex >= 0) {
+                    droppedIdx = latestIndex
+                    droppedTrace = latestTraceId
+                }
+                latestIndex = index
+                latestTraceId = traceId
+                if (!scheduled) {
+                    scheduled = true
+                    shouldSchedule = true
+                }
             }
+        }
+        if (droppedIdx >= 0) {
+            releaser.release(droppedIdx, false)
+            RvTrace.end(RvTrace.PRESENT, droppedTrace)
+            if (!stopped) droppedStale.incrementAndGet()
+        }
+        if (shouldSchedule) {
+            main.post(scheduleChoreographer)
         }
     }
 
     override fun doFrame(frameTimeNanos: Long) {
-        val batch: IntArray
-        val ids: IntArray
+        val idx: Int
+        val traceId: Int
         synchronized(lock) {
             scheduled = false
-            if (pending.isEmpty()) return
-            batch = pending.toIntArray()
-            pending.clear()
-            ids = pendingIds.toIntArray()
-            pendingIds.clear()
+            idx = latestIndex
+            traceId = latestTraceId
+            latestIndex = -1
         }
-        for (i in 0 until batch.size - 1) {
-            releaser.release(batch[i], false)
-            RvTrace.end(RvTrace.PRESENT, ids[i])
-            droppedStale.incrementAndGet()
+        if (idx < 0) return
+        if (stopped) {
+            releaser.release(idx, false)
+            RvTrace.end(RvTrace.PRESENT, traceId)
+            return
         }
-        releaser.releaseAt(batch.last(), frameTimeNanos)
-        RvTrace.end(RvTrace.PRESENT, ids[batch.size - 1])
-        presented.incrementAndGet()
+        releaser.releaseAt(idx, frameTimeNanos)
+        RvTrace.end(RvTrace.PRESENT, traceId)
         // frameTimeNanos cùng gốc với System.nanoTime và khớp vsync -> phản ánh nhịp hiển thị thật.
-        stats.record(frameTimeNanos)
-        onPresented?.invoke(frameTimeNanos)
+        recordPresented(frameTimeNanos)
+    }
+
+    private fun recordPresented(tsNs: Long) {
+        presented.incrementAndGet()
+        stats.record(tsNs)
+        onPresented?.invoke(tsNs)
+        DisplayLock.notifyFramePresented()
         noteFrame()
     }
 
@@ -115,7 +154,11 @@ class FramePresenter(
         lastFrameMs = SystemClock.elapsedRealtime()
         if (idle) {
             idle = false
-            main.post { cb.invoke(false) }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                cb.invoke(false)
+            } else {
+                main.post(notifyActiveRunnable)
+            }
         }
         if (!idleWatchArmed) {
             idleWatchArmed = true
@@ -125,21 +168,22 @@ class FramePresenter(
 
     /** Trả hết khung đang chờ (gọi trước flush/recreate/stop). */
     fun clear() {
-        val batch: IntArray
-        val ids: IntArray
+        val idx: Int
+        val traceId: Int
         synchronized(lock) {
-            batch = pending.toIntArray()
-            pending.clear()
-            ids = pendingIds.toIntArray()
-            pendingIds.clear()
+            idx = latestIndex
+            traceId = latestTraceId
+            latestIndex = -1
         }
-        for (k in batch.indices) {
-            releaser.release(batch[k], false)
-            RvTrace.end(RvTrace.PRESENT, ids[k])
+        if (idx >= 0) {
+            releaser.release(idx, false)
+            RvTrace.end(RvTrace.PRESENT, traceId)
         }
     }
 
     fun stop() {
+        stopped = true
+        synchronized(lock) { scheduled = false }
         clear()
         idleWatchArmed = false
         idle = false
@@ -148,7 +192,7 @@ class FramePresenter(
         if (Looper.myLooper() == Looper.getMainLooper()) {
             Choreographer.getInstance().removeFrameCallback(this)
         } else {
-            main.post { Choreographer.getInstance().removeFrameCallback(this) }
+            main.post(removeChoreographer)
         }
     }
 

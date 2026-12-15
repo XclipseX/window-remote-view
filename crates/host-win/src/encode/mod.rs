@@ -102,10 +102,12 @@ pub trait VideoEncoder {
     fn encode_units(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<EncodedUnit>> {
         let submitted = std::time::Instant::now();
         let data = self.encode(frame, force_idr)?;
+        let hevc = self.codec() == rv_proto::codec_flags::CODEC_H265;
+        let key = annexb_is_key(hevc, &data).unwrap_or(false);
         Ok(if data.is_empty() {
             Vec::new()
         } else {
-            vec![EncodedUnit { data, key: force_idr, submitted, done: std::time::Instant::now() }]
+            vec![EncodedUnit { data, key, submitted, done: std::time::Instant::now() }]
         })
     }
     /// Collects finished outputs of frames still in flight, waiting at most about `max_wait`.
@@ -129,6 +131,17 @@ pub trait VideoEncoder {
     /// applied live, `Ok(false)` if the caller must rebuild the encoder.
     fn set_bitrate(&mut self, _bps: u32) -> Result<bool> {
         Ok(false)
+    }
+    /// Actual encoded `(width, height)` currently produced by this encoder, or `None` if not yet
+    /// initialized. Callers compare against `VideoConfig` dimensions (e.g. when software fallback
+    /// steps down resolution) so the client always receives a matching `VideoConfig` + IDR.
+    fn encoded_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Updates target `fps` and `bitrate_bps` in-place without destroying/rebuilding the encoder.
+    /// Returns `true` when applied live (caller does not need to rebuild).
+    fn update_rate(&mut self, _fps: u32, _bitrate_bps: u32) -> bool {
+        false
     }
     /// True if the encoder is fed from D3D11 textures (MF hardware path with a
     /// D3D manager). A failing D3D encoder is retried once in system-memory mode.
@@ -158,27 +171,64 @@ pub trait VideoEncoder {
     }
 }
 
-/// Key-frame test from the bitstream itself (Annex-B access unit): looks at the first VCL NAL.
-/// HEVC: IRAP types 16..=23 (BLA / IDR / CRA); H.264: IDR (type 5). `None` when no slice NAL is found.
-pub fn annexb_is_key(hevc: bool, data: &[u8]) -> Option<bool> {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            let b = data[i + 3];
-            if hevc {
-                let t = (b >> 1) & 0x3f;
-                if t < 32 {
-                    return Some((16..=23).contains(&t));
+/// Zero-allocation iterator over Annex-B NAL units, yielding `(start_code_offset, nal_payload)`.
+struct AnnexbNals<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AnnexbNals<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut i = from;
+        while i + 3 <= data.len() {
+            if data[i] == 0 && data[i + 1] == 0 {
+                if data[i + 2] == 1 {
+                    return Some((i, 3));
                 }
-            } else {
-                let t = b & 0x1f;
-                if (1..=5).contains(&t) {
-                    return Some(t == 5);
+                if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                    return Some((i, 4));
                 }
             }
-            i += 4;
-        } else {
             i += 1;
+        }
+        None
+    }
+}
+
+impl<'a> Iterator for AnnexbNals<'a> {
+    type Item = (usize, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (sc_start, sc_len) = Self::find_start_code(self.data, self.pos)?;
+        let nal_start = sc_start + sc_len;
+        let nal_end = match Self::find_start_code(self.data, nal_start) {
+            Some((next_sc, _)) => next_sc,
+            None => self.data.len(),
+        };
+        self.pos = nal_end;
+        Some((sc_start, &self.data[nal_start..nal_end]))
+    }
+}
+
+/// Key-frame test from the bitstream itself (Annex-B access unit): looks at the first VCL NAL.
+/// HEVC: IRAP types 16..=21 (BLA / IDR / CRA); H.264: IDR (type 5). `None` when no slice NAL is found.
+pub fn annexb_is_key(hevc: bool, data: &[u8]) -> Option<bool> {
+    for (_, nal) in AnnexbNals::new(data) {
+        let Some(&b) = nal.first() else { continue };
+        if hevc {
+            let t = (b >> 1) & 0x3f;
+            if t < 32 {
+                return Some((16..=21).contains(&t));
+            }
+        } else {
+            let t = b & 0x1f;
+            if (1..=5).contains(&t) {
+                return Some(t == 5);
+            }
         }
     }
     None
@@ -298,26 +348,101 @@ pub fn on_hw_failure(kind: EncoderKind, uses_d3d: bool, hevc_ok: bool) -> HwFail
     }
 }
 
-/// Builds the best available encoder. `sample` is a real captured frame (its
-/// D3D11 device is reused by the AMF and MF paths). `bitrate_for` maps the chosen
-/// codec to a bitrate (slider formula depends on the codec). `log` receives
-/// human-readable progress/warnings.
+/// Transient cooldown duration for a hardware encoder that failed at runtime/init so
+/// transient glitches (desktop switch, sleep/wake, DX11 reset) never permanently poison
+/// AMF HEVC for the lifetime of the service.
+pub const ENCODER_BLOCK_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+
+struct BlockedEntry {
+    kind: EncoderKind,
+    /// `None` = permanent (e.g. `amfrt64.dll` absent on a non-AMD GPU); `Some(t)` = expires at `t`.
+    until: Option<std::time::Instant>,
+}
+
+struct PolicyState {
+    entries: Vec<BlockedEntry>,
+    last_size: Option<(u32, u32)>,
+}
+
+impl PolicyState {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), last_size: None }
+    }
+
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.entries.retain(|e| e.until.is_none_or(|u| now < u));
+    }
+}
+
 /// Encoders that failed at runtime in this process (e.g. MFT that errors on every frame).
-/// `create_encoder` skips them so a broken hardware path falls back instead of looping.
-static BLOCKED: std::sync::Mutex<Vec<EncoderKind>> = std::sync::Mutex::new(Vec::new());
+/// `create_encoder` skips them during their cooldown so a broken path falls back instead of looping.
+static BLOCKED: std::sync::Mutex<PolicyState> = std::sync::Mutex::new(PolicyState::new());
 
 pub fn block_encoder(kind: EncoderKind) {
-    if let Ok(mut b) = BLOCKED.lock() {
-        if !b.contains(&kind) {
-            b.push(kind);
+    block_encoder_for(kind, ENCODER_BLOCK_TTL);
+}
+
+pub(crate) fn block_encoder_for(kind: EncoderKind, ttl: std::time::Duration) {
+    if let Ok(mut st) = BLOCKED.lock() {
+        let now = std::time::Instant::now();
+        st.prune_expired(now);
+        let until = Some(now + ttl);
+        if let Some(e) = st.entries.iter_mut().find(|e| e.kind == kind) {
+            if e.until.is_some() {
+                e.until = until;
+            }
+        } else {
+            st.entries.push(BlockedEntry { kind, until });
         }
     }
 }
 
-pub fn is_blocked(kind: EncoderKind) -> bool {
-    BLOCKED.lock().map(|b| b.contains(&kind)).unwrap_or(false)
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn block_encoder_permanent(kind: EncoderKind) {
+    if let Ok(mut st) = BLOCKED.lock() {
+        st.entries.retain(|e| e.kind != kind);
+        st.entries.push(BlockedEntry { kind, until: None });
+    }
 }
 
+pub fn unblock_encoder(kind: EncoderKind) {
+    if let Ok(mut st) = BLOCKED.lock() {
+        st.entries.retain(|e| e.kind != kind);
+    }
+}
+
+pub fn clear_transient_blocks() {
+    if let Ok(mut st) = BLOCKED.lock() {
+        st.entries.retain(|e| e.until.is_none());
+    }
+}
+
+pub fn is_blocked(kind: EncoderKind) -> bool {
+    BLOCKED
+        .lock()
+        .map(|mut st| {
+            st.prune_expired(std::time::Instant::now());
+            st.entries.iter().any(|e| e.kind == kind)
+        })
+        .unwrap_or(false)
+}
+
+fn note_encode_size_for_cooldown(w: u32, h: u32) {
+    if let Ok(mut st) = BLOCKED.lock() {
+        let next = (w, h);
+        if let Some(prev) = st.last_size {
+            if prev != next {
+                st.entries.retain(|e| e.until.is_none());
+            }
+        }
+        st.last_size = Some(next);
+    }
+}
+
+/// Builds the best available encoder. `sample` is a real captured frame (its
+/// D3D11 device is reused by the AMF and MF paths). `bitrate_for` maps the chosen
+/// codec to a bitrate (slider formula depends on the codec). `log` receives
+/// human-readable progress/warnings.
 pub fn create_encoder(
     #[cfg_attr(not(windows), allow(unused_variables))] codec: CodecPref,
     enc: EncoderPref,
@@ -328,6 +453,7 @@ pub fn create_encoder(
 ) -> Result<Box<dyn VideoEncoder>> {
     cfg.width &= !1;
     cfg.height &= !1;
+    note_encode_size_for_cooldown(cfg.width, cfg.height);
     if enc != EncoderPref::Sw {
         #[cfg(windows)]
         {
@@ -339,24 +465,25 @@ pub fn create_encoder(
             amf_kinds.push((EncoderKind::AmfH264, amf::AmfCodec::H264));
             for (k, amf_codec) in amf_kinds {
                 if is_blocked(k) {
-                    log(&format!("encoder {} skipped (failed earlier)", k.name()));
+                    log(&format!("encoder {} skipped (cooldown active)", k.name()));
                     continue;
                 }
                 let c = EncoderConfig { bitrate_bps: bitrate_for(k.slider_codec()), ..cfg };
                 match amf::AmfEncoder::new(amf_codec, c, sample) {
                     Ok(e) => {
+                        unblock_encoder(k);
                         log(&format!("encoder: {} ({})", k.name(), e.describe()));
                         return Ok(Box::new(e));
                     }
                     Err(e) => {
                         log(&format!("encoder {} unavailable: {e}", k.name()));
-                        // Block on non-AMD GPUs (amfrt64.dll absent) or genuine DX11 init failure
-                        // so we do not retry AMF on every rebuild and `hw_exhausted` stays accurate.
+                        // Permanent block only when amfrt64.dll itself cannot load (non-AMD GPU);
+                        // transient DX11/init failures use bounded cooldown so AMF HEVC auto-recovers.
                         // (A failure with a pre-converted NV12 sample is not proof the kind is broken:
                         // the caller retries with a BGRA frame.)
-                        if (sample.texture().is_some() && sample.nv12_size().is_none())
-                            || amf_ffi::AmfLibrary::global().is_err()
-                        {
+                        if amf_ffi::AmfLibrary::global().is_err() {
+                            block_encoder_permanent(k);
+                        } else if sample.texture().is_some() && sample.nv12_size().is_none() {
                             block_encoder(k);
                         }
                     }
@@ -380,13 +507,14 @@ pub fn create_encoder(
                     }
                     if is_blocked(k) {
                         if !sysmem_pass {
-                            log(&format!("encoder {} skipped (failed earlier)", k.name()));
+                            log(&format!("encoder {} skipped (cooldown active)", k.name()));
                         }
                         continue;
                     }
                     let c = EncoderConfig { bitrate_bps: bitrate_for(k.slider_codec()), ..cfg };
                     match mf::MfEncoder::new(k, c, sample, !sysmem_pass) {
                         Ok(e) => {
+                            unblock_encoder(k);
                             log(&format!("encoder: {} ({})", k.name(), e.describe()));
                             return Ok(Box::new(e));
                         }
@@ -460,20 +588,221 @@ pub fn scale_bgra_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize
 
 /// True if an Annex-B buffer contains an SPS (H.264 type 7 / HEVC type 33).
 pub fn has_sps(annexb: &[u8], hevc: bool) -> bool {
-    let mut i = 0;
-    while i + 3 < annexb.len() {
-        if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
-            let b = annexb[i + 3];
+    AnnexbNals::new(annexb).any(|(_, nal)| {
+        nal.first().is_some_and(|&b| {
             let t = if hevc { (b >> 1) & 0x3f } else { b & 0x1f };
-            if (hevc && t == 33) || (!hevc && t == 7) {
-                return true;
+            (hevc && t == 33) || (!hevc && t == 7)
+        })
+    })
+}
+
+fn nal_type(hevc: bool, nal: &[u8]) -> Option<u8> {
+    let &b = nal.first()?;
+    Some(if hevc { (b >> 1) & 0x3f } else { b & 0x1f })
+}
+
+/// True if an Annex-B buffer contains the full parameter-set sequence required to
+/// initialize/resync a decoder (HEVC: VPS 32 + SPS 33 + PPS 34; H.264: SPS 7 + PPS 8).
+pub fn annexb_has_csd(hevc: bool, annexb: &[u8]) -> bool {
+    let (mut has_vps, mut has_sps_nal, mut has_pps) = (false, false, false);
+    for (_, nal) in AnnexbNals::new(annexb) {
+        let Some(t) = nal_type(hevc, nal) else { continue };
+        if hevc {
+            match t {
+                32 => has_vps = true,
+                33 => has_sps_nal = true,
+                34 => has_pps = true,
+                _ => {}
             }
-            i += 3;
         } else {
-            i += 1;
+            match t {
+                7 => has_sps_nal = true,
+                8 => has_pps = true,
+                _ => {}
+            }
         }
     }
-    false
+    if hevc {
+        has_vps && has_sps_nal && has_pps
+    } else {
+        has_sps_nal && has_pps
+    }
+}
+
+/// Extracts parameter-set NALs (HEVC: VPS/SPS/PPS; H.264: SPS/PPS) from an Annex-B buffer
+/// as normalized 4-byte start-code (`00 00 00 01`) Annex-B bytes.
+pub fn extract_csd_annexb(hevc: bool, annexb: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for (_, nal) in AnnexbNals::new(annexb) {
+        let Some(t) = nal_type(hevc, nal) else { continue };
+        let is_csd = if hevc {
+            matches!(t, 32..=34)
+        } else {
+            matches!(t, 7 | 8)
+        };
+        if is_csd {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+    }
+    annexb_has_csd(hevc, &out).then_some(out)
+}
+
+/// Normalizes encoder extradata (Annex-B, HVCC `hvcC`, or AVCC `avcC`) to Annex-B (`00 00 00 01`).
+pub fn extradata_to_annexb(hevc: bool, raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return None;
+    }
+    // Already Annex-B?
+    if raw.starts_with(&[0, 0, 0, 1]) || raw.starts_with(&[0, 0, 1]) {
+        return extract_csd_annexb(hevc, raw);
+    }
+    if hevc {
+        // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (hvcC): 22-byte header + numOfArrays.
+        if raw.len() >= 23 && raw[0] == 1 {
+            let num_arrays = raw[22] as usize;
+            let mut pos = 23usize;
+            let mut out = Vec::new();
+            for _ in 0..num_arrays {
+                if pos + 3 > raw.len() {
+                    return None;
+                }
+                let num_nalus = u16::from_be_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                pos += 3;
+                for _ in 0..num_nalus {
+                    if pos + 2 > raw.len() {
+                        return None;
+                    }
+                    let nlen = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+                    pos += 2;
+                    if nlen == 0 || pos + nlen > raw.len() {
+                        return None;
+                    }
+                    let nal = &raw[pos..pos + nlen];
+                    if matches!(nal_type(true, nal), Some(32..=34)) {
+                        out.extend_from_slice(&[0, 0, 0, 1]);
+                        out.extend_from_slice(nal);
+                    }
+                    pos += nlen;
+                }
+            }
+            if annexb_has_csd(true, &out) {
+                return Some(out);
+            }
+        }
+    } else {
+        // ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC).
+        if raw.len() >= 7 && raw[0] == 1 {
+            let num_sps = (raw[5] & 0x1f) as usize;
+            let mut pos = 6usize;
+            let mut out = Vec::new();
+            for _ in 0..num_sps {
+                if pos + 2 > raw.len() {
+                    return None;
+                }
+                let nlen = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+                pos += 2;
+                if nlen == 0 || pos + nlen > raw.len() {
+                    return None;
+                }
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&raw[pos..pos + nlen]);
+                pos += nlen;
+            }
+            if pos >= raw.len() {
+                return None;
+            }
+            let num_pps = raw[pos] as usize;
+            pos += 1;
+            for _ in 0..num_pps {
+                if pos + 2 > raw.len() {
+                    return None;
+                }
+                let nlen = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+                pos += 2;
+                if nlen == 0 || pos + nlen > raw.len() {
+                    return None;
+                }
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&raw[pos..pos + nlen]);
+                pos += nlen;
+            }
+            if annexb_has_csd(false, &out) {
+                return Some(out);
+            }
+        }
+    }
+    extract_csd_annexb(hevc, raw)
+}
+
+/// Extracts and caches Annex-B parameter sets from `annexb` whenever present.
+pub fn learn_csd_from_annexb(hevc: bool, annexb: &[u8], cached_csd: &mut Vec<u8>) {
+    if annexb_has_csd(hevc, annexb) {
+        if let Some(csd) = extract_csd_annexb(hevc, annexb) {
+            if *cached_csd != csd {
+                *cached_csd = csd;
+            }
+        }
+    }
+}
+
+/// Ensures an Annex-B IDR access unit carries in-band parameter sets (VPS+SPS+PPS for HEVC;
+/// SPS+PPS for H.264). Updates `cached_csd` when present in `data`, or prepends missing
+/// parameter sets from `cached_csd` (preserving any leading AUD NAL).
+pub fn ensure_inband_csd(hevc: bool, data: &mut Vec<u8>, cached_csd: &mut Vec<u8>) {
+    if annexb_has_csd(hevc, data) {
+        learn_csd_from_annexb(hevc, data, cached_csd);
+        return;
+    }
+    if annexb_is_key(hevc, data) != Some(true) || cached_csd.is_empty() {
+        return;
+    }
+    let (mut has_vps, mut has_sps_nal, mut has_pps) = (false, false, false);
+    let mut insert_at = 0usize;
+    let mut first = true;
+    for (sc_start, nal) in AnnexbNals::new(data) {
+        let Some(t) = nal_type(hevc, nal) else { continue };
+        if first {
+            first = false;
+            if (hevc && t == 35) || (!hevc && t == 9) {
+                // Keep Access Unit Delimiter first per Annex-B AU ordering; insert right after it.
+                let nal_end = (nal.as_ptr() as usize - data.as_ptr() as usize) + nal.len();
+                insert_at = nal_end;
+            } else {
+                insert_at = sc_start;
+            }
+        }
+        if hevc {
+            match t {
+                32 => has_vps = true,
+                33 => has_sps_nal = true,
+                34 => has_pps = true,
+                _ => {}
+            }
+        } else {
+            match t {
+                7 => has_sps_nal = true,
+                8 => has_pps = true,
+                _ => {}
+            }
+        }
+    }
+    let mut prefix = Vec::with_capacity(cached_csd.len());
+    for (_, nal) in AnnexbNals::new(cached_csd) {
+        let Some(t) = nal_type(hevc, nal) else { continue };
+        let need = if hevc {
+            (t == 32 && !has_vps) || (t == 33 && !has_sps_nal) || (t == 34 && !has_pps)
+        } else {
+            (t == 7 && !has_sps_nal) || (t == 8 && !has_pps)
+        };
+        if need {
+            prefix.extend_from_slice(&[0, 0, 0, 1]);
+            prefix.extend_from_slice(nal);
+        }
+    }
+    if !prefix.is_empty() {
+        data.splice(insert_at..insert_at, prefix);
+    }
 }
 
 /// BGRA8 -> planar I420 (BT.709 limited range), `w`/`h` must be even.
@@ -564,6 +893,7 @@ pub struct OpenH264Encoder {
     bgra: Vec<u8>,
     scaled: Vec<u8>,
     yuv: I420,
+    cached_csd: Vec<u8>,
     /// Rolling load window: (window start, frames, total encode time).
     load: (std::time::Instant, u32, std::time::Duration),
     /// Already stepped down to `SW_FALLBACK_W x SW_FALLBACK_H` (never steps back up).
@@ -613,6 +943,7 @@ impl OpenH264Encoder {
             bgra: Vec::new(),
             scaled: Vec::new(),
             yuv: I420 { y: vec![], u: vec![], v: vec![] },
+            cached_csd: Vec::new(),
             load: (std::time::Instant::now(), 0, std::time::Duration::ZERO),
             downscaled: false,
         }
@@ -638,6 +969,7 @@ impl OpenH264Encoder {
         self.start = std::time::Instant::now();
         self.last_ts_ms = 0;
         self.frame_count = 0;
+        self.cached_csd.clear();
         self.yuv = I420 {
             y: vec![0; w * h],
             u: vec![0; w * h / 4],
@@ -691,6 +1023,19 @@ impl VideoEncoder for OpenH264Encoder {
             Ok(true)
         }
     }
+    fn encoded_size(&self) -> Option<(u32, u32)> {
+        if self.dims.0 > 0 && self.dims.1 > 0 {
+            Some((self.dims.0 as u32, self.dims.1 as u32))
+        } else if self.target.0 > 0 && self.target.1 > 0 {
+            Some((self.target.0 as u32 & !1, self.target.1 as u32 & !1))
+        } else {
+            None
+        }
+    }
+    fn update_rate(&mut self, fps: u32, bitrate_bps: u32) -> bool {
+        self.fps = fps.clamp(1, SW_MAX_FPS) as f32;
+        matches!(self.set_bitrate(bitrate_bps), Ok(true))
+    }
 }
 
 impl OpenH264Encoder {
@@ -731,9 +1076,17 @@ impl OpenH264Encoder {
             ts_ms = self.last_ts_ms + 1;
         }
         self.last_ts_ms = ts_ms;
+        let want_idr = force_idr || self.frame_count == 0;
         self.frame_count += 1;
-        let enc = self.enc.as_mut().expect("encoder built");
-        enc.encode_i420(&self.yuv.y, &self.yuv.u, &self.yuv.v, ts_ms, force_idr)
+        let enc = self
+            .enc
+            .as_mut()
+            .ok_or_else(|| HostError::Encoder("openh264: encoder not initialized".into()))?;
+        let mut out = enc.encode_i420(&self.yuv.y, &self.yuv.u, &self.yuv.v, ts_ms, want_idr)?;
+        if !out.is_empty() {
+            ensure_inband_csd(false, &mut out, &mut self.cached_csd);
+        }
+        Ok(out)
     }
 }
 
@@ -766,6 +1119,12 @@ impl VideoEncoder for amf::AmfEncoder {
     fn set_bitrate(&mut self, bps: u32) -> Result<bool> {
         self.set_bitrate_live(bps)
     }
+    fn encoded_size(&self) -> Option<(u32, u32)> {
+        Some(amf::AmfEncoder::encoded_size(self))
+    }
+    fn update_rate(&mut self, fps: u32, bitrate_bps: u32) -> bool {
+        amf::AmfEncoder::update_rate(self, fps, bitrate_bps)
+    }
     fn uses_d3d(&self) -> bool {
         // AMF has no system-memory fallback mode; returning false means a runtime
         // failure immediately blocks this AMF kind and falls through to the next HW kind.
@@ -791,21 +1150,153 @@ mod tests {
 
     #[test]
     fn annexb_key_detection() {
-        // HEVC: VPS(32) SPS(33) PPS(34) IDR_W_RADL(19) -> key
-        let idr = [0, 0, 0, 1, 0x40, 1, 0xAA, 0, 0, 1, 0x42, 1, 0xBB, 0, 0, 1, 0x44, 1, 0xCC, 0, 0, 1, 0x26, 1, 0xDD];
+        // HEVC: AUD(35) + PREFIX_SEI(39) + VPS(32) + SPS(33) + PPS(34) + IDR_W_RADL(19) -> key
+        let idr = [
+            0, 0, 0, 1, 0x46, 1, 0x50,
+            0, 0, 0, 1, 0x4E, 1, 0x05,
+            0, 0, 0, 1, 0x40, 1, 0xAA,
+            0, 0, 1, 0x42, 1, 0xBB,
+            0, 0, 1, 0x44, 1, 0xCC,
+            0, 0, 1, 0x26, 1, 0xDD,
+        ];
         assert_eq!(annexb_is_key(true, &idr), Some(true));
         // HEVC TRAIL_R (1) -> delta
         let p = [0, 0, 0, 1, 0x02, 1, 0x11, 0x22];
         assert_eq!(annexb_is_key(true, &p), Some(false));
-        // HEVC CRA (21) counts as a random access point
+        // HEVC BLA_W_LP (16) and CRA (21) count as random access points; reserved 22/23 do not.
+        assert_eq!(annexb_is_key(true, &[0, 0, 1, 16 << 1, 1, 0]), Some(true));
         assert_eq!(annexb_is_key(true, &[0, 0, 1, 21 << 1, 1, 0]), Some(true));
-        // H.264: SPS(7) PPS(8) IDR(5) -> key; non-IDR slice (1) -> delta
-        let h264_idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9];
+        assert_eq!(annexb_is_key(true, &[0, 0, 1, 22 << 1, 1, 0]), Some(false));
+        // Non-VCL only (AUD/SEI/VPS/SPS/PPS without slice) -> None (never key!)
+        let non_vcl_hevc = [0, 0, 0, 1, 0x46, 1, 0x50, 0, 0, 0, 1, 0x40, 1, 0xAA, 0, 0, 0, 1, 0x42, 1, 0xBB];
+        assert_eq!(annexb_is_key(true, &non_vcl_hevc), None);
+
+        // H.264: AUD(9) + SEI(6) + SPS(7) + PPS(8) + IDR(5) -> key; non-IDR slice (1) -> delta
+        let h264_idr = [
+            0, 0, 0, 1, 0x09, 0xF0,
+            0, 0, 0, 1, 0x06, 0x05,
+            0, 0, 0, 1, 0x67, 1, 2,
+            0, 0, 1, 0x68, 3,
+            0, 0, 1, 0x65, 9,
+        ];
         assert_eq!(annexb_is_key(false, &h264_idr), Some(true));
         assert_eq!(annexb_is_key(false, &[0, 0, 0, 1, 0x41, 9, 9]), Some(false));
+        assert_eq!(annexb_is_key(false, &[0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 1]), None);
         // no slice NAL / garbage
         assert_eq!(annexb_is_key(true, &[1, 2, 3, 4, 5]), None);
         assert_eq!(annexb_is_key(true, &[]), None);
+    }
+
+    #[test]
+    fn hvcc_and_avcc_to_annexb_conversion() {
+        // Construct minimal valid hvcC (22-byte header + numOfArrays=3: VPS(32), SPS(33), PPS(34))
+        let vps = [0x40u8, 0x01, 0x0C, 0x01];
+        let sps = [0x42u8, 0x01, 0x01, 0x01, 0x60];
+        let pps = [0x44u8, 0x01, 0xC0, 0xF2];
+        let mut hvcc = vec![0u8; 22];
+        hvcc[0] = 1; // configurationVersion
+        hvcc.push(3); // numOfArrays
+        for (nal_type, nal) in [(32u8, vps.as_slice()), (33u8, sps.as_slice()), (34u8, pps.as_slice())] {
+            hvcc.push(0x80 | nal_type);
+            hvcc.extend_from_slice(&1u16.to_be_bytes());
+            hvcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            hvcc.extend_from_slice(nal);
+        }
+        let hevc_annexb = extradata_to_annexb(true, &hvcc).expect("hvcC parsed");
+        assert!(annexb_has_csd(true, &hevc_annexb));
+        let mut expected_hevc = Vec::new();
+        for nal in [vps.as_slice(), sps.as_slice(), pps.as_slice()] {
+            expected_hevc.extend_from_slice(&[0, 0, 0, 1]);
+            expected_hevc.extend_from_slice(nal);
+        }
+        assert_eq!(hevc_annexb, expected_hevc);
+
+        // Construct minimal valid avcC
+        let h264_sps = [0x67u8, 0x64, 0x00, 0x28];
+        let h264_pps = [0x68u8, 0xEE, 0x3C, 0x80];
+        let mut avcc = vec![1, 0x64, 0x00, 0x28, 0xFF, 0xE1];
+        avcc.extend_from_slice(&(h264_sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&h264_sps);
+        avcc.push(1);
+        avcc.extend_from_slice(&(h264_pps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&h264_pps);
+        let h264_annexb = extradata_to_annexb(false, &avcc).expect("avcC parsed");
+        assert!(annexb_has_csd(false, &h264_annexb));
+        let mut expected_h264 = Vec::new();
+        expected_h264.extend_from_slice(&[0, 0, 0, 1]);
+        expected_h264.extend_from_slice(&h264_sps);
+        expected_h264.extend_from_slice(&[0, 0, 0, 1]);
+        expected_h264.extend_from_slice(&h264_pps);
+        assert_eq!(h264_annexb, expected_h264);
+
+        // Truncated/invalid never panics
+        assert!(extradata_to_annexb(true, &[1, 0, 0]).is_none());
+        assert!(extradata_to_annexb(true, &hvcc[..hvcc.len() - 2]).is_none());
+        assert!(extradata_to_annexb(false, &avcc[..avcc.len() - 2]).is_none());
+    }
+
+    #[test]
+    fn inband_csd_prepended_to_every_idr_only() {
+        // HEVC: first IDR teaches CSD; subsequent forced IDR without VPS/SPS/PPS gets them prepended.
+        let mut cached = Vec::new();
+        let mut frame0 = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0C,
+            0, 0, 0, 1, 0x42, 0x01, 0x01,
+            0, 0, 0, 1, 0x44, 0x01, 0xC0,
+            0, 0, 0, 1, 0x26, 0x01, 0xAF,
+        ];
+        ensure_inband_csd(true, &mut frame0, &mut cached);
+        assert!(annexb_has_csd(true, &cached));
+
+        // P-frame must remain untouched
+        let mut p_frame = vec![0, 0, 0, 1, 0x02, 0x01, 0x55];
+        let p_orig = p_frame.clone();
+        ensure_inband_csd(true, &mut p_frame, &mut cached);
+        assert_eq!(p_frame, p_orig);
+
+        // Forced IDR starting with AUD + IDR slice (missing VPS+SPS+PPS) keeps AUD first then inserts CSD
+        let mut forced_idr = vec![0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x26, 0x01, 0xBB];
+        ensure_inband_csd(true, &mut forced_idr, &mut cached);
+        assert!(annexb_has_csd(true, &forced_idr));
+        assert_eq!(annexb_is_key(true, &forced_idr), Some(true));
+        let nals: Vec<u8> = AnnexbNals::new(&forced_idr)
+            .filter_map(|(_, n)| nal_type(true, n))
+            .collect();
+        assert_eq!(nals, vec![35, 32, 33, 34, 19]);
+
+        // Partial CSD (SPS already present, VPS & PPS missing) inserts only missing NALs without duplicating SPS
+        let mut partial_idr = vec![0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x26, 0x01, 0xCC];
+        ensure_inband_csd(true, &mut partial_idr, &mut cached);
+        let sps_count = AnnexbNals::new(&partial_idr)
+            .filter(|(_, n)| nal_type(true, n) == Some(33))
+            .count();
+        assert_eq!(sps_count, 1);
+        assert!(annexb_has_csd(true, &partial_idr));
+    }
+
+    #[test]
+    fn blocked_encoder_recovers_after_ttl_and_resolution_change() {
+        let _g = POLICY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        clear_policy_state();
+
+        block_encoder_for(EncoderKind::AmfHevc, std::time::Duration::from_millis(15));
+        assert!(is_blocked(EncoderKind::AmfHevc));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!is_blocked(EncoderKind::AmfHevc), "transient block must expire after TTL");
+
+        // Resolution change clears transient blocks immediately, but preserves permanent blocks
+        note_encode_size_for_cooldown(2800, 1752);
+        block_encoder(EncoderKind::AmfHevc);
+        block_encoder_permanent(EncoderKind::AmfH264);
+        assert!(is_blocked(EncoderKind::AmfHevc));
+        assert!(is_blocked(EncoderKind::AmfH264));
+        note_encode_size_for_cooldown(1920, 1080);
+        assert!(!is_blocked(EncoderKind::AmfHevc), "resolution change clears transient block");
+        assert!(is_blocked(EncoderKind::AmfH264), "permanent missing-DLL block stays active");
+
+        unblock_encoder(EncoderKind::AmfH264);
+        assert!(!is_blocked(EncoderKind::AmfH264));
+        clear_policy_state();
     }
 
     #[test]
@@ -905,7 +1396,8 @@ mod tests {
 
     fn clear_policy_state() {
         if let Ok(mut b) = BLOCKED.lock() {
-            b.clear();
+            b.entries.clear();
+            b.last_size = None;
         }
         if let Ok(mut b) = NO_D3D.lock() {
             b.clear();
@@ -1004,6 +1496,8 @@ mod tests {
 
     #[test]
     fn factory_falls_back_to_software() {
+        let _g = POLICY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        clear_policy_state();
         let f = CapturedFrame::from_bgra(64, 64, vec![90u8; 64 * 64 * 4]);
         let mut logs = Vec::new();
         let cfg = EncoderConfig { width: 64, height: 64, fps: 30, bitrate_bps: 1_000_000, reliable_link: true };
@@ -1013,6 +1507,7 @@ mod tests {
         assert!(e.encode(&f, true).unwrap().len() > 8);
         let hw = create_encoder(CodecPref::Auto, EncoderPref::Hw, cfg, &f, &|_| 1_000_000, &mut |_| {});
         assert!(hw.is_err());
+        clear_policy_state();
     }
 
     #[test]
@@ -1024,11 +1519,15 @@ mod tests {
         }
         let f = CapturedFrame::from_bgra(w, h, px);
         let mut e = OpenH264Encoder::new(30, 2_000_000);
-        let out = e.encode(&f, true).unwrap();
-        assert!(out.len() > 16, "got {} bytes", out.len());
-        assert_eq!(&out[..4], &[0, 0, 0, 1]);
-        assert!(e.set_bitrate(4_000_000).unwrap());
-        let p = e.encode(&f, false).unwrap();
-        assert!(!p.is_empty());
+        let units = e.encode_units(&f, true).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units[0].key, "first frame must be an IDR");
+        assert!(annexb_has_csd(false, &units[0].data));
+        assert_eq!(e.encoded_size(), Some((128, 64)));
+        assert_eq!(&units[0].data[..4], &[0, 0, 0, 1]);
+        assert!(e.update_rate(60, 4_000_000));
+        let p_units = e.encode_units(&f, false).unwrap();
+        assert_eq!(p_units.len(), 1);
+        assert!(!p_units[0].key, "second frame without force_idr must be delta");
     }
 }

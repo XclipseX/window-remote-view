@@ -17,11 +17,13 @@ use std::mem::ManuallyDrop;
 #[cfg(windows)]
 use windows::core::Interface;
 #[cfg(windows)]
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, SIZE};
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::*;
 #[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
 #[cfg(windows)]
 use super::amf_ffi::*;
@@ -394,6 +396,7 @@ fn query_timeout_ms() -> i64 {
 /// A frame submitted to the encoder whose output has not been read yet.
 #[cfg(windows)]
 struct PendingFrame {
+    seq: u64,
     key: bool,
     submitted: std::time::Instant,
     /// Keeps the input texture's ring slot reserved until AMF returned this frame's output (the VCN
@@ -499,7 +502,7 @@ impl DrainWorker {
                     let vcn_done = std::time::Instant::now();
                     quick_repeats = 0;
                     let bytes = match data.query_buffer() {
-                        Ok(buf) => buf.copy_bytes(),
+                        Ok(buf) => buf.copy_bytes_with_headroom(256),
                         Err(e) => {
                             let _ = tx.send(DrainMsg::Error(e.to_string()));
                             break;
@@ -514,8 +517,7 @@ impl DrainWorker {
                         p
                     };
                     // Never drop an encoded output: losing a P frame corrupts the reference chain (frozen blocks).
-                    // An output with no matching pending entry (bookkeeping race) is still forwarded; its key flag
-                    // is re-derived from the NAL type by `resolve_key`.
+                    // Because `push_pending` runs before `SubmitInput`, `popped` is matched in strict FIFO order.
                     let (key, submitted) = popped.as_ref().map_or((false, vcn_done), |p| (p.key, p.submitted));
                     if popped.is_none() {
                         shared.uncollected.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -562,6 +564,23 @@ impl DrainWorker {
         self.shared.cvar.notify_one();
     }
 
+    /// Removes a pre-pushed `PendingFrame` whose `SubmitInput` did not accept the frame.
+    fn cancel_pending(&self, seq: u64) -> Option<PendingFrame> {
+        let removed = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = st.pending.iter().rposition(|p| p.seq == seq) {
+                st.pending.remove(pos)
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
+            self.note_collected();
+            self.shared.cvar.notify_all();
+        }
+        removed
+    }
+
     fn pending_len(&self) -> usize {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
     }
@@ -587,11 +606,18 @@ impl DrainWorker {
     }
 
     fn note_collected(&self) {
-        let _ = self.shared.uncollected.fetch_update(
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-            |n| Some(n.saturating_sub(1)),
-        );
+        let mut cur = self.shared.uncollected.load(std::sync::atomic::Ordering::Acquire);
+        while cur > 0 {
+            match self.shared.uncollected.compare_exchange_weak(
+                cur,
+                cur - 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -724,6 +750,10 @@ impl AmfComponentHandle {
         }
     }
 
+    fn set_property_w(&self, name_w: &[u16], value: AMFVariantStruct) -> AmfResult {
+        unsafe { ((*(*self.0).pVtbl).SetProperty)(self.0, name_w.as_ptr(), value) }
+    }
+
     /// Reads an integer / bool property back (`None` when unsupported or another type).
     fn get_i64(&self, name: &str) -> Option<i64> {
         unsafe {
@@ -738,6 +768,28 @@ impl AmfComponentHandle {
                 AMF_VARIANT_BOOL => Some(i64::from(v.value.bool_value != 0)),
                 _ => None,
             }
+        }
+    }
+
+    /// Reads an `AMFBuffer` interface property (e.g. `HevcExtraData` / `ExtraData`).
+    fn get_extradata_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        unsafe {
+            let w = wide_nul(name);
+            let mut v = AMFVariantStruct::empty();
+            let r = ((*(*self.0).pVtbl).GetProperty)(self.0, w.as_ptr(), &mut v);
+            if r != AMF_OK || v.variant_type != AMF_VARIANT_INTERFACE || v.value.interface_value.is_null() {
+                return None;
+            }
+            let iface = v.value.interface_value;
+            let mut buf_raw: *mut c_void = std::ptr::null_mut();
+            let qi = ((*(*iface).pVtbl).QueryInterface)(iface, &IID_AMF_BUFFER, &mut buf_raw);
+            let _ = ((*(*iface).pVtbl).Release)(iface);
+            if qi != AMF_OK || buf_raw.is_null() {
+                return None;
+            }
+            let buf = AmfBufferHandle(buf_raw as *mut AMFBuffer);
+            let bytes = buf.copy_bytes_with_headroom(0);
+            (!bytes.is_empty()).then_some(bytes)
         }
     }
 
@@ -808,11 +860,8 @@ impl AmfSurfaceHandle {
         }
     }
 
-    fn set_property(&self, name: &str, value: AMFVariantStruct) -> AmfResult {
-        unsafe {
-            let w = wide_nul(name);
-            ((*(*self.0).pVtbl).SetProperty)(self.0, w.as_ptr(), value)
-        }
+    fn set_property_w(&self, name_w: &[u16], value: AMFVariantStruct) -> AmfResult {
+        unsafe { ((*(*self.0).pVtbl).SetProperty)(self.0, name_w.as_ptr(), value) }
     }
 
     fn set_crop(&self, x: i32, y: i32, w: i32, h: i32) -> AmfResult {
@@ -866,7 +915,7 @@ struct AmfBufferHandle(*mut AMFBuffer);
 
 #[cfg(windows)]
 impl AmfBufferHandle {
-    fn copy_bytes(&self) -> Vec<u8> {
+    fn copy_bytes_with_headroom(&self, headroom: usize) -> Vec<u8> {
         unsafe {
             let len = ((*(*self.0).pVtbl).GetSize)(self.0);
             if len == 0 {
@@ -876,7 +925,9 @@ impl AmfBufferHandle {
             if ptr.is_null() {
                 return Vec::new();
             }
-            std::slice::from_raw_parts(ptr as *const u8, len).to_vec()
+            let mut out = Vec::with_capacity(len + headroom);
+            out.extend_from_slice(std::slice::from_raw_parts(ptr as *const u8, len));
+            out
         }
     }
 }
@@ -908,7 +959,6 @@ pub(crate) struct D3dNv12Ring {
     sync: crate::gpu_sync::GpuEvent,
     in_size: (u32, u32),
     out_size: (u32, u32),
-    tex_size: (u32, u32),
     in_views: Vec<(*mut c_void, ID3D11VideoProcessorInputView)>,
 }
 
@@ -961,15 +1011,48 @@ impl D3dNv12Ring {
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
             vctx.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
-            // No driver "auto" processing (denoise / edge enhancement / contrast): it would alter
-            // the pixels (text halos) and cost GPU time.
+            // Disable all auto-processing, filters, stereo, rotation, and blending so CSC blit
+            // uses minimal fixed-function bandwidth and ~0% 3D shader EU time.
             vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            for filter in [
+                D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS,
+                D3D11_VIDEO_PROCESSOR_FILTER_CONTRAST,
+                D3D11_VIDEO_PROCESSOR_FILTER_HUE,
+                D3D11_VIDEO_PROCESSOR_FILTER_SATURATION,
+                D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+                D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+                D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING,
+                D3D11_VIDEO_PROCESSOR_FILTER_STEREO_ADJUSTMENT,
+            ] {
+                vctx.VideoProcessorSetStreamFilter(&vp, 0, filter, false, 0);
+            }
+            vctx.VideoProcessorSetStreamStereoFormat(
+                &vp,
+                0,
+                false,
+                D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_MONO,
+                false,
+                false,
+                D3D11_VIDEO_PROCESSOR_STEREO_FLIP_NONE,
+                0,
+            );
+            vctx.VideoProcessorSetStreamRotation(&vp, 0, false, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY);
+            vctx.VideoProcessorSetStreamAlpha(&vp, 0, false, 1.0);
+            vctx.VideoProcessorSetOutputAlphaFillMode(&vp, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
+            vctx.VideoProcessorSetOutputConstriction(&vp, false, SIZE::default());
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: in_size.0 as i32,
+                bottom: in_size.1 as i32,
+            };
             let dst_rect = RECT {
                 left: 0,
                 top: 0,
                 right: out_size.0 as i32,
                 bottom: out_size.1 as i32,
             };
+            vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src_rect));
             vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst_rect));
             vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&dst_rect));
             vctx.VideoProcessorSetStreamFrameFormat(
@@ -1037,7 +1120,6 @@ impl D3dNv12Ring {
                 sync: crate::gpu_sync::GpuEvent::new(device),
                 in_size,
                 out_size,
-                tex_size,
                 in_views: Vec::with_capacity(4),
             })
         }
@@ -1177,6 +1259,33 @@ fn is_8bit_sdr_bgra(tex: &ID3D11Texture2D) -> bool {
     )
 }
 
+#[cfg(windows)]
+const fn wide_ascii<const N: usize>(s: &[u8]) -> [u16; N] {
+    assert!(s.len() + 1 == N);
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < s.len() {
+        out[i] = s[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(windows)]
+const HEVC_FORCE_PICTURE_TYPE_W: [u16; 21] = wide_ascii(b"HevcForcePictureType");
+#[cfg(windows)]
+const HEVC_INSERT_HEADER_W: [u16; 17] = wide_ascii(b"HevcInsertHeader");
+#[cfg(windows)]
+const AVC_FORCE_PICTURE_TYPE_W: [u16; 17] = wide_ascii(b"ForcePictureType");
+#[cfg(windows)]
+const AVC_INSERT_SPS_W: [u16; 10] = wide_ascii(b"InsertSPS");
+#[cfg(windows)]
+const AVC_INSERT_PPS_W: [u16; 10] = wide_ascii(b"InsertPPS");
+#[cfg(windows)]
+const HEVC_FRAME_RATE_W: [u16; 14] = wide_ascii(b"HevcFrameRate");
+#[cfg(windows)]
+const AVC_FRAME_RATE_W: [u16; 10] = wide_ascii(b"FrameRate");
+
 /// NV12 input path: BGRA -> NV12 by `ID3D11VideoProcessor` (BT.709 limited). The conversion normally
 /// runs in the capture (`capture_win`) straight from the duplication surface, so frames arrive
 /// already NV12 and the local ring is only kept for fallback frames (CPU/BGRA copy path).
@@ -1188,6 +1297,8 @@ struct Nv12Input {
     fps: u32,
     /// Consecutive frames that arrived already converted by the capture.
     pre_streak: u32,
+    /// Cached NV12 surface for repeated static/heartbeat BGRA frames (`(frame_seq, tex, lease)`).
+    cached_frame: Option<(u64, ID3D11Texture2D, crate::gpu_sync::Lease)>,
 }
 
 #[cfg(windows)]
@@ -1199,21 +1310,49 @@ impl Nv12Input {
             ring: Some(ring),
             fps,
             pre_streak: 0,
+            cached_frame: None,
         }
     }
 
     fn passthrough_only(device: &ID3D11Device, out_size: (u32, u32), fps: u32) -> Self {
-        Self { device: device.clone(), ring: None, out_size, fps, pre_streak: 0 }
+        Self {
+            device: device.clone(),
+            ring: None,
+            out_size,
+            fps,
+            pre_streak: 0,
+            cached_frame: None,
+        }
     }
 
-    fn convert(&mut self, src: &ID3D11Texture2D, in_w: u32, in_h: u32) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
+    fn convert(
+        &mut self,
+        src: &ID3D11Texture2D,
+        in_w: u32,
+        in_h: u32,
+        frame_seq: Option<u64>,
+    ) -> Result<(ID3D11Texture2D, crate::gpu_sync::Lease, f64)> {
         self.pre_streak = 0;
+        if let Some(seq) = frame_seq {
+            if let Some((c_seq, c_tex, c_lease)) = &self.cached_frame {
+                if *c_seq == seq {
+                    return Ok((c_tex.clone(), c_lease.clone(), 0.0));
+                }
+            }
+        }
         let stale = self.ring.as_ref().is_none_or(|r| r.in_size != (in_w, in_h));
         if stale {
+            self.cached_frame = None;
             self.ring = Some(D3dNv12Ring::new(&self.device, (in_w, in_h), self.out_size, self.fps)?);
         }
         match self.ring.as_mut() {
-            Some(r) => r.convert(src),
+            Some(r) => {
+                let (t, l, waited) = r.convert(src)?;
+                if let Some(seq) = frame_seq {
+                    self.cached_frame = Some((seq, t.clone(), l.clone()));
+                }
+                Ok((t, l, waited))
+            }
             None => Err(HostError::Encoder("amf: NV12 ring missing".into())),
         }
     }
@@ -1222,11 +1361,14 @@ impl Nv12Input {
     /// (4 x 7.4 MB of VRAM) is released; it is rebuilt on demand if a BGRA frame shows up again.
     fn note_preconverted(&mut self) {
         self.pre_streak = self.pre_streak.saturating_add(1);
-        if self.pre_streak == 3 && self.ring.take().is_some() {
-            log(
-                crate::control::Level::Info,
-                "amf: frames are converted to NV12 in capture; local VideoProcessor ring released",
-            );
+        if self.pre_streak == 3 {
+            self.cached_frame = None;
+            if self.ring.take().is_some() {
+                log(
+                    crate::control::Level::Info,
+                    "amf: frames are converted to NV12 in capture; local VideoProcessor ring released",
+                );
+            }
         }
     }
 }
@@ -1266,6 +1408,7 @@ impl InputPath {
         in_h: u32,
         preconverted: bool,
         frame_lease: Option<crate::gpu_sync::Lease>,
+        frame_seq: Option<u64>,
     ) -> Result<(ID3D11Texture2D, Option<crate::gpu_sync::Lease>)> {
         match self {
             InputPath::BgraDirect { size } => {
@@ -1298,7 +1441,7 @@ impl InputPath {
                     n.note_preconverted();
                     Ok((src.clone(), frame_lease))
                 } else {
-                    let (t, l, _) = n.convert(src, in_w, in_h)?;
+                    let (t, l, _) = n.convert(src, in_w, in_h, frame_seq)?;
                     Ok((t, Some(l)))
                 }
             }
@@ -1329,7 +1472,11 @@ pub struct AmfEncoder {
     cfg: EncoderConfig,
     runtime_version: String,
     frame_no: u64,
+    next_pts_100ns: i64,
+    next_submit_seq: u64,
     logged_sps: bool,
+    cached_csd: Vec<u8>,
+    drain_msgs: Vec<DrainMsg>,
     /// Frame rate the rate controller currently assumes (follows the delivered fps, see
     /// [`AmfEncoder::set_rate_control_fps`]); `cfg.fps` stays the nominal / PTS rate.
     rc_fps: u32,
@@ -1410,6 +1557,31 @@ impl AmfEncoder {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
+            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                if let Ok(adapter) = dxgi_dev.GetAdapter() {
+                    if let Ok(desc) = adapter.GetDesc() {
+                        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..len]);
+                        if desc.VendorId != 0x1002 {
+                            log(
+                                crate::control::Level::Warn,
+                                &format!(
+                                    "amf: capture D3D11 adapter is '{name}' (vendor=0x{:04x}, device=0x{:04x}, not AMD 0x1002)",
+                                    desc.VendorId, desc.DeviceId
+                                ),
+                            );
+                        } else {
+                            log(
+                                crate::control::Level::Info,
+                                &format!(
+                                    "amf: matched AMD D3D11 adapter '{name}' (device=0x{:04x}) for {}x{}",
+                                    desc.DeviceId, cfg.width, cfg.height
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let fps_nominal = cfg.fps.max(1);
@@ -1484,7 +1656,7 @@ impl AmfEncoder {
         } else {
             None
         };
-        let enc = Self {
+        let mut enc = Self {
             drain,
             encoder,
             context,
@@ -1494,7 +1666,11 @@ impl AmfEncoder {
             cfg,
             runtime_version: lib.version_string(),
             frame_no: 0,
+            next_pts_100ns: 0,
+            next_submit_seq: 1,
             logged_sps: false,
+            cached_csd: Vec::new(),
+            drain_msgs: Vec::with_capacity(8),
             rc_fps: fps_nominal,
             rc_fps_unsupported: false,
             logged_preconverted: false,
@@ -1507,9 +1683,10 @@ impl AmfEncoder {
             skipped: false,
             key_mismatch_streak: 0,
         };
+        enc.refresh_extradata();
         log(
             crate::control::Level::Info,
-            &format!("amf: initialized {} ({})", codec.as_str(), enc.describe()),
+            &format!("amf: initialized {} ({}, csd={}B)", codec.as_str(), enc.describe(), enc.cached_csd.len()),
         );
         let mode = if enc.pipelined && enc.drain.is_some() {
             format!("pipelined+drain (depth {}, QueryOutput timeout {DRAIN_QUERY_TIMEOUT_MS} ms)", enc.depth)
@@ -1538,6 +1715,7 @@ impl AmfEncoder {
             .ok_or_else(|| HostError::Encoder("amf: requires a D3D11 GPU frame".into()))?;
         let out_size = (cfg.width, cfg.height);
         let in_size = (sample.width, sample.height);
+        let need_crop = nv12_aligned(out_size.0, out_size.1) != out_size;
         if let Some(sz) = sample.nv12_size() {
             if sz != out_size {
                 return Err(HostError::Encoder(format!(
@@ -1546,12 +1724,18 @@ impl AmfEncoder {
                 )));
             }
             let test_surf = context.create_surface_from_dx11_native(sample_tex.as_raw())?;
+            if need_crop {
+                let _ = test_surf.set_crop(0, 0, cfg.width as i32, cfg.height as i32);
+            }
             drop(test_surf);
             return Ok(Nv12Input::passthrough_only(device, out_size, cfg.fps));
         }
         let mut ring = D3dNv12Ring::new(device, in_size, out_size, cfg.fps)?;
         let (first, _first_lease, _) = ring.convert(sample_tex)?;
         let test_surf = context.create_surface_from_dx11_native(first.as_raw())?;
+        if need_crop {
+            let _ = test_surf.set_crop(0, 0, cfg.width as i32, cfg.height as i32);
+        }
         drop(test_surf);
         Ok(Nv12Input::with_ring(device, ring, cfg.fps))
     }
@@ -1951,7 +2135,7 @@ impl AmfEncoder {
             match (res, maybe_data) {
                 (AMF_OK, Some(data)) => {
                     let buf = data.query_buffer()?;
-                    return Ok(Some(buf.copy_bytes()));
+                    return Ok(Some(buf.copy_bytes_with_headroom(256)));
                 }
                 (AMF_REPEAT, _) => {
                     if start.elapsed() >= max_wait {
@@ -1969,6 +2153,18 @@ impl AmfEncoder {
                 }
                 (AMF_EOF, _) | (AMF_OK, None) => return Ok(None),
                 (other, _) => return Err(amf_err("Component::QueryOutput", other)),
+            }
+        }
+    }
+
+    fn refresh_extradata(&mut self) {
+        let hevc = self.codec == AmfCodec::Hevc;
+        let prop = if hevc { HEVC_EXTRADATA } else { AVC_EXTRADATA };
+        if let Some(raw) = self.encoder.get_extradata_bytes(prop) {
+            if let Some(csd) = super::extradata_to_annexb(hevc, &raw) {
+                if self.cached_csd != csd {
+                    self.cached_csd = csd;
+                }
             }
         }
     }
@@ -2031,29 +2227,30 @@ impl AmfEncoder {
         }
         let (ring_tex, lease) = self
             .input
-            .prepare(src_tex, frame.width, frame.height, pre.is_some(), frame.lease())?;
+            .prepare(src_tex, frame.width, frame.height, pre.is_some(), frame.lease(), frame.frame_seq())?;
         let surface = self.context.create_surface_from_dx11_native(ring_tex.as_raw())?;
         if self.input.needs_crop() {
             let _ = surface.set_crop(0, 0, self.cfg.width as i32, self.cfg.height as i32);
         }
 
-        let fps = self.cfg.fps.max(1) as u64;
-        let pts_100ns = (self.frame_no * 10_000_000 / fps) as amf_pts;
+        let fps = self.cfg.fps.max(1) as i64;
+        let pts_100ns = self.next_pts_100ns as amf_pts;
         let dur_100ns = (10_000_000 / fps) as amf_pts;
+        self.next_pts_100ns = self.next_pts_100ns.saturating_add(dur_100ns);
         surface.set_pts(pts_100ns);
         surface.set_duration(dur_100ns);
 
         if force_idr || self.frame_no == 0 {
             let (r1, r2, r3) = match self.codec {
                 AmfCodec::Hevc => (
-                    surface.set_property(HEVC_FORCE_PICTURE_TYPE, AMFVariantStruct::from_i64(HEVC_PICTURE_TYPE_IDR)),
-                    surface.set_property(HEVC_INSERT_HEADER, AMFVariantStruct::from_bool(true)),
+                    surface.set_property_w(&HEVC_FORCE_PICTURE_TYPE_W, AMFVariantStruct::from_i64(HEVC_PICTURE_TYPE_IDR)),
+                    surface.set_property_w(&HEVC_INSERT_HEADER_W, AMFVariantStruct::from_bool(true)),
                     AMF_OK,
                 ),
                 AmfCodec::H264 => (
-                    surface.set_property(AVC_FORCE_PICTURE_TYPE, AMFVariantStruct::from_i64(AVC_PICTURE_TYPE_IDR)),
-                    surface.set_property(AVC_INSERT_SPS, AMFVariantStruct::from_bool(true)),
-                    surface.set_property(AVC_INSERT_PPS, AMFVariantStruct::from_bool(true)),
+                    surface.set_property_w(&AVC_FORCE_PICTURE_TYPE_W, AMFVariantStruct::from_i64(AVC_PICTURE_TYPE_IDR)),
+                    surface.set_property_w(&AVC_INSERT_SPS_W, AMFVariantStruct::from_bool(true)),
+                    surface.set_property_w(&AVC_INSERT_PPS_W, AMFVariantStruct::from_bool(true)),
                 ),
             };
             if r1 != AMF_OK || r2 != AMF_OK || r3 != AMF_OK {
@@ -2109,12 +2306,11 @@ impl AmfEncoder {
     pub fn encode_frame_units(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<super::EncodedUnit>> {
         if !self.pipelined {
             let submitted = std::time::Instant::now();
-            let key = force_idr || self.frame_no == 0;
             let data = self.encode_frame(frame, force_idr)?;
             return Ok(if data.is_empty() {
                 Vec::new()
             } else {
-                let key = self.resolve_key(key, &data);
+                let key = super::annexb_is_key(self.codec == AmfCodec::Hevc, &data).unwrap_or(false);
                 vec![super::EncodedUnit { data, key, submitted, done: std::time::Instant::now() }]
             });
         }
@@ -2148,10 +2344,27 @@ impl AmfEncoder {
         let key = force || self.frame_no == 0;
         let (surface, lease) = self.make_surface(frame, force)?;
         let submitted = std::time::Instant::now();
+        let seq = self.next_submit_seq;
+        self.next_submit_seq = self.next_submit_seq.wrapping_add(1).max(1);
+        // Push before `SubmitInput` when `DrainWorker` is active so the background drain thread
+        // never sees a finished output before its `PendingFrame` exists in `d.pending`.
+        let mut lease = lease;
+        if let Some(d) = &self.drain {
+            d.push_pending(PendingFrame { seq, key, submitted, _lease: lease.take() });
+        }
         let mut submit_res = self.encoder.submit_input(surface.as_data_ptr());
         if submit_res == AMF_INPUT_FULL {
+            let cancelled = self.drain.as_ref().and_then(|d| d.cancel_pending(seq));
             // Input queue full: read one output to make room, then retry once.
             self.collect_outputs(&mut out, std::time::Duration::from_millis(10))?;
+            if let Some(d) = &self.drain {
+                d.push_pending(cancelled.unwrap_or(PendingFrame {
+                    seq,
+                    key,
+                    submitted,
+                    _lease: None,
+                }));
+            }
             submit_res = self.encoder.submit_input(surface.as_data_ptr());
         }
         // Release our wrapper ref immediately; AMF retains its own ref until HW encode completes.
@@ -2163,19 +2376,24 @@ impl AmfEncoder {
             AMF_OK | AMF_NEED_MORE_INPUT => {
                 self.want_idr = false;
                 self.frame_no += 1;
-                let pf = PendingFrame { key, submitted, _lease: lease };
-                if let Some(d) = &self.drain {
-                    d.push_pending(pf);
-                } else {
-                    self.pending.push_back(pf);
+                if self.drain.is_none() {
+                    self.pending.push_back(PendingFrame { seq, key, submitted, _lease: lease });
                 }
             }
             AMF_INPUT_FULL => {
+                if let Some(d) = &self.drain {
+                    d.cancel_pending(seq);
+                }
                 self.want_idr = key;
                 self.skipped = true;
                 crate::health::on_encoder_skipped();
             }
-            other => return Err(amf_err("Component::SubmitInput", other)),
+            other => {
+                if let Some(d) = &self.drain {
+                    d.cancel_pending(seq);
+                }
+                return Err(amf_err("Component::SubmitInput", other));
+            }
         }
         if self.drain.is_some() {
             self.collect_drain_outputs(&mut out, std::time::Duration::ZERO)?;
@@ -2192,20 +2410,18 @@ impl AmfEncoder {
         Ok(out)
     }
 
-    /// The key flag the client will see: what the bitstream really contains, not what was asked for. A forced
-    /// IDR the driver silently turned into a plain P frame would otherwise be labelled "key" (the client then
-    /// clears its wait-for-IDR state on a frame that heals nothing); the force is repeated on the next frame
-    /// (at most 3 times in a row, so a driver that never emits the IDR NAL type cannot make every frame intra).
+    /// The key flag the client will see: strictly derived from Annex-B VCL NALs in `data`,
+    /// never trusting `requested` for P-slices or non-VCL packets. If a forced IDR did not
+    /// produce an IRAP/IDR slice, re-arms `want_idr` up to 3 times in a row.
     fn resolve_key(&mut self, requested: bool, data: &[u8]) -> bool {
-        let Some(real) = super::annexb_is_key(self.codec == AmfCodec::Hevc, data) else {
-            return requested;
-        };
-        if real == requested {
+        let hevc = self.codec == AmfCodec::Hevc;
+        let real = super::annexb_is_key(hevc, data);
+        if real == Some(true) {
             self.key_mismatch_streak = 0;
-            return real;
+            return true;
         }
-        if real {
-            return true; // an IDR nobody asked for (GOP boundary): harmless, the client takes it as a resync point
+        if !requested {
+            return false;
         }
         crate::health::on_key_mismatch();
         self.key_mismatch_streak += 1;
@@ -2215,14 +2431,28 @@ impl AmfEncoder {
                 &format!("amf: IDR was forced but the output has no IDR NAL (streak {}); forcing again on the next frame", self.key_mismatch_streak),
             );
             self.want_idr = true;
-            false
-        } else {
-            requested // give up re-forcing: trust the request rather than loop on intra frames
         }
+        false
+    }
+
+    fn finalize_output(&mut self, data: &mut Vec<u8>, requested_key: bool) -> bool {
+        self.log_first_sps(data);
+        if self.cached_csd.is_empty() {
+            self.refresh_extradata();
+        }
+        let hevc = self.codec == AmfCodec::Hevc;
+        let key = self.resolve_key(requested_key, data);
+        if key {
+            super::ensure_inband_csd(hevc, data, &mut self.cached_csd);
+        } else {
+            super::learn_csd_from_annexb(hevc, data, &mut self.cached_csd);
+        }
+        key
     }
 
     fn collect_drain_outputs(&mut self, out: &mut Vec<super::EncodedUnit>, max_wait: std::time::Duration) -> Result<()> {
-        let mut msgs = Vec::new();
+        let mut msgs = std::mem::take(&mut self.drain_msgs);
+        msgs.clear();
         if let Some(d) = &self.drain {
             while let Ok(m) = d.rx.try_recv() {
                 msgs.push(m);
@@ -2237,23 +2467,31 @@ impl AmfEncoder {
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        self.drain_msgs = msgs;
                         return Err(HostError::Encoder("amf: drain thread exited unexpectedly".into()));
                     }
                 }
             }
         }
-        for m in msgs {
+        let mut drain_err = None;
+        for m in msgs.drain(..) {
             match m {
-                DrainMsg::Output { data, key, submitted, vcn_done } => {
+                DrainMsg::Output { mut data, key, submitted, vcn_done } => {
                     if let Some(d) = &self.drain {
                         d.note_collected();
                     }
-                    self.log_first_sps(&data);
-                    let key = self.resolve_key(key, &data);
+                    let key = self.finalize_output(&mut data, key);
                     out.push(super::EncodedUnit { data, key, submitted, done: vcn_done });
                 }
-                DrainMsg::Error(e) => return Err(HostError::Encoder(e)),
+                DrainMsg::Error(e) => {
+                    drain_err = Some(e);
+                    break;
+                }
             }
+        }
+        self.drain_msgs = msgs;
+        if let Some(e) = drain_err {
+            return Err(HostError::Encoder(e));
         }
         if out.is_empty() {
             if let Some(d) = &self.drain {
@@ -2273,10 +2511,9 @@ impl AmfEncoder {
         let mut wait = max_wait;
         while !self.pending.is_empty() {
             match self.drain_one_output_wait(wait)? {
-                Some(bytes) => {
-                    self.log_first_sps(&bytes);
+                Some(mut bytes) => {
                     if let Some(p) = self.pending.pop_front() {
-                        let key = self.resolve_key(p.key, &bytes);
+                        let key = self.finalize_output(&mut bytes, p.key);
                         out.push(super::EncodedUnit { data: bytes, key, submitted: p.submitted, done: std::time::Instant::now() });
                     }
                     wait = std::time::Duration::ZERO;
@@ -2297,7 +2534,8 @@ impl AmfEncoder {
 
     /// Encodes one GPU frame into an Annex-B HEVC or H.264 bitstream.
     pub fn encode_frame(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>> {
-        let (surface, lease) = self.make_surface(frame, force_idr)?;
+        let force = force_idr || self.want_idr || self.frame_no == 0;
+        let (surface, lease) = self.make_surface(frame, force)?;
         // Synchronous mode: a QueryOutput timeout can return before the VCN is done with the input;
         // keep the last few submissions' slots reserved so they are not rewritten under it.
         self.sync_hold.push_back(lease);
@@ -2315,13 +2553,22 @@ impl AmfEncoder {
 
         match submit_res {
             AMF_OK | AMF_NEED_MORE_INPUT => {
+                self.want_idr = false;
                 self.frame_no += 1;
             }
             AMF_INPUT_FULL => {
                 // Transient backpressure: return whatever we drained (if any) without failing the encoder.
+                self.want_idr = force;
                 self.skipped = true;
                 crate::health::on_encoder_skipped();
-                return Ok(if force_idr { Vec::new() } else { drained.unwrap_or_default() });
+                return Ok(if force {
+                    Vec::new()
+                } else if let Some(mut bytes) = drained {
+                    let _ = self.finalize_output(&mut bytes, false);
+                    bytes
+                } else {
+                    Vec::new()
+                });
             }
             other => return Err(amf_err("Component::SubmitInput", other)),
         }
@@ -2332,11 +2579,18 @@ impl AmfEncoder {
             std::time::Duration::from_millis(25)
         };
         match self.drain_one_output_wait(wait)? {
-            Some(bytes) => {
-                self.log_first_sps(&bytes);
+            Some(mut bytes) => {
+                let _ = self.finalize_output(&mut bytes, force);
                 Ok(bytes)
             }
-            None => Ok(if force_idr { Vec::new() } else { drained.unwrap_or_default() }),
+            None => Ok(if force {
+                Vec::new()
+            } else if let Some(mut bytes) = drained {
+                let _ = self.finalize_output(&mut bytes, false);
+                bytes
+            } else {
+                Vec::new()
+            }),
         }
     }
 
@@ -2394,11 +2648,11 @@ impl AmfEncoder {
         if self.rc_fps_unsupported {
             return Ok(false);
         }
-        let key = match self.codec {
-            AmfCodec::Hevc => HEVC_FRAME_RATE,
-            AmfCodec::H264 => AVC_FRAME_RATE,
+        let key_w: &[u16] = match self.codec {
+            AmfCodec::Hevc => &HEVC_FRAME_RATE_W,
+            AmfCodec::H264 => &AVC_FRAME_RATE_W,
         };
-        let r = self.encoder.set_property(key, AMFVariantStruct::from_rate(fps, 1));
+        let r = self.encoder.set_property_w(key_w, AMFVariantStruct::from_rate(fps, 1));
         if r != AMF_OK {
             self.rc_fps_unsupported = true;
             log(
@@ -2418,6 +2672,36 @@ impl AmfEncoder {
         }
         crate::logfile::write_line("debug", &format!("amf: rate-control frame rate {old} -> {fps} fps (target {} fps)", self.cfg.fps));
         Ok(true)
+    }
+
+    /// Updates nominal FPS and target bitrate in-place without rebuilding AMF.
+    pub fn update_rate(&mut self, fps: u32, bitrate_bps: u32) -> bool {
+        let fps = fps.clamp(1, 240);
+        if fps != self.cfg.fps {
+            if self.rc_fps_unsupported {
+                return false;
+            }
+            let key_w: &[u16] = match self.codec {
+                AmfCodec::Hevc => &HEVC_FRAME_RATE_W,
+                AmfCodec::H264 => &AVC_FRAME_RATE_W,
+            };
+            let r = self.encoder.set_property_w(key_w, AMFVariantStruct::from_rate(fps, 1));
+            if r != AMF_OK {
+                self.rc_fps_unsupported = true;
+                log(
+                    crate::control::Level::Warn,
+                    &format!("amf: live FrameRate update ({} -> {fps}) rejected ({}, {r})", self.cfg.fps, result_name(r)),
+                );
+                return false;
+            }
+            self.cfg.fps = fps;
+            self.rc_fps = fps;
+        }
+        matches!(self.set_bitrate_live(bitrate_bps), Ok(true))
+    }
+
+    pub fn encoded_size(&self) -> (u32, u32) {
+        (self.cfg.width, self.cfg.height)
     }
 
     /// `Some(encode size)` when frames can (and should) be handed over already converted to NV12

@@ -304,7 +304,7 @@ impl MtOpenH264 {
         }
 
         let cap = self.bs_info.iFrameSizeInBytes.max(0) as usize;
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::with_capacity(cap + 128);
         let layer_count = (self.bs_info.iLayerNum.max(0) as usize).min(self.bs_info.sLayerInfo.len());
 
         for layer in self.bs_info.sLayerInfo.iter().take(layer_count) {

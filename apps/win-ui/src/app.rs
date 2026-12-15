@@ -118,6 +118,8 @@ pub struct App {
     started_during_install: bool,
     /// Launched with `--minimized` (autostart): minimize the window on the first frame.
     minimize_first_frame: bool,
+    /// True while the window is hidden to the system tray (`ViewportCommand::Visible(false)`).
+    window_hidden: bool,
     /// "Benchmark" page state (scripted run, test pattern window, last result).
     bench: crate::bench::BenchUi,
 }
@@ -201,6 +203,12 @@ fn low1_color(low1: f32, target: f32) -> Color32 {
         r if r >= 0.6 => Color32::from_rgb(235, 170, 40),
         _ => Color32::from_rgb(225, 70, 70),
     }
+}
+
+/// Only transient handoff states (`Starting` / `Connecting`) animate when the window is visible;
+/// `Waiting`, `Streaming`, `Idle`, `Error`, and hidden/minimized windows do zero idle repaints.
+fn should_pulse_status(view: View, hidden: bool) -> bool {
+    !hidden && matches!(view, View::Starting | View::Connecting)
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {
@@ -319,6 +327,7 @@ impl App {
             pending_auto_share,
             started_during_install: false,
             minimize_first_frame: minimized && !demo,
+            window_hidden: false,
             bench: Default::default(),
         };
         if !demo {
@@ -373,7 +382,9 @@ impl App {
         if demo {
             app.cfg = Config::default();
             app.start();
-            app.demo.as_mut().unwrap().started -= Duration::from_secs(5);
+            if let Some(d) = app.demo.as_mut() {
+                d.started -= Duration::from_secs(5);
+            }
         }
         app.update_tray_tooltip();
         app
@@ -862,6 +873,7 @@ impl App {
         for act in actions {
             match act {
                 crate::tray::TrayAction::Show => {
+                    self.window_hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -873,6 +885,10 @@ impl App {
                 }
             }
         }
+    }
+
+    fn is_window_hidden(&self, ctx: &egui::Context) -> bool {
+        self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true))
     }
 
     fn update_tray_tooltip(&mut self) {
@@ -1255,12 +1271,13 @@ impl App {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
                 let c = r.center();
-                let t = ui.input(|i| i.time) as f32;
-                let pulsing = matches!(v, View::Starting | View::Waiting | View::Connecting);
+                let hidden = self.is_window_hidden(ui.ctx());
+                let pulsing = should_pulse_status(v, hidden);
                 if pulsing {
+                    let t = ui.input(|i| i.time) as f32;
                     let k = (t * 2.0).sin() * 0.5 + 0.5;
                     ui.painter().circle_filled(c, 22.0 + 9.0 * k, color.gamma_multiply(0.18));
-                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
                 } else {
                     ui.painter().circle_filled(c, 30.0, color.gamma_multiply(0.18));
                 }
@@ -2216,8 +2233,12 @@ impl eframe::App for App {
         self.bench_step(ctx);
         self.poll_tray(ctx);
         self.update_tray_tooltip();
+        if ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.window_hidden = false;
+        }
         if std::mem::take(&mut self.minimize_first_frame) {
             if self.cfg.minimize_to_tray && self.tray.is_some() {
+                self.window_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -2226,6 +2247,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && self.cfg.minimize_to_tray && !self.really_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.tray.is_some() {
+                self.window_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -2281,6 +2303,19 @@ mod tests {
         assert_eq!(effective_target_fps(120, "openh264"), 60.0);
         assert_eq!(effective_target_fps(120, "mf-hevc-hw"), 120.0);
         assert_eq!(effective_target_fps(30, "openh264"), 30.0);
+    }
+
+    #[test]
+    fn status_pulse_skips_idle_waiting_and_hidden_window() {
+        assert!(should_pulse_status(View::Starting, false));
+        assert!(should_pulse_status(View::Connecting, false));
+        assert!(!should_pulse_status(View::Waiting, false));
+        assert!(!should_pulse_status(View::Streaming, false));
+        assert!(!should_pulse_status(View::Idle, false));
+        assert!(!should_pulse_status(View::Error, false));
+        // Never pulse when hidden to tray / minimized
+        assert!(!should_pulse_status(View::Starting, true));
+        assert!(!should_pulse_status(View::Connecting, true));
     }
 
     #[test]

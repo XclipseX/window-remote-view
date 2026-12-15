@@ -212,7 +212,14 @@ impl ControlMessage {
                     hot_y,
                     rgba,
                 } => {
-                    let expected = usize::from(*w) * usize::from(*h) * 4;
+                    let expected = usize::from(*w)
+                        .checked_mul(usize::from(*h))
+                        .and_then(|px| px.checked_mul(4))
+                        .ok_or(ProtoError::TooLarge {
+                            what: "cursor payload",
+                            len: usize::MAX,
+                            max: MAX_CONTROL_PAYLOAD,
+                        })?;
                     if rgba.len() != expected {
                         return Err(ProtoError::LengthMismatch {
                             expected,
@@ -328,7 +335,14 @@ impl ControlMessage {
                 let h = r.u16()?;
                 let hot_x = r.u16()?;
                 let hot_y = r.u16()?;
-                let expected = usize::from(w) * usize::from(h) * 4;
+                let expected = usize::from(w)
+                    .checked_mul(usize::from(h))
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or(ProtoError::TooLarge {
+                        what: "cursor payload",
+                        len: usize::MAX,
+                        max: MAX_CONTROL_PAYLOAD,
+                    })?;
                 if r.remaining() != expected {
                     return Err(ProtoError::LengthMismatch {
                         expected,

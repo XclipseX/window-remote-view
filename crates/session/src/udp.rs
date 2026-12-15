@@ -42,6 +42,7 @@ impl UdpIo {
     /// inside a tokio runtime.
     pub fn bind(addr: SocketAddr, peer: Option<SocketAddr>) -> io::Result<(Self, UdpSocket)> {
         let std_sock = StdUdpSocket::bind(addr)?;
+        let _ = rv_transport::sockopt::tune_udp(&std_sock, rv_transport::sockopt::DEFAULT_UDP_BUF_BYTES);
         std_sock.set_nonblocking(true)?;
         let recv = UdpSocket::from_std(std_sock.try_clone()?)?;
         Ok((
@@ -70,7 +71,7 @@ impl UdpIo {
 
 impl DatagramIo for UdpIo {
     fn send(&mut self, buf: &[u8]) {
-        let peer = *self.peer.lock().unwrap();
+        let peer = *self.peer.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = peer {
             match self.socket.send_to(buf, p) {
                 Ok(_) => {

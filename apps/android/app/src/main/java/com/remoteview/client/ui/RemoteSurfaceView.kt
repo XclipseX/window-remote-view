@@ -1,6 +1,7 @@
 package com.remoteview.client.ui
 
 import android.content.Context
+import android.graphics.PixelFormat
 import android.os.Build
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -50,6 +51,12 @@ class RemoteSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         isFocusableInTouchMode = true
         pivotX = 0f
         pivotY = 0f
+        // Giữ Surface đủ điều kiện quét trực tiếp HWC DEVICE overlay plane (~0% GPU shader composition):
+        // bề mặt đục (không alpha blending), không nền/không vẽ Canvas trên View, punch-hole dưới lớp UI/con trỏ.
+        background = null
+        setWillNotDraw(true)
+        setZOrderOnTop(false)
+        holder.setFormat(PixelFormat.OPAQUE)
         holder.addCallback(this)
     }
 
@@ -113,6 +120,7 @@ class RemoteSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         scaleY = zoom
         translationX = panX
         translationY = panY
+        if (alpha != 1f) alpha = 1f
         // Quy đổi (scale, translation) với pivot=(0,0) sang pivot tương đương để CursorOverlay khớp chính xác.
         val equivPivotX = if (zoom > 1.0001f) -panX / (zoom - 1f) else 0f
         val equivPivotY = if (zoom > 1.0001f) -panY / (zoom - 1f) else 0f
@@ -172,7 +180,10 @@ class RemoteSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     // ---- Surface
     private var pendingReady = false
-    override fun surfaceCreated(holder: SurfaceHolder) { pendingReady = true }
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        holder.setFormat(PixelFormat.OPAQUE)
+        pendingReady = true
+    }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         // Đổi kích thước (đổi tỉ lệ luồng, xoay) cùng một Surface thì không dựng lại decoder.
         if (pendingReady) {

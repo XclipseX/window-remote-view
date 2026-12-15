@@ -157,6 +157,9 @@ pub(super) struct FecCtl {
 }
 
 const FEC_FLOOR_LOSS: f32 = 0.02;
+/// Extra FEC parity headroom for Wi-Fi/LAN IDR keyframe bursts (a single lost shard of a
+/// 2800x1752 IDR forces a full RTT+re-IDR stall; PacedSender spreads the burst smoothly).
+pub(super) const LAN_KEYFRAME_FEC_FLOOR: f32 = 0.08;
 const FEC_CLEAN_FEEDBACKS_TO_DROP: u32 = 10;
 
 impl FecCtl {
@@ -164,13 +167,18 @@ impl FecCtl {
         Self { clean: 0 }
     }
 
-    /// Floor to apply right now (before any feedback: the full floor).
+    /// Floor to apply right now for delta frames (before any feedback: the full floor).
     pub(super) fn floor(&self) -> f32 {
         if self.clean >= FEC_CLEAN_FEEDBACKS_TO_DROP {
             0.0
         } else {
             FEC_FLOOR_LOSS
         }
+    }
+
+    /// Floor to apply for keyframe bursts on Wi-Fi/LAN (always >= 8%, even after clean delta windows).
+    pub(super) fn keyframe_floor(&self) -> f32 {
+        self.floor().max(LAN_KEYFRAME_FEC_FLOOR)
     }
 
     pub(super) fn on_feedback(&mut self, loss_permille: u16) {
@@ -235,12 +243,16 @@ mod tests {
     fn fec_floor_drops_after_clean_period_and_returns_on_loss() {
         let mut f = FecCtl::new();
         assert_eq!(f.floor(), FEC_FLOOR_LOSS);
+        assert_eq!(f.keyframe_floor(), LAN_KEYFRAME_FEC_FLOOR);
         for _ in 0..FEC_CLEAN_FEEDBACKS_TO_DROP {
             f.on_feedback(0);
         }
         assert_eq!(f.floor(), 0.0);
+        // Keyframe bursts remain protected even after clean delta windows.
+        assert_eq!(f.keyframe_floor(), LAN_KEYFRAME_FEC_FLOOR);
         f.on_feedback(10);
         assert_eq!(f.floor(), FEC_FLOOR_LOSS);
+        assert_eq!(f.keyframe_floor(), LAN_KEYFRAME_FEC_FLOOR);
     }
 
     #[test]

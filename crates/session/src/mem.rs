@@ -46,7 +46,7 @@ impl DatagramIo for MemIo {
             self.dropped += 1;
             return;
         }
-        self.q.lock().unwrap().push_back(buf.to_vec());
+        self.q.lock().unwrap_or_else(|e| e.into_inner()).push_back(buf.to_vec());
     }
 }
 
@@ -55,5 +55,5 @@ pub fn queue() -> Queue {
 }
 
 pub fn drain(q: &Queue) -> Vec<Vec<u8>> {
-    q.lock().unwrap().drain(..).collect()
+    q.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
 }

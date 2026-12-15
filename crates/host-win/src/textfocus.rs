@@ -180,7 +180,7 @@ pub fn run(
     while !stop() {
         if !ready() {
             tracker.reset();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(250));
             continue;
         }
         // Detached keyboard: polled every 3 s and re-sent each time (1 byte) so that a client that

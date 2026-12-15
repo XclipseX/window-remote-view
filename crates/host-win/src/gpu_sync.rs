@@ -235,30 +235,44 @@ pub use win::{GpuEvent, TearProbe};
 mod win {
     use super::*;
     use windows::core::BOOL;
+    use windows::Win32::Foundation::S_FALSE;
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
     /// `ID3D11Query(EVENT)` on the immediate context: "everything submitted so far has finished".
     pub struct GpuEvent {
-        ctx: ID3D11DeviceContext,
+        ctx: Option<ID3D11DeviceContext>,
         query: Option<ID3D11Query>,
         logged_timeout: bool,
     }
 
     impl GpuEvent {
         pub fn new(device: &ID3D11Device) -> Self {
-            let ctx = unsafe { device.GetImmediateContext() }.expect("immediate context");
-            let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
-            let mut q = None;
-            let query = match unsafe { device.CreateQuery(&desc, Some(&mut q)) } {
-                Ok(()) => q,
+            let ctx = match unsafe { device.GetImmediateContext() } {
+                Ok(c) => Some(c),
                 Err(e) => {
                     crate::control::log(
                         crate::control::Level::Warn,
-                        &format!("gpu-sync: ID3D11Query(EVENT) unavailable ({e}); falling back to Flush only"),
+                        &format!("gpu-sync: GetImmediateContext failed ({e}); sync disabled"),
                     );
                     None
                 }
+            };
+            let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut q = None;
+            let query = if ctx.is_some() {
+                match unsafe { device.CreateQuery(&desc, Some(&mut q)) } {
+                    Ok(()) => q,
+                    Err(e) => {
+                        crate::control::log(
+                            crate::control::Level::Warn,
+                            &format!("gpu-sync: ID3D11Query(EVENT) unavailable ({e}); falling back to Flush only"),
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
             };
             Self { ctx, query, logged_timeout: false }
         }
@@ -266,22 +280,39 @@ mod win {
         /// Submits everything queued (`Flush`) and, when [`sync_enabled`], waits until the GPU has
         /// executed it (bounded by [`WAIT_TIMEOUT`]). Returns the wait in milliseconds (0 = not waited).
         pub fn settle(&mut self) -> f64 {
+            let Some(ctx) = self.ctx.as_ref() else {
+                return 0.0;
+            };
             unsafe {
                 let Some(q) = self.query.as_ref().filter(|_| sync_enabled()) else {
-                    self.ctx.Flush();
+                    ctx.Flush();
                     return 0.0;
                 };
-                self.ctx.End(q);
-                self.ctx.Flush();
+                ctx.End(q);
+                ctx.Flush();
                 let t0 = Instant::now();
-                let mut spins = 0u32;
+                let mut yields = 0u32;
+                let flags = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
                 loop {
                     let mut done = BOOL(0);
-                    let _ = self.ctx.GetData(q, Some(&mut done as *mut BOOL as *mut _), std::mem::size_of::<BOOL>() as u32, 0);
-                    if done.as_bool() {
-                        let us = t0.elapsed().as_micros() as u64;
-                        note_wait(us, false);
-                        return us as f64 / 1000.0;
+                    match ctx.GetData(
+                        q,
+                        Some(&mut done as *mut BOOL as *mut _),
+                        std::mem::size_of::<BOOL>() as u32,
+                        flags,
+                    ) {
+                        Ok(()) if done.as_bool() => {
+                            let us = t0.elapsed().as_micros() as u64;
+                            note_wait(us, false);
+                            return us as f64 / 1000.0;
+                        }
+                        Ok(()) => {}
+                        Err(e) if e.code() == S_FALSE => {}
+                        Err(_) => {
+                            let us = t0.elapsed().as_micros() as u64;
+                            note_wait(us, false);
+                            return us as f64 / 1000.0;
+                        }
                     }
                     if t0.elapsed() >= WAIT_TIMEOUT {
                         let us = t0.elapsed().as_micros() as u64;
@@ -295,13 +326,11 @@ mod win {
                         }
                         return us as f64 / 1000.0;
                     }
-                    spins += 1;
-                    if spins < 64 {
-                        std::hint::spin_loop();
-                    } else if spins < 256 {
+                    yields += 1;
+                    if yields == 1 {
                         std::thread::yield_now();
                     } else {
-                        std::thread::sleep(Duration::from_micros(100));
+                        std::thread::sleep(Duration::from_micros(250));
                     }
                 }
             }
@@ -311,15 +340,18 @@ mod win {
     /// Reads a few pixels of a converted NV12 frame (staging copy) and tests for uniformity.
     pub struct TearProbe {
         device: ID3D11Device,
-        ctx: ID3D11DeviceContext,
+        ctx: Option<ID3D11DeviceContext>,
         staging: Option<(ID3D11Texture2D, (u32, u32))>,
         failed: bool,
     }
 
     impl TearProbe {
         pub fn new(device: &ID3D11Device) -> Self {
-            let ctx = unsafe { device.GetImmediateContext() }.expect("immediate context");
-            Self { device: device.clone(), ctx, staging: None, failed: false }
+            let (ctx, failed) = match unsafe { device.GetImmediateContext() } {
+                Ok(c) => (Some(c), false),
+                Err(_) => (None, true),
+            };
+            Self { device: device.clone(), ctx, staging: None, failed }
         }
 
         /// `visible` = the encode size (the texture may be larger: 64x16 aligned). `None` when the
@@ -328,6 +360,7 @@ mod win {
             if self.failed {
                 return None;
             }
+            let ctx = self.ctx.as_ref()?;
             unsafe {
                 let mut td = D3D11_TEXTURE2D_DESC::default();
                 nv12.GetDesc(&mut td);
@@ -354,9 +387,9 @@ mod win {
                     self.staging = t.map(|t| (t, size));
                 }
                 let st = &self.staging.as_ref()?.0;
-                self.ctx.CopyResource(st, nv12);
+                ctx.CopyResource(st, nv12);
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                if let Err(e) = self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)) {
+                if let Err(e) = ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)) {
                     self.failed = true;
                     crate::control::log(crate::control::Level::Warn, &format!("tear-test: Map of the NV12 staging texture failed ({e}); host tear check disabled"));
                     return None;
@@ -371,7 +404,7 @@ mod win {
                     let uv = uv_base.add((y / 2) * pitch + (x & !1));
                     out.push(Yuv(luma, *uv, *uv.add(1)));
                 }
-                self.ctx.Unmap(st, 0);
+                ctx.Unmap(st, 0);
                 Some(out)
             }
         }

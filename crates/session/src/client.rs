@@ -19,18 +19,19 @@ const MAX_RTT_SAMPLE_US: u64 = 10_000_000;
 const RTT_EWMA_ALPHA: f64 = 0.25;
 /// Sliding window of recent frame outcomes used for `loss_permille()`.
 const LOSS_WINDOW: usize = 100;
-/// First / maximum delay between loss-driven `RequestIdr`s (<= 2 per second at the start, backing
-/// off to one per 2 s while the loss goes on).
-const IDR_BACKOFF_MIN: Duration = Duration::from_millis(500);
+/// First / maximum delay between loss-driven `RequestIdr`s on unreliable (LAN UDP) links
+/// (150-250ms range at start, backing off to 2 s while loss persists).
+const IDR_BACKOFF_MIN: Duration = Duration::from_millis(200);
 const IDR_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// Requests spaced further apart than this start again at `IDR_BACKOFF_MIN`.
 const IDR_BACKOFF_RESET: Duration = Duration::from_secs(4);
-/// Reliable (USB) links: loss-driven requests start at 250 ms spacing (<= 4 per second) and back off to 1 s.
+/// Reliable (USB) links: loss-driven requests start at 250 ms spacing and back off to 1 s.
 const IDR_BACKOFF_MIN_RELIABLE: Duration = Duration::from_millis(250);
 const IDR_BACKOFF_MAX_RELIABLE: Duration = Duration::from_secs(1);
 /// An IDR was requested and no key frame has arrived this long afterwards (the request or the key frame was
 /// lost, or the host coalesced it): ask again (still subject to the backoff above).
-const IDR_REREQUEST_AFTER: Duration = Duration::from_millis(700);
+const IDR_REREQUEST_AFTER: Duration = Duration::from_millis(200);
+const IDR_REREQUEST_AFTER_RELIABLE: Duration = Duration::from_millis(700);
 /// msg3 is re-sent (UDP, no ack) this many times, this far apart, until the host answers.
 const MSG3_RESENDS: u8 = 3;
 const MSG3_RESEND_INTERVAL: Duration = Duration::from_millis(300);
@@ -125,12 +126,22 @@ pub struct ClientSession<I: DatagramIo> {
     frame_outcomes: VecDeque<bool>,
     /// Highest completed frame id (gap detection).
     last_frame_id: Option<u32>,
-    /// A frame was lost/evicted and no key frame has arrived since: ask for an IDR.
+    /// Strict `VideoConfig -> IDR` and gap-recovery gate: drop dependent P-frames until an `is_key` frame arrives.
+    await_key: bool,
+    /// True once a `RequestIdr` was sent for a non-key frame arriving before IDR in the current config epoch.
+    config_idr_requested: bool,
+    /// Current `(codec, width, height)` from `ControlMessage::StreamConfig`.
+    active_stream_config: Option<(u8, u16, u16)>,
+    /// Last full `ControlMessage::StreamConfig` received (to deduplicate UDP retransmissions).
+    last_stream_config: Option<ControlMessage>,
+    /// Fallback display size for legacy hosts that only send `DisplayConfigChange`.
+    active_display_size: Option<(u16, u16)>,
+    /// A frame was lost/evicted/gated and no key frame has arrived since: ask for an IDR.
     idr_pending: bool,
     idr_backoff: Duration,
     last_idr_req: Option<Instant>,
     idr_requests: u64,
-    /// A `RequestIdr` went out and no key frame has arrived since (re-asked after [`IDR_REREQUEST_AFTER`]).
+    /// A `RequestIdr` went out (or a config change expects an IDR) and no key frame has arrived since.
     idr_outstanding: bool,
     health: Arc<VideoHealth>,
     /// msg3 datagram kept for re-sending until the host sends something authenticated:
@@ -158,6 +169,11 @@ impl<I: DatagramIo> ClientSession<I> {
             last_evicted: 0,
             frame_outcomes: VecDeque::with_capacity(LOSS_WINDOW),
             last_frame_id: None,
+            await_key: true,
+            config_idr_requested: false,
+            active_stream_config: None,
+            last_stream_config: None,
+            active_display_size: None,
             idr_pending: false,
             idr_backoff: IDR_BACKOFF_MIN,
             last_idr_req: None,
@@ -171,6 +187,11 @@ impl<I: DatagramIo> ClientSession<I> {
     #[cfg(test)]
     pub(crate) fn idr_pending_for_test(&mut self) {
         self.idr_pending = true;
+    }
+
+    /// Return a delivered frame's `data` buffer to the reassembler pool for zero-alloc reuse.
+    pub fn recycle_frame_buf(&mut self, buf: Vec<u8>) {
+        self.reasm.recycle_buffer(buf);
     }
 
     /// Number of loss-driven IDR requests sent so far (diagnostics).
@@ -191,18 +212,27 @@ impl<I: DatagramIo> ClientSession<I> {
         }
     }
 
-    /// Ask the host for a key frame because a frame was lost / dropped / reordered (rate limited with backoff;
-    /// <= 4 per second on USB, <= 2 per second on Wi-Fi). Also on reliable links: the pipe itself never loses
-    /// bytes, but the host (full channel, encoder skip) or the decoder side can still drop a frame, and a P chain
-    /// with a hole shows as a frozen / corrupted block until the next IDR. Called from `tick`.
+    fn rerequest_delay(&self) -> Duration {
+        if self.reliable {
+            IDR_REREQUEST_AFTER_RELIABLE
+        } else {
+            IDR_REREQUEST_AFTER
+        }
+    }
+
+    /// Ask the host for a key frame because a frame was lost / dropped / reordered / gated (rate limited
+    /// with backoff; <= 4 per second on USB, starting at 200ms on Wi-Fi). Also on reliable links: the pipe
+    /// itself never loses bytes, but the host (full channel, encoder skip) or the decoder side can still
+    /// drop a frame, and a P chain with a hole shows as a frozen / corrupted block until the next IDR.
     fn maybe_request_idr(&mut self, now: Instant) {
         if !self.is_established() {
             return;
         }
+        let rerequest_after = self.rerequest_delay();
         // The request, or the key frame that answers it, can be lost or coalesced: keep asking until one arrives.
         if self.idr_outstanding
             && !self.idr_pending
-            && self.last_idr_req.is_some_and(|t| now.saturating_duration_since(t) >= IDR_REREQUEST_AFTER)
+            && self.last_idr_req.is_some_and(|t| now.saturating_duration_since(t) >= rerequest_after)
         {
             self.idr_pending = true;
             self.health.idr_resent.fetch_add(1, Ordering::Relaxed);
@@ -222,10 +252,19 @@ impl<I: DatagramIo> ClientSession<I> {
         if self.send_control_at(ControlMessage::RequestIdr, now).is_ok() {
             self.idr_pending = false;
             self.idr_outstanding = true;
+            self.config_idr_requested = true;
             self.last_idr_req = Some(now);
             self.idr_requests += 1;
             self.health.idr_sent.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Ensure an IDR is requested if one is not already in flight (used by worker JNI boundary guard).
+    pub fn ensure_idr_requested(&mut self, now: Instant) {
+        if !self.idr_outstanding {
+            self.idr_pending = true;
+        }
+        self.maybe_request_idr(now);
     }
 
     /// Mark whether this session runs over a reliable point-to-point link
@@ -302,6 +341,11 @@ impl<I: DatagramIo> ClientSession<I> {
         self.last_evicted = 0;
         self.frame_outcomes.clear();
         self.last_frame_id = None;
+        self.await_key = true;
+        self.config_idr_requested = false;
+        self.active_stream_config = None;
+        self.last_stream_config = None;
+        self.active_display_size = None;
         self.idr_pending = false;
         self.idr_outstanding = false;
         self.idr_backoff = self.backoff_bounds().0;
@@ -325,6 +369,7 @@ impl<I: DatagramIo> ClientSession<I> {
             self.record_frame_outcome(false);
         }
         if delta > 0 {
+            self.await_key = true;
             self.idr_pending = true;
             self.health.evicted.fetch_add(delta, Ordering::Relaxed);
         }
@@ -408,16 +453,63 @@ impl<I: DatagramIo> ClientSession<I> {
                 message: ControlMessage::Pong { ts_us },
                 ..
             }) => self.on_pong(ts_us, now),
-            Packet::Control(c) => self.events.push_back(ClientEvent::Control(c.message)),
+            Packet::Control(c) => self.on_control(c.message, now),
             Packet::Audio(a) => self.events.push_back(ClientEvent::Audio(a)),
             _ => {}
         }
         Ok(())
     }
 
+    fn on_control(&mut self, msg: ControlMessage, now: Instant) {
+        match &msg {
+            ControlMessage::StreamConfig { codec, width, height, .. } => {
+                if self.last_stream_config.as_ref() == Some(&msg) {
+                    // Exact duplicate UDP retransmission: already processed.
+                    return;
+                }
+                self.last_stream_config = Some(msg.clone());
+                let key = (*codec, *width, *height);
+                if self.active_stream_config != Some(key) {
+                    self.active_stream_config = Some(key);
+                    self.reasm.reset_epoch();
+                    self.meta.clear();
+                    self.last_frame_id = None;
+                    self.await_key = true;
+                    self.config_idr_requested = false;
+                    self.idr_pending = false;
+                    self.idr_outstanding = true;
+                    self.idr_backoff = self.backoff_bounds().0;
+                    self.last_idr_req = Some(now);
+                }
+            }
+            ControlMessage::DisplayConfigChange { w, h, .. } => {
+                if self.active_stream_config.is_none() && self.active_display_size != Some((*w, *h)) {
+                    self.active_display_size = Some((*w, *h));
+                    self.reasm.reset_epoch();
+                    self.meta.clear();
+                    self.last_frame_id = None;
+                    self.await_key = true;
+                }
+            }
+            _ => {}
+        }
+        self.events.push_back(ClientEvent::Control(msg));
+    }
+
     fn on_video(&mut self, vp: VideoPacket, now: Instant) {
         let (k, m) = (vp.data_k, vp.parity_m);
         let (id, ts, flags) = (vp.frame_id, vp.capture_ts_us, vp.codec_flags);
+        let vp_codec = flags & codec_flags::CODEC_MASK;
+        if let Some((cfg_codec, _, _)) = self.active_stream_config {
+            if vp_codec != 0 && vp_codec != cfg_codec {
+                // Stale shard from a previous StreamConfig epoch, or a new StreamConfig
+                // packet was dropped on UDP: gate P-frames and request recovery.
+                self.await_key = true;
+                self.idr_pending = true;
+                self.maybe_request_idr(now);
+                return;
+            }
+        }
         self.meta.entry(id).or_insert((ts, flags));
         // frame_len = padded size; the real length is the 4-byte prefix.
         let shard = Shard {
@@ -438,12 +530,19 @@ impl<I: DatagramIo> ClientSession<I> {
             if self.meta.len() > 512 {
                 self.meta.clear();
             }
-            let len = if buf.len() >= 4 { u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize } else { usize::MAX };
+            let len = if buf.len() >= 4 {
+                u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize
+            } else {
+                usize::MAX
+            };
             if buf.len() < 4 || len > buf.len() - 4 {
                 // A frame that cannot be decoded is a hole in the P chain like any other lost frame.
                 self.record_frame_outcome(false);
                 self.health.corrupt.fetch_add(1, Ordering::Relaxed);
+                self.await_key = true;
                 self.idr_pending = true;
+                self.maybe_request_idr(now);
+                self.reasm.recycle_buffer(buf);
                 return;
             }
             let keyframe = flags & codec_flags::FLAG_KEYFRAME != 0;
@@ -457,37 +556,67 @@ impl<I: DatagramIo> ClientSession<I> {
                     if !keyframe {
                         self.health.late_dropped.fetch_add(1, Ordering::Relaxed);
                         self.record_frame_outcome(false);
+                        self.await_key = true;
                         self.idr_pending = true;
+                        self.maybe_request_idr(now);
+                        self.reasm.recycle_buffer(buf);
                         return;
                     }
                     self.last_frame_id = Some(id);
                 } else {
                     if d > 1 && !keyframe {
+                        if !self.await_key {
+                            self.health.gaps.fetch_add(1, Ordering::Relaxed);
+                            self.health.missing_frames.fetch_add(u64::from(d - 1), Ordering::Relaxed);
+                            self.record_frame_outcome(false);
+                        }
+                        self.last_frame_id = Some(id);
+                        self.await_key = true;
                         self.idr_pending = true;
-                        self.health.gaps.fetch_add(1, Ordering::Relaxed);
-                        self.health.missing_frames.fetch_add(u64::from(d - 1), Ordering::Relaxed);
+                        self.maybe_request_idr(now);
+                        self.reasm.recycle_buffer(buf);
+                        return;
                     }
                     self.last_frame_id = Some(id);
                 }
             } else {
                 self.last_frame_id = Some(id);
             }
+
+            if self.await_key && !keyframe {
+                // Waiting for IDR (initial connect, VideoConfig change, or after loss): gate P-frame
+                // and auto-trigger RequestIdr if a non-key frame arrived first.
+                if !self.config_idr_requested {
+                    self.config_idr_requested = true;
+                    self.last_idr_req = None;
+                    self.idr_pending = true;
+                } else if !self.idr_outstanding {
+                    self.idr_pending = true;
+                }
+                self.maybe_request_idr(now);
+                self.reasm.recycle_buffer(buf);
+                return;
+            }
+
             self.record_frame_outcome(true);
             self.health.frames.fetch_add(1, Ordering::Relaxed);
             if keyframe {
-                // Recovered: older losses are superseded by this key frame.
+                // Recovered: older losses and config gates are satisfied by this key frame.
+                self.await_key = false;
+                self.config_idr_requested = true;
                 self.idr_pending = false;
                 self.idr_outstanding = false;
+                self.idr_backoff = self.backoff_bounds().0;
                 self.health.keyframes.fetch_add(1, Ordering::Relaxed);
             }
             // Strip the length prefix in place (one memmove, no second allocation + copy).
-            buf.truncate(4 + len);
-            buf.drain(..4);
+            buf.copy_within(4..4 + len, 0);
+            buf.truncate(len);
             self.events.push_back(ClientEvent::Frame(Frame {
                 frame_id: id,
                 capture_ts_us: ts,
                 keyframe,
-                codec: flags & codec_flags::CODEC_MASK,
+                codec: vp_codec,
                 data: buf,
             }));
         }
@@ -513,7 +642,7 @@ impl<I: DatagramIo> ClientSession<I> {
         }
         let State::WaitMsg2 { initiator, .. } = std::mem::replace(&mut self.state, State::Idle)
         else {
-            unreachable!()
+            return Err(SessionError::Handshake("unexpected msg2"));
         };
         let mut i = *initiator;
         let payload = i.read_message(msg)?;
@@ -538,6 +667,11 @@ impl<I: DatagramIo> ClientSession<I> {
         self.last_evicted = 0;
         self.frame_outcomes.clear();
         self.last_frame_id = None;
+        self.await_key = true;
+        self.config_idr_requested = false;
+        self.active_stream_config = None;
+        self.last_stream_config = None;
+        self.active_display_size = None;
         self.idr_pending = false;
         self.idr_outstanding = false;
         self.idr_backoff = self.backoff_bounds().0;
@@ -547,16 +681,11 @@ impl<I: DatagramIo> ClientSession<I> {
         Ok(())
     }
 
-    fn channel(&mut self) -> Result<&mut Channel> {
-        match &mut self.state {
-            State::Established(c) => Ok(c),
-            _ => Err(SessionError::NotEstablished),
-        }
-    }
-
     pub fn send_input(&mut self, event: InputEvent) -> Result<()> {
-        let dg = self.channel()?.input(event)?;
-        self.io.send(&dg);
+        let State::Established(ch) = &mut self.state else {
+            return Err(SessionError::NotEstablished);
+        };
+        ch.send_input(event, &mut self.io)?;
         self.last_tx = Instant::now();
         Ok(())
     }
@@ -566,8 +695,10 @@ impl<I: DatagramIo> ClientSession<I> {
     }
 
     fn send_control_at(&mut self, msg: ControlMessage, now: Instant) -> Result<()> {
-        let dg = self.channel()?.control(msg)?;
-        self.io.send(&dg);
+        let State::Established(ch) = &mut self.state else {
+            return Err(SessionError::NotEstablished);
+        };
+        ch.send_control(msg, &mut self.io)?;
         self.last_tx = now;
         Ok(())
     }
@@ -575,10 +706,16 @@ impl<I: DatagramIo> ClientSession<I> {
     /// Explicit key-frame request (e.g. the decoder's wait-for-IDR). Counts as the outstanding request, so the
     /// loss-driven path does not send a second one right behind it, and is re-asked if no key frame answers.
     pub fn request_idr(&mut self) -> Result<()> {
-        let now = Instant::now();
+        self.request_idr_at(Instant::now())
+    }
+
+    /// Like [`Self::request_idr`] with an explicit timestamp (tests).
+    pub fn request_idr_at(&mut self, now: Instant) -> Result<()> {
         self.send_control_at(ControlMessage::RequestIdr, now)?;
+        self.idr_backoff = self.backoff_bounds().0;
         self.idr_pending = false;
         self.idr_outstanding = true;
+        self.config_idr_requested = true;
         self.last_idr_req = Some(now);
         self.health.idr_sent.fetch_add(1, Ordering::Relaxed);
         Ok(())

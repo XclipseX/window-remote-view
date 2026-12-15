@@ -253,7 +253,7 @@ pub fn dist(v: &[f32]) -> Dist {
     }
     s.sort_by(|a, b| a.total_cmp(b));
     let mean = s.iter().map(|&x| f64::from(x)).sum::<f64>() / s.len() as f64;
-    Dist { n: s.len(), mean, p50: percentile(&s, 50.0), p95: percentile(&s, 95.0), p99: percentile(&s, 99.0), max: f64::from(*s.last().unwrap()) }
+    Dist { n: s.len(), mean, p50: percentile(&s, 50.0), p95: percentile(&s, 95.0), p99: percentile(&s, 99.0), max: f64::from(s.last().copied().unwrap_or(0.0)) }
 }
 
 fn r2(x: f64) -> f64 {

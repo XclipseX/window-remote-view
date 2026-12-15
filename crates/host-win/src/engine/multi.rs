@@ -32,14 +32,107 @@ static DEFERRED_IDR_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// With a Wi-Fi client streaming and no key frame for this long, force one (cheap on LAN; heals
 /// anything the client could not detect, e.g. a fully lost frame while the screen is static).
 const LAN_SAFETY_IDR: Duration = Duration::from_secs(5);
+/// If an unestablished AOA link receives 0 bytes for this long, arm ADB reverse in the background
+/// so Android's 3.5 s fallback switches seamlessly without a 2 s `WSAECONNREFUSED` drop.
+const AOA_SILENT_THRESHOLD: Duration = Duration::from_secs(2);
+/// An accepted ADB TCP connection that stays silent (0 bytes, no handshake) for 10 s is a dead probe.
+const ADB_HANDSHAKE_STALE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Responsiveness grace before a quiet established slot yields arbitration to an active peer.
+const USB_RESPONSIVE_GRACE: Duration = Duration::from_millis(2000);
+const LAN_RESPONSIVE_GRACE: Duration = Duration::from_millis(3500);
 
 /// What a client said in `Hello`.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HelloInfo {
     hevc: bool,
     max_w: u32,
     max_h: u32,
     max_fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClientArbitrationInput {
+    is_usb: bool,
+    established: bool,
+    paused: bool,
+    responsive: bool,
+    hello: Option<HelloInfo>,
+    quality: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArbitratedStream {
+    ready: bool,
+    all_paused: bool,
+    hevc: Option<bool>,
+    max_w: u32,
+    max_h: u32,
+    max_fps: u32,
+    quality: Option<u8>,
+}
+
+/// Pure multi-client arbitration: derives shared encoder inputs from live slots while ensuring
+/// unestablished, dead/unresponsive, or background-paused slots NEVER drag an active 120 Hz HEVC
+/// client down to a stale 60 Hz / H.264 default.
+fn arbitrate_clients(clients: &[ClientArbitrationInput]) -> ArbitratedStream {
+    let est: Vec<&ClientArbitrationInput> = clients.iter().filter(|c| c.established).collect();
+    let ready = !est.is_empty();
+    let all_paused = ready && est.iter().all(|c| c.paused);
+    if !ready {
+        return ArbitratedStream {
+            ready: false,
+            all_paused: false,
+            hevc: None,
+            max_w: 0,
+            max_h: 0,
+            max_fps: 0,
+            quality: None,
+        };
+    }
+
+    // Tiered preference for active arbitration participants:
+    // 1. Active (unpaused) AND responsive with Hello
+    // 2. Active (unpaused) with Hello
+    // 3. Any established client with Hello
+    let mut active_hello: Vec<&ClientArbitrationInput> = est
+        .iter()
+        .copied()
+        .filter(|c| !c.paused && c.responsive && c.hello.is_some())
+        .collect();
+    if active_hello.is_empty() {
+        active_hello = est.iter().copied().filter(|c| !c.paused && c.hello.is_some()).collect();
+    }
+    if active_hello.is_empty() {
+        active_hello = est.iter().copied().filter(|c| c.hello.is_some()).collect();
+    }
+
+    // Order USB first so an active responsive USB panel is primary for stream dimensions.
+    active_hello.sort_by_key(|c| !c.is_usb);
+
+    let (hevc, max_w, max_h, max_fps) = if let Some(primary) = active_hello.first().and_then(|c| c.hello) {
+        let all_hevc = active_hello.iter().filter_map(|c| c.hello).all(|h| h.hevc);
+        let min_fps = active_hello
+            .iter()
+            .filter_map(|c| c.hello)
+            .map(|h| h.max_fps)
+            .filter(|f| *f > 0)
+            .min()
+            .unwrap_or(0);
+        (Some(all_hevc), primary.max_w, primary.max_h, min_fps)
+    } else {
+        (None, 0, 0, 0)
+    };
+
+    // Quality follows active responsive clients first, falling back to any established client.
+    let quality = est
+        .iter()
+        .filter(|c| !c.paused && c.responsive)
+        .filter_map(|c| c.quality)
+        .min()
+        .or_else(|| est.iter().filter(|c| !c.paused).filter_map(|c| c.quality).min())
+        .or_else(|| est.iter().filter_map(|c| c.quality).min());
+
+    ArbitratedStream { ready, all_paused, hevc, max_w, max_h, max_fps, quality }
 }
 
 struct Client {
@@ -53,8 +146,14 @@ struct Client {
     established: bool,
     streaming: bool,
     connecting: bool,
-    /// Skip delta frames until the first key frame after (re)joining or resuming.
+    /// Skip delta frames until the first real IDR after joining, config change, RequestIdr, resume, or send error.
     need_key: bool,
+    /// Bypass IDR coalescing on initial join, config change, and first gap recovery.
+    idr_urgent: bool,
+    last_idr_at: Instant,
+    cfg_emitter: StreamConfigEmitter,
+    created_at: Instant,
+    last_rx_at: Instant,
     paused: bool,
     hello: Option<HelloInfo>,
     quality: Option<u8>,
@@ -107,8 +206,8 @@ impl Client {
             TransportKind::Lan(h) => {
                 // Forget the previous client and any stale datagrams.
                 h.established.store(false, Ordering::SeqCst);
-                *h.peer.lock().unwrap() = None;
-                while h.rx.lock().unwrap().try_recv().is_ok() {}
+                *h.peer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                while h.rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv().is_ok() {}
                 (Some(h.peer.clone()), Some(h.established.clone()))
             }
             _ => (None, None),
@@ -122,6 +221,7 @@ impl Client {
         if !reliable {
             session.set_loss_floor(fec.floor());
         }
+        let now = Instant::now();
         Ok(Self {
             link,
             session,
@@ -134,6 +234,11 @@ impl Client {
             streaming: false,
             connecting: false,
             need_key: true,
+            idr_urgent: true,
+            last_idr_at: now,
+            cfg_emitter: StreamConfigEmitter::new(),
+            created_at: now,
+            last_rx_at: now,
             paused: false,
             hello: None,
             quality: None,
@@ -146,8 +251,8 @@ impl Client {
             dirty: true,
             done: false,
             lost: false,
-            last_tick: Instant::now(),
-            last_dbg: Instant::now(),
+            last_tick: now,
+            last_dbg: now,
             last_session_err: String::new(),
             session_err_gate: WarnGate::new(),
             last_rx_peer_key: rv_session::PEER_UNKNOWN,
@@ -156,13 +261,36 @@ impl Client {
             input_gate: WarnGate::new(),
             input_system: crate::session_state::running_as_system(),
             last_input_reattach: None,
-            last_log_flush: Instant::now(),
+            last_log_flush: now,
             fec,
             rate: RateCtl::new(),
             loss_permille: 0,
-            last_fb_log: Instant::now(),
+            last_fb_log: now,
             lost_reason: String::new(),
         })
+    }
+
+    fn is_responsive(&self, now: Instant) -> bool {
+        if !self.established || self.lost || self.done {
+            return false;
+        }
+        let grace = if self.reliable { USB_RESPONSIVE_GRACE } else { LAN_RESPONSIVE_GRACE };
+        now.saturating_duration_since(self.last_rx_at) < grace
+    }
+
+    fn is_silent_aoa(&self) -> bool {
+        self.link == "usb" && !self.established && self.io_stats.dg_in.load(Ordering::Relaxed) == 0
+    }
+
+    fn arbitration_input(&self, now: Instant) -> ClientArbitrationInput {
+        ClientArbitrationInput {
+            is_usb: self.link != "lan",
+            established: self.established && !self.lost && !self.done,
+            paused: self.paused,
+            responsive: self.is_responsive(now),
+            hello: self.hello,
+            quality: self.quality,
+        }
     }
 
     /// Wi-Fi: follow the encoder bitrate with the send pacer.
@@ -187,24 +315,28 @@ impl Client {
     }
 
     fn lan_addr(&self) -> Option<String> {
-        self.lan_peer.as_ref().and_then(|p| p.lock().unwrap().map(|a| a.to_string()))
+        self.lan_peer
+            .as_ref()
+            .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).map(|a| a.to_string()))
     }
 
     /// Receives datagrams, ticks the session and handles its events. `is_primary`: this client
-    /// decides the stream size / fps (USB, else the only client). `other_established`: another
-    /// client is streaming, so this one must not block the loop waiting for packets.
+    /// decides the stream size / fps (active USB, else the only active client). `other_established`:
+    /// another client is streaming, so this one must not block the loop waiting for packets.
     fn pump(&mut self, ctx: &mut Ctx, is_primary: bool, other_established: bool) {
         let blocking = !self.established && !other_established;
         let max_rx_batch = if self.established { 64 } else { 1 };
+        let idle_wait = if self.connecting { Duration::from_millis(2) } else { Duration::from_millis(25) };
         for _ in 0..max_rx_batch {
             let rx_res = if blocking {
-                self.session.io_mut().recv(Duration::from_millis(2))
+                self.session.io_mut().recv(idle_wait)
             } else {
                 self.session.io_mut().try_recv()
             };
             match rx_res {
                 Ok(Some(dg)) => {
-                    if let Some(addr) = self.lan_peer.as_ref().and_then(|p| *p.lock().unwrap()) {
+                    let rx_now = Instant::now();
+                    if let Some(addr) = self.lan_peer.as_ref().and_then(|p| *p.lock().unwrap_or_else(|e| e.into_inner())) {
                         self.last_rx_peer_key = rv_session::peer_key(&addr);
                     }
                     if !self.established && !self.connecting && dg.first() == Some(&rv_session::HS_MAGIC) {
@@ -214,8 +346,15 @@ impl Client {
                         self.message = "Đang bắt tay bảo mật với thiết bị...".into();
                         self.dirty = true;
                     }
-                    if let Err(e) = self.session.handle_datagram_from(self.last_rx_peer_key, &dg, Instant::now()) {
-                        match e {
+                    match self.session.handle_datagram_from(self.last_rx_peer_key, &dg, rx_now) {
+                        Ok(()) => {
+                            let was_responsive = self.is_responsive(rx_now);
+                            self.last_rx_at = rx_now;
+                            if self.established && !was_responsive {
+                                self.dirty = true;
+                            }
+                        }
+                        Err(e) => match e {
                             rv_session::SessionError::RateLimited => {
                                 if self.session_err_gate.should_log("rate_limited") {
                                     warn!("handshake rate limited ({})", self.link);
@@ -236,7 +375,7 @@ impl Client {
                                     warn!("session ({}): {msg}", self.link);
                                 }
                             }
-                        }
+                        },
                     }
                 }
                 Ok(None) => break,
@@ -295,10 +434,15 @@ impl Client {
         while let Some(ev) = self.session.poll_session_event() {
             match ev {
                 HostSessionEvent::Established { client_static } => {
+                    let now = Instant::now();
                     self.established = true;
                     self.connecting = false;
                     self.streaming = false;
                     self.need_key = true;
+                    self.idr_urgent = true;
+                    self.last_idr_at = now;
+                    self.last_rx_at = now;
+                    self.cfg_emitter.reset();
                     self.paused = false;
                     self.last_session_err.clear();
                     let _ = self.session_err_gate.recovered();
@@ -309,7 +453,8 @@ impl Client {
                         .lan_addr()
                         .unwrap_or_else(|| client_static[..6].iter().map(|b| format!("{b:02x}")).collect::<String>());
                     if self.link == "lan" {
-                        *ctx.sh.lan_peer_name.lock().unwrap() = Some(("Thiết bị Wi-Fi".to_string(), peer.clone()));
+                        *ctx.sh.lan_peer_name.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(("Thiết bị Wi-Fi".to_string(), peer.clone()));
                         ctx.sh.reliable_link.store(false, Ordering::Relaxed);
                         ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     }
@@ -317,13 +462,15 @@ impl Client {
                     self.peer = Some(peer);
                     self.state = State::Connected;
                     self.message = "Đã kết nối, đang chuẩn bị truyền hình ảnh".into();
-                    ctx.send_stream_config(&mut self.session);
                     if let Some(a) = ctx.active {
+                        let act = self.cfg_emitter.emit_structural(WireStreamConfig::from_active(a), now);
+                        ctx.send_wire_config(&mut self.session, act);
                         self.set_pace_rate(a.bitrate_bps as u64);
                     }
                     LAST_IDR_GRANT_MS.store(mono_ms(), Ordering::Relaxed);
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
+                    ctx.sh.set_ready(true);
                     self.dirty = true;
                 }
                 HostSessionEvent::Disconnected => {
@@ -331,6 +478,9 @@ impl Client {
                     self.established = false;
                     self.streaming = false;
                     self.connecting = false;
+                    self.need_key = true;
+                    self.idr_urgent = true;
+                    self.cfg_emitter.reset();
                     self.paused = false;
                     self.hello = None;
                     self.quality = None;
@@ -352,7 +502,7 @@ impl Client {
                     if self.link == "lan" {
                         self.done = true; // recreate the slot (new session = current PIN)
                     } else {
-                        *ctx.sh.peer_name.lock().unwrap() = None;
+                        *ctx.sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     self.dirty = true;
@@ -404,14 +554,18 @@ impl Client {
                     }
                 }
                 HostSessionEvent::Control(ControlMessage::RequestIdr) => {
-                    // Wi-Fi clients ask on every loss (backoff on their side); coalesce so a burst of
-                    // requests (or the one right after Established) yields ONE key frame.
+                    // Initial join, post-config-change, and first gap recovery bypass coalescing
+                    // immediately; repeated loss-storm requests coalesce briefly with a guaranteed deferred grant.
                     crate::health::on_idr_request();
+                    self.need_key = true;
                     let now = mono_ms();
                     let last = LAST_IDR_GRANT_MS.load(Ordering::Relaxed);
                     let window = if self.reliable { IDR_COALESCE_RELIABLE_MS } else { IDR_COALESCE_MS };
-                    if now.saturating_sub(last) >= window {
+                    let urgent = !self.streaming || self.idr_urgent;
+                    if urgent || now.saturating_sub(last) >= window {
+                        self.idr_urgent = false;
                         LAST_IDR_GRANT_MS.store(now, Ordering::Relaxed);
+                        DEFERRED_IDR_AT_MS.store(0, Ordering::Relaxed);
                         crate::health::on_idr_granted();
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                         ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
@@ -431,6 +585,7 @@ impl Client {
                         }
                     } else if !p {
                         self.need_key = true;
+                        self.idr_urgent = true;
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                         ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                     }
@@ -439,7 +594,7 @@ impl Client {
                 HostSessionEvent::Control(ControlMessage::QualitySliderUpdate { quality, width, height, fps }) => {
                     let sh = &ctx.sh;
                     self.quality = Some(quality.clamp(1, 100));
-                    // Size / fps follow the primary client only; quality is the minimum of all clients.
+                    // Size / fps follow the primary client only; quality is the minimum of active clients.
                     if is_primary {
                         if width > 0 && height > 0 {
                             sh.width.store(width as u32, Ordering::Relaxed);
@@ -471,9 +626,10 @@ impl Client {
                     info!("client {} DeviceInfo: {name:?}", self.link);
                     if self.link == "lan" {
                         let addr = self.lan_addr().unwrap_or_default();
-                        *ctx.sh.lan_peer_name.lock().unwrap() = Some((name.clone(), addr));
+                        *ctx.sh.lan_peer_name.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((name.clone(), addr));
                     } else {
-                        *ctx.sh.peer_name.lock().unwrap() = Some(name.clone());
+                        *ctx.sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
                     }
                     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     self.name = Some(name.clone());
@@ -538,27 +694,53 @@ impl Client {
         }
     }
 
-    /// Sends one encoded frame; returns true when it went out.
+    /// Sends one encoded frame enforcing strict `VideoConfig -> IDR` ordering; returns true when sent.
     fn send_video(&mut self, ctx: &Ctx, v: &VideoOut) -> bool {
-        if self.need_key && !v.key {
+        let wcfg = WireStreamConfig::from_video_out(v);
+        let needs_cfg = self.cfg_emitter.needs_structural(wcfg);
+        if (needs_cfg || self.need_key) && !v.key {
+            if needs_cfg {
+                self.need_key = true;
+                self.idr_urgent = true;
+                ctx.sh.idr.store(true, Ordering::Relaxed);
+            }
+            crate::health::on_delta_discarded();
             return false;
+        }
+        if needs_cfg {
+            let act = self.cfg_emitter.emit_structural(wcfg, Instant::now());
+            ctx.send_wire_config(&mut self.session, act);
         }
         if self.reliable {
             self.session.set_loss(0.0); // ordered, lossless pipe: FEC parity is wasted bytes
+        } else if v.key {
+            // Protect LAN IDR keyframe bursts (>= 8% FEC headroom) without adding latency.
+            self.session.set_loss_floor(self.fec.keyframe_floor());
         }
         self.session.set_codec(v.codec_flag);
-        match self.session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
+        let res = self.session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key);
+        if !self.reliable && v.key {
+            self.session.set_loss_floor(self.fec.floor());
+        }
+        match res {
             Err(e) => {
                 warn!("video send to {} ({} B, key={}): {e}", self.link, v.data.len(), v.key);
                 crate::health::on_send_failed();
                 // Part of the frame may have gone out: this client's chain is broken, so it only gets
                 // frames again from the next key frame.
                 self.need_key = true;
+                self.idr_urgent = true;
                 ctx.sh.idr.store(true, Ordering::Relaxed);
                 false
             }
             Ok(_) => {
-                self.need_key = false;
+                if v.key {
+                    self.need_key = false;
+                    self.last_idr_at = Instant::now();
+                } else if self.streaming && self.last_idr_at.elapsed() >= Duration::from_secs(1) {
+                    // Clean streaming restored: re-arm immediate bypass for the next first gap recovery.
+                    self.idr_urgent = true;
+                }
                 if !self.streaming {
                     self.streaming = true;
                     self.state = State::Streaming;
@@ -575,41 +757,36 @@ impl Client {
     }
 }
 
-/// Derives the shared encoder inputs from every established client.
+/// Derives the shared encoder inputs from every active, responsive established client.
 fn sync_shared(sh: &Shared, usb: &Option<Client>, lan: &Option<Client>) {
-    // Order = priority: USB first, so it is the "primary" whose panel sizes the stream.
-    let est: Vec<&Client> = usb.iter().chain(lan.iter()).filter(|c| c.established).collect();
-    let ready = !est.is_empty();
-    sh.ready.store(ready, Ordering::Relaxed);
-    let paused = ready && est.iter().all(|c| c.paused);
-    if sh.paused.swap(paused, Ordering::Relaxed) && !paused {
+    let now = Instant::now();
+    let inputs: Vec<ClientArbitrationInput> = usb
+        .iter()
+        .chain(lan.iter())
+        .map(|c| c.arbitration_input(now))
+        .collect();
+    let arb = arbitrate_clients(&inputs);
+    sh.set_ready(arb.ready);
+    if sh.set_paused(arb.all_paused) && !arb.all_paused {
         sh.idr.store(true, Ordering::Relaxed);
         sh.cursor_reset.store(true, Ordering::Relaxed);
     }
     let mut changed = false;
-    let hellos: Vec<HelloInfo> = est.iter().filter_map(|c| c.hello).collect();
-    let (mut mw, mut mh, mut mf) = (0u32, 0u32, 0u32);
-    if let Some(p) = hellos.first() {
-        // HEVC only when every client decodes it; size from the primary; fps = the slowest panel.
-        let hevc = hellos.iter().all(|h| h.hevc);
+    if let Some(hevc) = arb.hevc {
         if sh.client_hevc.swap(hevc, Ordering::SeqCst) != hevc {
             changed = true;
         }
-        mw = p.max_w;
-        mh = p.max_h;
-        mf = hellos.iter().map(|h| h.max_fps).filter(|f| *f > 0).min().unwrap_or(0);
     }
-    if sh.client_max_w.swap(mw, Ordering::Relaxed) != mw {
+    if sh.client_max_w.swap(arb.max_w, Ordering::Relaxed) != arb.max_w {
         changed = true;
     }
-    if sh.client_max_h.swap(mh, Ordering::Relaxed) != mh {
+    if sh.client_max_h.swap(arb.max_h, Ordering::Relaxed) != arb.max_h {
         changed = true;
     }
-    if sh.client_max_fps.swap(mf, Ordering::Relaxed) != mf {
+    if sh.client_max_fps.swap(arb.max_fps, Ordering::Relaxed) != arb.max_fps {
         changed = true;
     }
-    // Both clients get the same bitrate: the lower requested quality.
-    if let Some(q) = est.iter().filter_map(|c| c.quality).min() {
+    if let Some(q) = arb.quality {
         if sh.quality.swap(q as u32, Ordering::Relaxed) != q as u32 {
             changed = true;
         }
@@ -678,13 +855,42 @@ fn publish(ctx: &mut Ctx, usb: &Option<Client>, lan: &Option<Client>) {
 
 /// Probes the USB device in the background; hands every opened link to the session thread.
 fn usb_opener_thread(sh: Arc<Shared>, scan_all: bool, token: String, tx: Sender<(Transport, &'static str)>) {
+    // Bind persistent 127.0.0.1:ADB_PORT once at startup so `adbd` reverse connections NEVER fail
+    // with Windows' 2 s loopback WSAECONNREFUSED (`đầu kia đã đóng`) during AOA probe windows.
+    let _ = adb::ensure_listener();
     let mut next_try = Instant::now();
+    let mut last_adb_arm: Option<Instant> = None;
     let mut gate = WarnGate::new();
     while !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(100));
-        if !sh.usb_slot_free.load(Ordering::Relaxed) {
+        let slot_free = sh.usb_slot_free.load(Ordering::Relaxed);
+        let aoa_silent = sh.usb_aoa_silent.load(Ordering::Relaxed);
+        if !slot_free {
+            if aoa_silent {
+                // An unestablished AOA link has received 0 bytes for >= 2 s: arm `adb reverse` in
+                // the background and immediately forward any incoming ADB connection so `run_both`
+                // evicts the silent AOA slot cleanly.
+                if last_adb_arm.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    last_adb_arm = Some(Instant::now());
+                    let _ = adb::ensure_listener();
+                    if adb::device_present() {
+                        let _ = adb::arm_reverse();
+                    }
+                }
+                if let Ok(Some(l)) = adb::accept_pending() {
+                    info!("usb: nhận kết nối ADB reverse trong lúc AOA im lặng -> chuyển sang ADB");
+                    sh.usb_aoa_silent.store(false, Ordering::Relaxed);
+                    if tx.send((Transport::stream(l), "adb")).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            } else {
+                last_adb_arm = None;
+                std::thread::sleep(Duration::from_millis(250));
+            }
             continue;
         }
+        last_adb_arm = None;
         let kicked = sh.usb_kick.swap(false, Ordering::Relaxed);
         if kicked {
             sh.usb_aoa_driver_broken.store(false, Ordering::Relaxed);
@@ -695,6 +901,16 @@ fn usb_opener_thread(sh: Arc<Shared>, scan_all: bool, token: String, tx: Sender<
         // without waiting for the 2 s device poller; later fall back to "device present" + 2 s.
         let fast = lost != 0 && mono_ms().saturating_sub(lost - 1) < 15_000;
         if !kicked && (Instant::now() < next_try || !(fast || sh.usb_present.load(Ordering::Relaxed))) {
+            // Even while idle, accept any queued ADB reverse connection immediately.
+            if let Ok(Some(l)) = adb::accept_pending() {
+                info!("usb: nhận kết nối ADB reverse đang chờ trên tcp:{}", rv_usb_link::ADB_PORT);
+                sh.usb_slot_free.store(false, Ordering::Relaxed);
+                if tx.send((Transport::stream(l), "adb")).is_err() {
+                    return;
+                }
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(if fast { 100 } else { 250 }));
             continue;
         }
         match open_usb_opts(false, scan_all, &token, Some(&sh)) {
@@ -740,6 +956,9 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
     let mut frame_stats = crate::frame_stats::FrameStats::new();
     let mut sync_needed = true;
     let mut last_key_sent = Instant::now();
+    let mut last_resp_check = Instant::now();
+    let mut last_resp_mask: (bool, bool) = (false, false);
+    let mut latest_config_epoch: u64 = ctx.active.map_or(0, |a| a.config_epoch);
     let mut usb_io_fail_streak: u32 = 0;
     ctx.sh.lan_open.store(ctx.args.otp.is_none(), Ordering::Relaxed);
     info!(
@@ -752,7 +971,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
     loop {
         let (stop, otp_changed) = ctx.poll_commands();
         if stop {
-            ctx.sh.ready.store(false, Ordering::Relaxed);
+            ctx.sh.set_ready(false);
             return Ok(());
         }
         // The PSK is bound at session creation: a pending Wi-Fi session restarts with the new PIN.
@@ -803,14 +1022,21 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                 }
             }
         }
-        // ---- USB slot (filled by the opener thread) ----
+        // ---- USB slot (filled by the opener thread, or evicting a silent AOA slot with live ADB) ----
         while let Ok((t, link)) = urx.try_recv() {
-            if usb.is_some() {
-                continue; // cannot happen (slot_free gate); dropping closes the extra link
+            if let Some(cur) = usb.as_ref() {
+                if link == "adb" && cur.is_silent_aoa() {
+                    info!("both: thay thế slot AOA im lặng (0 B) bằng kết nối ADB reverse đang chờ");
+                    usb = None;
+                    ctx.sh.usb_aoa_silent.store(false, Ordering::Relaxed);
+                } else {
+                    continue; // active USB slot already present; drop duplicate link
+                }
             }
             match Client::new(ctx, t, link) {
                 Ok(c) => {
                     ctx.sh.usb_link_open.store(true, Ordering::Relaxed);
+                    ctx.sh.usb_aoa_silent.store(false, Ordering::Relaxed);
                     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     usb = Some(c);
                     sync_needed = true;
@@ -823,13 +1049,36 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
         }
 
         // ---- network / handshake / input for every client ----
+        let now_loop = Instant::now();
         let usb_est = usb.as_ref().is_some_and(|c| c.established);
+        let usb_active_primary = usb
+            .as_ref()
+            .is_some_and(|c| c.established && !c.paused && c.is_responsive(now_loop));
         let lan_est = lan.as_ref().is_some_and(|c| c.established);
         if let Some(c) = usb.as_mut() {
             c.pump(ctx, true, lan_est);
         }
         if let Some(c) = lan.as_mut() {
-            c.pump(ctx, !usb_est, usb_est);
+            c.pump(ctx, !usb_active_primary, usb_est);
+        }
+
+        // Signal opener thread if an unestablished AOA slot has been silent (0 B) for >= 2 s.
+        let aoa_silent_now = usb
+            .as_ref()
+            .is_some_and(|c| c.is_silent_aoa() && c.created_at.elapsed() >= AOA_SILENT_THRESHOLD);
+        ctx.sh.usb_aoa_silent.store(aoa_silent_now, Ordering::Relaxed);
+
+        // Evict a dead/abandoned unhandshaked ADB TCP socket after 10 s of 0 bytes so the slot frees up.
+        if let Some(c) = usb.as_mut() {
+            if c.link == "adb"
+                && !c.established
+                && c.io_stats.dg_in.load(Ordering::Relaxed) == 0
+                && c.created_at.elapsed() >= ADB_HANDSHAKE_STALE_TIMEOUT
+            {
+                warn!("both: kết nối ADB chưa bắt tay im lặng 10 s (0 B); đóng để sẵn sàng nhận kết nối mới");
+                c.lost_reason = "adb handshake idle timeout".into();
+                c.lost = true;
+            }
         }
 
         if usb.as_ref().is_some_and(|c| c.established) {
@@ -838,6 +1087,20 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             }
             ctx.sh.usb_aoa_driver_broken.store(false, Ordering::Relaxed);
             ctx.sh.usb_aoa_access_fails.store(0, Ordering::Relaxed);
+        }
+
+        // Periodically detect responsiveness transitions so a stale/unresponsive slot yields
+        // arbitration promptly without waiting for IDLE_TIMEOUT.
+        if last_resp_check.elapsed() >= Duration::from_millis(500) {
+            last_resp_check = now_loop;
+            let cur_mask = (
+                usb.as_ref().is_some_and(|c| c.is_responsive(now_loop)),
+                lan.as_ref().is_some_and(|c| c.is_responsive(now_loop)),
+            );
+            if cur_mask != last_resp_mask {
+                last_resp_mask = cur_mask;
+                sync_needed = true;
+            }
         }
 
         // ---- broken / finished links ----
@@ -865,7 +1128,8 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             }
             usb = None; // closes the link before the opener may probe again
             ctx.sh.usb_link_open.store(false, Ordering::Relaxed);
-            *ctx.sh.peer_name.lock().unwrap() = None;
+            ctx.sh.usb_aoa_silent.store(false, Ordering::Relaxed);
+            *ctx.sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
             ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
             if !lan_est {
                 if let Some(inj) = ctx.injector.as_mut() {
@@ -886,7 +1150,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                 lan_retry = Instant::now() + Duration::from_secs(1);
             }
             lan = None;
-            *ctx.sh.lan_peer_name.lock().unwrap() = None;
+            *ctx.sh.lan_peer_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
             ctx.sh.reliable_link.store(true, Ordering::Relaxed);
             ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
             sync_needed = true;
@@ -894,7 +1158,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
 
         // ---- Wi-Fi congestion control: scale the encoder bitrate (never above the user's setting) ----
         {
-            let usb_now = usb.as_ref().is_some_and(|c| c.established);
+            let usb_now = usb.as_ref().is_some_and(|c| c.established && c.is_responsive(now_loop));
             let want = match lan.as_ref().filter(|c| c.established && !c.reliable) {
                 Some(c) if !usb_now => c.rate.pct(),
                 _ => 100,
@@ -930,23 +1194,52 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
         loop {
             match ctx.evrx.try_recv() {
                 Ok(VideoEvent::Active(a)) => {
+                    latest_config_epoch = latest_config_epoch.max(a.config_epoch);
                     ctx.active = Some(a);
+                    let wcfg = WireStreamConfig::from_active(a);
+                    let now = Instant::now();
                     for c in usb.iter_mut().chain(lan.iter_mut()) {
-                        if c.established {
-                            ctx.send_stream_config(&mut c.session);
+                        if c.established && c.cfg_emitter.needs_structural(wcfg) {
+                            c.need_key = true;
+                            c.idr_urgent = true;
+                            if !c.cfg_emitter.has_sent() {
+                                let act = c.cfg_emitter.emit_structural(wcfg, now);
+                                ctx.send_wire_config(&mut c.session, act);
+                            }
                         }
                     }
                     if let Some(c) = lan.as_mut() {
                         c.set_pace_rate(a.bitrate_bps as u64);
                     }
                 }
-                Ok(VideoEvent::Bitrate(bps)) => {
+                Ok(VideoEvent::RateUpdate { fps, bitrate_bps }) => {
                     if let Some(a) = ctx.active.as_mut() {
-                        a.bitrate_bps = bps;
+                        a.fps = fps;
+                        a.bitrate_bps = bitrate_bps;
                     }
+                    let now = Instant::now();
                     for c in usb.iter_mut().chain(lan.iter_mut()) {
                         if c.established {
-                            ctx.send_stream_config_only(&mut c.session);
+                            c.cfg_emitter.note_rate(fps, bitrate_bps / 1000, now);
+                        }
+                    }
+                    if let Some(c) = lan.as_mut() {
+                        c.set_pace_rate(bitrate_bps as u64);
+                    }
+                }
+                Ok(VideoEvent::Bitrate(bps)) => {
+                    let cur_fps = if let Some(a) = ctx.active.as_mut() {
+                        a.bitrate_bps = bps;
+                        Some(a.fps)
+                    } else {
+                        None
+                    };
+                    let now = Instant::now();
+                    if let Some(fps) = cur_fps {
+                        for c in usb.iter_mut().chain(lan.iter_mut()) {
+                            if c.established {
+                                c.cfg_emitter.note_rate(fps, bps / 1000, now);
+                            }
                         }
                     }
                     if let Some(c) = lan.as_mut() {
@@ -974,9 +1267,18 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             while ctx.arx.try_recv().is_ok() {}
             while ctx.curx.try_recv().is_ok() {}
             if usb.is_none() && lan.is_none() {
-                std::thread::sleep(Duration::from_millis(5)); // no recv timeout to pace the loop
+                std::thread::sleep(Duration::from_millis(25)); // no recv timeout to pace the loop
             }
             continue;
+        }
+        {
+            let now = Instant::now();
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                if c.established {
+                    let act = c.cfg_emitter.poll_rate(now);
+                    ctx.send_wire_config(&mut c.session, act);
+                }
+            }
         }
         if ctx.sh.log_request.swap(false, Ordering::SeqCst) {
             if let Some(c) = usb.iter_mut().chain(lan.iter_mut()).find(|c| c.established) {
@@ -1027,12 +1329,19 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             match next {
                 Ok(v) => {
                     did_work = true;
+                    let t_send = Instant::now();
+                    let chan_ms = t_send.saturating_duration_since(v.enq).as_secs_f64() * 1000.0;
+                    // Drop frames from superseded config epochs so stale frames never follow a new VideoConfig.
+                    if v.config_epoch < latest_config_epoch {
+                        crate::health::on_delta_discarded();
+                        crate::bench::on_frame_sent(false, chan_ms, 0.0);
+                        continue;
+                    }
+                    latest_config_epoch = latest_config_epoch.max(v.config_epoch);
                     let mut any = false;
                     if v.key {
                         last_key_sent = Instant::now();
                     }
-                    let t_send = Instant::now();
-                    let chan_ms = t_send.saturating_duration_since(v.enq).as_secs_f64() * 1000.0;
                     for c in usb.iter_mut().chain(lan.iter_mut()) {
                         if c.established && !c.paused && c.send_video(&*ctx, &v) {
                             any = true;
@@ -1091,5 +1400,137 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("video thread stopped".into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(hevc: bool, w: u32, h: u32, fps: u32) -> Option<HelloInfo> {
+        Some(HelloInfo { hevc, max_w: w, max_h: h, max_fps: fps })
+    }
+
+    #[test]
+    fn arbitrate_ignores_unestablished_and_silent_aoa_slot() {
+        let silent_aoa = ClientArbitrationInput {
+            is_usb: true,
+            established: false,
+            paused: false,
+            responsive: false,
+            hello: None,
+            quality: None,
+        };
+        let active_lan = ClientArbitrationInput {
+            is_usb: false,
+            established: true,
+            paused: false,
+            responsive: true,
+            hello: hello(true, 2800, 1752, 120),
+            quality: Some(85),
+        };
+        let arb = arbitrate_clients(&[silent_aoa, active_lan]);
+        assert!(arb.ready);
+        assert!(!arb.all_paused);
+        assert_eq!(arb.hevc, Some(true));
+        assert_eq!((arb.max_w, arb.max_h, arb.max_fps), (2800, 1752, 120));
+        assert_eq!(arb.quality, Some(85));
+    }
+
+    #[test]
+    fn arbitrate_ignores_unresponsive_60hz_slot_when_120hz_client_is_active() {
+        let stale_usb = ClientArbitrationInput {
+            is_usb: true,
+            established: true,
+            paused: false,
+            responsive: false,
+            hello: hello(false, 1920, 1080, 60),
+            quality: Some(40),
+        };
+        let active_lan = ClientArbitrationInput {
+            is_usb: false,
+            established: true,
+            paused: false,
+            responsive: true,
+            hello: hello(true, 2800, 1752, 120),
+            quality: Some(90),
+        };
+        let arb = arbitrate_clients(&[stale_usb, active_lan]);
+        assert!(arb.ready);
+        assert_eq!(arb.hevc, Some(true));
+        assert_eq!((arb.max_w, arb.max_h, arb.max_fps), (2800, 1752, 120));
+        assert_eq!(arb.quality, Some(90));
+    }
+
+    #[test]
+    fn arbitrate_ignores_paused_slot_when_other_client_is_active() {
+        let paused_lan = ClientArbitrationInput {
+            is_usb: false,
+            established: true,
+            paused: true,
+            responsive: true,
+            hello: hello(false, 1280, 720, 60),
+            quality: Some(30),
+        };
+        let active_usb = ClientArbitrationInput {
+            is_usb: true,
+            established: true,
+            paused: false,
+            responsive: true,
+            hello: hello(true, 2800, 1752, 120),
+            quality: Some(80),
+        };
+        let arb = arbitrate_clients(&[paused_lan, active_usb]);
+        assert!(arb.ready);
+        assert!(!arb.all_paused);
+        assert_eq!(arb.hevc, Some(true));
+        assert_eq!((arb.max_w, arb.max_h, arb.max_fps), (2800, 1752, 120));
+        assert_eq!(arb.quality, Some(80));
+    }
+
+    #[test]
+    fn arbitrate_merges_two_active_clients_with_usb_primary_and_slowest_fps() {
+        let active_lan = ClientArbitrationInput {
+            is_usb: false,
+            established: true,
+            paused: false,
+            responsive: true,
+            hello: hello(true, 1920, 1080, 90),
+            quality: Some(60),
+        };
+        let active_usb = ClientArbitrationInput {
+            is_usb: true,
+            established: true,
+            paused: false,
+            responsive: true,
+            hello: hello(true, 2800, 1752, 120),
+            quality: Some(85),
+        };
+        // Even if LAN is passed first, USB wins primary panel size; FPS & quality take minimum.
+        let arb = arbitrate_clients(&[active_lan, active_usb]);
+        assert_eq!(arb.hevc, Some(true));
+        assert_eq!((arb.max_w, arb.max_h, arb.max_fps), (2800, 1752, 90));
+        assert_eq!(arb.quality, Some(60));
+    }
+
+    #[test]
+    fn arbitrate_handles_zero_clients_and_all_paused() {
+        let empty = arbitrate_clients(&[]);
+        assert!(!empty.ready);
+        assert!(!empty.all_paused);
+        assert_eq!(empty.max_fps, 0);
+
+        let paused_only = ClientArbitrationInput {
+            is_usb: true,
+            established: true,
+            paused: true,
+            responsive: true,
+            hello: hello(true, 2800, 1752, 120),
+            quality: Some(80),
+        };
+        let arb = arbitrate_clients(&[paused_only]);
+        assert!(arb.ready);
+        assert!(arb.all_paused);
+        assert_eq!(arb.max_fps, 120);
     }
 }

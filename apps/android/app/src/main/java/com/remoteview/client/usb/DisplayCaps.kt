@@ -16,22 +16,102 @@ import kotlin.math.roundToInt
 /** Độ phân giải gốc + tần số quét cao nhất ở độ phân giải đó (ví dụ 2800x1752@120). */
 data class NativeDisplay(val width: Int, val height: Int, val refreshHz: Int)
 
+/** Mô tả thuần Kotlin/JVM cho một `Display.Mode` để kiểm thử độc lập với Android SDK. */
+data class DisplayModeSpec(
+    val modeId: Int,
+    val physicalWidth: Int,
+    val physicalHeight: Int,
+    val refreshRate: Float,
+    val alternativeRefreshRates: FloatArray = FloatArray(0),
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DisplayModeSpec) return false
+        return modeId == other.modeId &&
+            physicalWidth == other.physicalWidth &&
+            physicalHeight == other.physicalHeight &&
+            refreshRate == other.refreshRate &&
+            alternativeRefreshRates.contentEquals(other.alternativeRefreshRates)
+    }
+
+    override fun hashCode(): Int {
+        var r = modeId
+        r = 31 * r + physicalWidth
+        r = 31 * r + physicalHeight
+        r = 31 * r + refreshRate.hashCode()
+        r = 31 * r + alternativeRefreshRates.contentHashCode()
+        return r
+    }
+}
+
 object DisplayCaps {
+
+    /**
+     * Luôn tính tần số quét tối đa từ `display.supportedModes` (ưu tiên cùng kích thước vật lý với mode hiện tại,
+     * kể cả `alternativeRefreshRates` của LTPO trên API 31+), TUYỆT ĐỐI không dùng `display.refreshRate` nhất thời
+     * khi danh sách `supportedModes` khả dụng — tránh vòng lặp thương lượng `60 <-> 120 Hz` lúc LTPO hạ tần số.
+     */
+    fun maxSupportedRefreshHz(
+        current: DisplayModeSpec?,
+        supported: List<DisplayModeSpec>,
+        fallbackRefreshRate: Float = 60f,
+    ): Int {
+        val matching = if (current != null) {
+            supported.filter {
+                it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+            }
+        } else {
+            emptyList()
+        }
+        val pool = if (matching.isNotEmpty()) matching else supported
+        var best = 0f
+        for (m in pool) {
+            if (m.refreshRate.isFinite() && m.refreshRate > best) best = m.refreshRate
+            for (alt in m.alternativeRefreshRates) {
+                if (alt.isFinite() && alt > best) best = alt
+            }
+        }
+        if (best >= 1f) return best.roundToInt()
+        val fb = if (fallbackRefreshRate.isFinite() && fallbackRefreshRate >= 1f) fallbackRefreshRate else 60f
+        return fb.roundToInt()
+    }
+
+    /** Tính FPS mục tiêu của luồng: chỉ bị giới hạn bởi cài đặt người dùng và tần số quét tối đa phần cứng. */
+    fun resolveTargetFps(settingsFps: Int, maxSupportedHz: Int): Int {
+        val req = settingsFps.coerceAtLeast(1)
+        return if (maxSupportedHz > 0) minOf(req, maxSupportedHz) else req
+    }
+
+    /**
+     * Trả `false` nếu độ phân giải vật lý và tần số quét tối đa được hỗ trợ KHÔNG đổi
+     * (ví dụ khi LTPO chuyển nhất thời `120 Hz <-> 60 Hz` trong `onDisplayChanged`).
+     */
+    fun hasSignificantDisplayChange(prev: NativeDisplay?, next: NativeDisplay): Boolean {
+        if (prev == null) return true
+        return prev.width != next.width || prev.height != next.height || prev.refreshHz != next.refreshHz
+    }
 
     @Suppress("DEPRECATION")
     fun nativeDisplay(activity: Activity): NativeDisplay {
-        val d = activity.windowManager.defaultDisplay
+        val d = if (Build.VERSION.SDK_INT >= 30) {
+            runCatching { activity.display }.getOrNull() ?: activity.windowManager.defaultDisplay
+        } else {
+            activity.windowManager.defaultDisplay
+        }
         val dm = DisplayMetrics()
         d.getRealMetrics(dm)
-        var hz = d.refreshRate
-        if (Build.VERSION.SDK_INT >= 23) {
-            val cur = d.mode
-            val best = d.supportedModes
-                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
-                .maxOfOrNull { it.refreshRate }
-            if (best != null) hz = maxOf(hz, best)
+        val hz = if (Build.VERSION.SDK_INT >= 23) {
+            fun toSpec(m: android.view.Display.Mode): DisplayModeSpec {
+                val alts = if (Build.VERSION.SDK_INT >= 31) m.alternativeRefreshRates else FloatArray(0)
+                return DisplayModeSpec(m.modeId, m.physicalWidth, m.physicalHeight, m.refreshRate, alts)
+            }
+            val curSpec = runCatching { toSpec(d.mode) }.getOrNull()
+            val supSpecs = runCatching { d.supportedModes.map(::toSpec) }.getOrDefault(emptyList())
+            maxSupportedRefreshHz(curSpec, supSpecs, fallbackRefreshRate = d.refreshRate)
+        } else {
+            (if (d.refreshRate.isFinite() && d.refreshRate >= 1f) d.refreshRate else 60f).roundToInt()
         }
-        return NativeDisplay(dm.widthPixels, dm.heightPixels, hz.roundToInt())
+        return NativeDisplay(dm.widthPixels, dm.heightPixels, hz)
     }
 
     /**
@@ -70,7 +150,7 @@ object DisplayCaps {
     ): String {
         val nd = nativeDisplay(activity)
         val k = settings.resolutionPercent.coerceIn(25, 100) / 100f
-        val targetFps = if (nd.refreshHz > 0) minOf(settings.fps, nd.refreshHz) else settings.fps
+        val targetFps = resolveTargetFps(settings.fps, nd.refreshHz)
         fun even(v: Float) = ((v.toInt() / 2) * 2).coerceAtLeast(2)
         return JSONObject().apply {
             put("mode", "usb_display") // USB và LAN giống hệt nhau: host dùng setting --display của GUI

@@ -88,17 +88,37 @@ impl<'a> Reader<'a> {
     fn u8(&mut self) -> Result<u8, ProtoError> {
         Ok(self.take(1)?[0])
     }
+    fn bool_byte(&mut self) -> Result<bool, ProtoError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ProtoError::Malformed),
+        }
+    }
     fn id(&mut self) -> Result<Id, ProtoError> {
-        Ok(self.take(ID_LEN)?.try_into().unwrap())
+        self.take(ID_LEN)?.try_into().map_err(|_| ProtoError::Malformed)
     }
     fn addr(&mut self) -> Result<SocketAddr, ProtoError> {
         let ip = match self.u8()? {
-            4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(self.take(4)?).unwrap())),
-            6 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(self.take(16)?).unwrap())),
+            4 => {
+                let bytes: [u8; 4] = self.take(4)?.try_into().map_err(|_| ProtoError::Malformed)?;
+                IpAddr::V4(Ipv4Addr::from(bytes))
+            }
+            6 => {
+                let bytes: [u8; 16] = self.take(16)?.try_into().map_err(|_| ProtoError::Malformed)?;
+                IpAddr::V6(Ipv6Addr::from(bytes))
+            }
             _ => return Err(ProtoError::Malformed),
         };
         let p = self.take(2)?;
         Ok(SocketAddr::new(ip, u16::from_be_bytes([p[0], p[1]])))
+    }
+    fn finish(&self) -> Result<(), ProtoError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(ProtoError::Malformed)
+        }
     }
     fn rest(self) -> &'a [u8] {
         self.0
@@ -167,32 +187,60 @@ impl Msg {
         if ver != VERSION {
             return Err(ProtoError::BadVersion(ver));
         }
-        Ok(match r.u8()? {
-            T_REGISTER => Msg::Register { host_id: r.id()? },
-            T_REGISTER_ACK => Msg::RegisterAck { observed: r.addr()? },
-            T_LOOKUP => Msg::Lookup { host_id: r.id()? },
+        let msg = match r.u8()? {
+            T_REGISTER => {
+                let m = Msg::Register { host_id: r.id()? };
+                r.finish()?;
+                m
+            }
+            T_REGISTER_ACK => {
+                let m = Msg::RegisterAck { observed: r.addr()? };
+                r.finish()?;
+                m
+            }
+            T_LOOKUP => {
+                let m = Msg::Lookup { host_id: r.id()? };
+                r.finish()?;
+                m
+            }
             T_LOOKUP_RESP => {
                 let host_id = r.id()?;
-                let addr = if r.u8()? == 1 { Some(r.addr()?) } else { None };
+                let addr = if r.bool_byte()? { Some(r.addr()?) } else { None };
+                r.finish()?;
                 Msg::LookupResp { host_id, addr }
             }
-            T_PEER_NOTIFY => Msg::PeerNotify { client: r.addr()? },
-            T_RELAY_JOIN => Msg::RelayJoin { token: r.id()? },
-            T_RELAY_JOIN_ACK => Msg::RelayJoinAck { token: r.id()?, paired: r.u8()? == 1 },
+            T_PEER_NOTIFY => {
+                let m = Msg::PeerNotify { client: r.addr()? };
+                r.finish()?;
+                m
+            }
+            T_RELAY_JOIN => {
+                let m = Msg::RelayJoin { token: r.id()? };
+                r.finish()?;
+                m
+            }
+            T_RELAY_JOIN_ACK => {
+                let m = Msg::RelayJoinAck { token: r.id()?, paired: r.bool_byte()? };
+                r.finish()?;
+                m
+            }
             T_RELAY_DATA => {
                 let token = r.id()?;
                 Msg::RelayData { token, payload: r.rest().to_vec() }
             }
-            T_ERROR => Msg::Error {
-                code: match r.u8()? {
+            T_ERROR => {
+                let code = match r.u8()? {
                     1 => ErrorCode::NotFound,
                     2 => ErrorCode::NotPaired,
                     3 => ErrorCode::Full,
                     _ => return Err(ProtoError::Malformed),
-                },
-            },
+                };
+                r.finish()?;
+                Msg::Error { code }
+            }
             _ => return Err(ProtoError::Malformed),
-        })
+        };
+        Ok(msg)
     }
 }
 
@@ -227,5 +275,17 @@ mod tests {
         assert!(Msg::decode(b"XX\x01\x01").is_err());
         assert_eq!(Msg::decode(&[b'R', b'S', 9, 1]), Err(ProtoError::BadVersion(9)));
         assert!(Msg::decode(&[b'R', b'S', 1, 1, 0]).is_err());
+        // Trailing garbage on fixed-length message rejected.
+        let mut reg = Msg::Register { host_id: [1; 16] }.encode();
+        reg.push(0x99);
+        assert_eq!(Msg::decode(&reg), Err(ProtoError::Malformed));
+        // Invalid bool byte in LookupResp / RelayJoinAck rejected.
+        let mut lresp = Msg::LookupResp { host_id: [1; 16], addr: None }.encode();
+        *lresp.last_mut().unwrap() = 2;
+        assert_eq!(Msg::decode(&lresp), Err(ProtoError::Malformed));
+        // Invalid address family in RegisterAck rejected.
+        let mut ack = Msg::RegisterAck { observed: "1.2.3.4:5".parse().unwrap() }.encode();
+        ack[4] = 9;
+        assert_eq!(Msg::decode(&ack), Err(ProtoError::Malformed));
     }
 }

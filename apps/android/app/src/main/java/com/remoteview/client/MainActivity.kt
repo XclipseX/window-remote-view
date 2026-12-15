@@ -318,8 +318,10 @@ class MainActivity : ComponentActivity() {
                 }
                 when (route) {
                     is Route.Usb -> {
+                        var currentLink: DatagramLink? = route.link
                         var currentAoaLink: AccessoryLink? = route.link as? AccessoryLink
                         var aoaZeroByteFails = 0
+                        var usbQuickFailCount = 0
                         var aoaBroken = false
                         val otp = if (currentAoaLink != null) {
                             accOtp ?: AccessoryLink.otpOf(AccessoryLink.findAccessory(this))
@@ -328,15 +330,18 @@ class MainActivity : ComponentActivity() {
                         s.onEstablished = {
                             if (session === s) {
                                 aoaZeroByteFails = 0
+                                usbQuickFailCount = 0
                                 aoaBroken = false
                                 resetUsbAutoRetry()
                                 usbError = null
                             }
                         }
                         s.onAoaSilentFallback = { adbLink ->
-                            if (session === s && !isDestroyed) {
+                            if (session === s && !isDestroyed && !isFinishing) {
                                 aoaBroken = true
                                 currentAoaLink = null
+                                currentLink = adbLink
+                                usbQuickFailCount = 0
                                 s.onLinkLost("AOA không phản hồi, chuyển sang ADB reverse")
                                 s.attachLink(adbLink, otpOverride = adbOtp)
                             } else {
@@ -358,8 +363,10 @@ class MainActivity : ComponentActivity() {
                                     // cho tới khi người dùng bấm thoát (Back). Chỉ bị từ chối quyền hoặc lỗi auth/OTP vĩnh viễn mới thoát.
                                     if (currentAoaLink?.permissionDenied != true && !isPermAuthError(reason)) {
                                         val wasAoa = currentAoaLink != null
-                                        val aoaZeroByte = wasAoa && (currentAoaLink?.bytesIn ?: 0L) == 0L
+                                        val zeroBytes = (currentLink?.bytesIn ?: 0L) == 0L
+                                        val aoaZeroByte = wasAoa && zeroBytes
                                         val isEnodev = reason?.contains("ENODEV", ignoreCase = true) == true
+                                        if (zeroBytes) usbQuickFailCount++ else usbQuickFailCount = 0
                                         if (aoaZeroByte) {
                                             aoaZeroByteFails++
                                             if (isEnodev || aoaZeroByteFails >= 2) {
@@ -369,7 +376,8 @@ class MainActivity : ComponentActivity() {
                                                 aoaBroken = true
                                             }
                                         }
-                                        beginUsbRelink(s, wasAoa, aoaBroken, adbOtp, reason) { newLink ->
+                                        beginUsbRelink(s, wasAoa, aoaBroken, adbOtp, reason, usbQuickFailCount) { newLink ->
+                                            currentLink = newLink
                                             currentAoaLink = newLink as? AccessoryLink
                                         }
                                         return@runOnUiThread
@@ -399,7 +407,9 @@ class MainActivity : ComponentActivity() {
                                     val detached = currentAoaLink?.detachedByCable == true
                                     val stillAttached = !detached && currentAoaLink != null && AccessoryLink.isAttached(this)
                                     if (otp != null && currentAoaLink != null && currentAoaLink?.permissionDenied != true && !isPermAuthError(msg)) {
-                                        beginUsbRelink(s, true, aoaBroken, adbOtp, msg) { newLink ->
+                                        if ((currentLink?.bytesIn ?: 0L) == 0L) usbQuickFailCount++ else usbQuickFailCount = 0
+                                        beginUsbRelink(s, true, aoaBroken, adbOtp, msg, usbQuickFailCount) { newLink ->
+                                            currentLink = newLink
                                             currentAoaLink = newLink as? AccessoryLink
                                         }
                                     } else if (stillAttached && !isPermAuthError(msg) && currentAoaLink?.permissionDenied != true && settings.autoConnectUsb) {
@@ -634,11 +644,12 @@ class MainActivity : ComponentActivity() {
         preferAdb: Boolean,
         adbOtp: String,
         reason: String?,
+        quickFailCount: Int = 0,
         onNewLink: (DatagramLink) -> Unit = {},
     ) {
-        if (session !== s || isDestroyed) return
+        if (session !== s || isDestroyed || isFinishing) return
         val t0 = SystemClock.elapsedRealtime()
-        RvLog.w("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị… (${reason ?: "-"})")
+        RvLog.w("usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị… (${reason ?: "-"}, fails=$quickFailCount)")
         stopRelink()
         s.onLinkLost(reason)
         val stop = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -648,7 +659,8 @@ class MainActivity : ComponentActivity() {
         val th = Thread({
             var attempts = 0
             while (!stop.get()) {
-                try { Thread.sleep(if (preferAdb && attempts > 0) 400L else 300L) } catch (_: InterruptedException) { /* đánh thức bởi ATTACHED */ }
+                val delayMs = LinkSelector.relinkBackoffMs(quickFailCount, attempts, preferAdb)
+                try { Thread.sleep(delayMs) } catch (_: InterruptedException) { /* đánh thức bởi ATTACHED */ }
                 if (stop.get()) break
                 attempts++
                 val acc = AccessoryLink.findAccessory(appCtx)
@@ -666,7 +678,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (link == null) continue
                 runOnUiThread {
-                    if (stop.get() || session !== s || isDestroyed) {
+                    if (stop.get() || session !== s || isDestroyed || isFinishing) {
                         link.close()
                         return@runOnUiThread
                     }

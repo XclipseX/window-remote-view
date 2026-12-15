@@ -163,9 +163,9 @@ fn bind_connected_udp(peer: SocketAddr) -> io::Result<UdpSocket> {
         (Domain::IPV4, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
     };
     let s = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    let _ = s.set_recv_buffer_size(UDP_RCVBUF_BYTES);
     s.bind(&bind_addr.into())?;
     let sock: UdpSocket = s.into();
+    let _ = rv_transport::sockopt::tune_udp(&sock, UDP_RCVBUF_BYTES);
     sock.set_read_timeout(Some(UDP_RECV_TIMEOUT))?;
     sock.connect(peer)?;
     Ok(sock)
@@ -188,6 +188,7 @@ where
     let stats = Arc::new(UdpStats::default());
     let worker = worker::spawn(UdpLinkIo::with_stats(sock, Arc::clone(&stats)), sink, cfg)?;
     let tx = worker.sender();
+    let rx_pool = worker.rx_pool();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let recv_stats = Arc::clone(&stats);
@@ -206,7 +207,9 @@ where
                         recv_stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                         recv_stats.dgrams_in.fetch_add(1, Ordering::Relaxed);
                         recv_stats.clear_error();
-                        if tx.send(Command::Datagram(buf[..n].to_vec())).is_err() {
+                        let mut dg = worker::take_pooled_buf(&rx_pool, n);
+                        dg.copy_from_slice(&buf[..n]);
+                        if tx.send(Command::Datagram(dg)).is_err() {
                             break;
                         }
                     }

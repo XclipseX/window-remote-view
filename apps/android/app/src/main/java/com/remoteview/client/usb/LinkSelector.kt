@@ -21,6 +21,22 @@ sealed interface Route {
  * [select] có thể thăm dò socket nên phải gọi ở thread nền.
  */
 object LinkSelector {
+    private val QUICK_FAIL_DELAYS_MS = longArrayOf(300L, 500L, 800L, 1200L, 1500L)
+
+    /**
+     * Tính độ trễ nối lại USB/ADB thuần Kotlin/JVM:
+     * - Lần rớt đầu (0 lỗi liên tiếp ở 0 byte): 300 ms để nối lại ngay khi cáp rung nhẹ.
+     * - Khi socket ADB/AOA liên tiếp đóng ngay ở 0 byte ("đầu kia đã đóng"): tăng dần 500 -> 800 -> 1200 -> 1500 ms
+     *   để tránh dội socket bán mở liên tục làm nghẽn `adb::connect` phía host.
+     */
+    fun relinkBackoffMs(consecutiveQuickFailures: Int, attempt: Int, preferAdb: Boolean): Long {
+        val failIdx = consecutiveQuickFailures.coerceIn(0, QUICK_FAIL_DELAYS_MS.lastIndex)
+        val base = QUICK_FAIL_DELAYS_MS[failIdx]
+        if (attempt <= 0) return base
+        val pollFloor = if (preferAdb) 500L else 400L
+        return maxOf(base, pollFloor)
+    }
+
     fun select(
         context: Context,
         tether: UsbTetherDetector = UsbTetherDetector(),

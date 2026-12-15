@@ -14,6 +14,10 @@ use crate::{
 
 /// Minimum interval between host-to-client reset hints on reliable links.
 const RESET_HINT_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// Retransmit `StreamConfig` over unreliable UDP links so a single dropped control
+/// packet never leaves the client decoder on the wrong codec or resolution.
+const STREAM_CONFIG_RESEND_INTERVAL: Duration = Duration::from_millis(80);
+const STREAM_CONFIG_RESENDS: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
@@ -80,6 +84,9 @@ pub struct HostSession<I: DatagramIo> {
     limiter: AttemptLimiter<u64>,
     last_rx: Instant,
     last_tx: Instant,
+    framed_buf: Vec<u8>,
+    last_stream_config: Option<ControlMessage>,
+    stream_config_resends: Option<(u8, Instant)>,
 }
 
 impl<I: DatagramIo> HostSession<I> {
@@ -105,15 +112,21 @@ impl<I: DatagramIo> HostSession<I> {
             limiter: AttemptLimiter::default(),
             last_rx: now,
             last_tx: now,
+            framed_buf: Vec::with_capacity(64 * 1024),
+            last_stream_config: None,
+            stream_config_resends: None,
         })
     }
 
     /// Mark whether this session runs over a reliable point-to-point link
     /// (e.g. USB AOA / ADB) rather than untrusted LAN UDP. Enables fast
-    /// [`USB_IDLE_TIMEOUT`], [`USB_HANDSHAKE_MIN_INTERVAL`], and host-to-client
+    /// [`USB_IDLE_TIMEOUT`] and [`USB_HANDSHAKE_MIN_INTERVAL`], and host-to-client
     /// [`HS_STEP_RESET`] hints when stale encrypted data arrives while idle.
     pub fn set_reliable(&mut self, reliable: bool) {
         self.reliable = reliable;
+        if reliable {
+            self.stream_config_resends = None;
+        }
     }
 
     pub fn session_id(&self) -> u32 {
@@ -205,10 +218,22 @@ impl<I: DatagramIo> HostSession<I> {
             Packet::Control(c) => match c.message {
                 ControlMessage::Keepalive => {}
                 ControlMessage::Ping { ts_us } => {
-                    if let Ok(dg) = ch.control(ControlMessage::Pong { ts_us }) {
-                        self.io.send(&dg);
+                    if ch.send_control(ControlMessage::Pong { ts_us }, &mut self.io).is_ok() {
                         self.last_tx = now;
                     }
+                }
+                ControlMessage::RequestIdr => {
+                    // Surface RequestIdr immediately without coalescing or delay.
+                    // On unreliable UDP links, also re-send the latest StreamConfig in case
+                    // the client missed it and is requesting recovery.
+                    if !self.reliable {
+                        if let Some(cfg) = self.last_stream_config.clone() {
+                            if ch.send_control(cfg, &mut self.io).is_ok() {
+                                self.last_tx = now;
+                            }
+                        }
+                    }
+                    self.events.push_back(HostSessionEvent::Control(ControlMessage::RequestIdr));
                 }
                 msg => {
                     if let ControlMessage::FeedbackStats { loss_permille, .. } = &msg {
@@ -235,9 +260,33 @@ impl<I: DatagramIo> HostSession<I> {
             };
             if now.saturating_duration_since(self.last_rx) >= idle_timeout {
                 self.state = State::Idle;
+                self.last_stream_config = None;
+                self.stream_config_resends = None;
                 self.events.push_back(HostSessionEvent::Disconnected);
-            } else if now.saturating_duration_since(self.last_tx) >= KEEPALIVE_INTERVAL {
-                let _ = self.send_control(ControlMessage::Keepalive);
+                return;
+            }
+            if !self.reliable {
+                if let Some((n, last)) = self.stream_config_resends {
+                    if n < STREAM_CONFIG_RESENDS
+                        && now.saturating_duration_since(last) >= STREAM_CONFIG_RESEND_INTERVAL
+                    {
+                        if let Some(cfg) = self.last_stream_config.clone() {
+                            if self.send_control_raw(cfg, now).is_ok() {
+                                let next = n + 1;
+                                self.stream_config_resends = if next >= STREAM_CONFIG_RESENDS {
+                                    None
+                                } else {
+                                    Some((next, now))
+                                };
+                            }
+                        } else {
+                            self.stream_config_resends = None;
+                        }
+                    }
+                }
+            }
+            if now.saturating_duration_since(self.last_tx) >= KEEPALIVE_INTERVAL {
+                let _ = self.send_control_raw(ControlMessage::Keepalive, now);
             }
         }
     }
@@ -293,7 +342,9 @@ impl<I: DatagramIo> HostSession<I> {
                     Some(p) if p.session_id != sid => return Err(SessionError::SessionId),
                     _ => {}
                 }
-                let p = self.pending.take().expect("checked above");
+                let Some(p) = self.pending.take() else {
+                    return Err(SessionError::Handshake("unexpected msg3"));
+                };
                 let mut r = *p.responder;
                 // Wrong OTP surfaces here: the PSK is mixed into msg3.
                 if let Err(e) = r.read_message(msg) {
@@ -311,6 +362,8 @@ impl<I: DatagramIo> HostSession<I> {
                 self.session_id = p.session_id;
                 self.state = State::Established(Box::new(Channel::new(session, p.session_id)));
                 self.last_reset_hint = None;
+                self.last_stream_config = None;
+                self.stream_config_resends = None;
                 self.last_rx = now;
                 self.last_tx = now;
                 self.events
@@ -318,13 +371,6 @@ impl<I: DatagramIo> HostSession<I> {
                 Ok(())
             }
             _ => Err(SessionError::Handshake("unexpected step")),
-        }
-    }
-
-    fn channel(&mut self) -> Result<&mut Channel> {
-        match &mut self.state {
-            State::Established(c) => Ok(c),
-            _ => Err(SessionError::NotEstablished),
         }
     }
 
@@ -337,15 +383,20 @@ impl<I: DatagramIo> HostSession<I> {
         data: &[u8],
         keyframe: bool,
     ) -> Result<usize> {
+        let State::Established(ch) = &mut self.state else {
+            return Err(SessionError::NotEstablished);
+        };
         let loss = self.loss.max(self.loss_floor);
         let codec = self.codec;
         // Prefix the real length: VideoPacket has no frame_len field, and
-        // shards are zero-padded to equal size.
-        let mut framed = Vec::with_capacity(data.len() + 4);
-        framed.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        framed.extend_from_slice(data);
+        // shards are zero-padded to equal size. Reuse `framed_buf` to avoid
+        // a heap allocation per frame at 120 Hz.
+        self.framed_buf.clear();
+        self.framed_buf.reserve(data.len() + 4);
+        self.framed_buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        self.framed_buf.extend_from_slice(data);
         // Frames are split into FEC blocks of <= 64 data shards (see ADR-0002).
-        let shards = fec::encode_frame(frame_id, &framed, loss)?;
+        let shards = fec::encode_frame(frame_id, &self.framed_buf, loss)?;
         let last = shards.len() - 1;
         let mut sent = 0;
         for (i, s) in shards.into_iter().enumerate() {
@@ -370,8 +421,7 @@ impl<I: DatagramIo> HostSession<I> {
                 parity_m: s.m,
                 payload: s.data,
             };
-            let dg = self.channel()?.seal(&Packet::Video(vp))?;
-            self.io.send(&dg);
+            ch.send_packet(&Packet::Video(vp), &mut self.io)?;
             sent += 1;
         }
         self.last_tx = Instant::now();
@@ -387,6 +437,9 @@ impl<I: DatagramIo> HostSession<I> {
         channels_rate: u8,
         payload: Vec<u8>,
     ) -> Result<()> {
+        let State::Established(ch) = &mut self.state else {
+            return Err(SessionError::NotEstablished);
+        };
         let pkt = Packet::Audio(AudioPacket {
             seq_num,
             capture_ts_us,
@@ -394,16 +447,34 @@ impl<I: DatagramIo> HostSession<I> {
             channels_rate,
             payload,
         });
-        let dg = self.channel()?.seal(&pkt)?;
-        self.io.send(&dg);
+        ch.send_packet(&pkt, &mut self.io)?;
         self.last_tx = Instant::now();
         Ok(())
     }
 
+    fn send_control_raw(&mut self, msg: ControlMessage, now: Instant) -> Result<()> {
+        let State::Established(ch) = &mut self.state else {
+            return Err(SessionError::NotEstablished);
+        };
+        ch.send_control(msg, &mut self.io)?;
+        self.last_tx = now;
+        Ok(())
+    }
+
     pub fn send_control(&mut self, msg: ControlMessage) -> Result<()> {
-        let dg = self.channel()?.control(msg)?;
-        self.io.send(&dg);
-        self.last_tx = Instant::now();
+        self.send_control_at(msg, Instant::now())
+    }
+
+    /// Like [`Self::send_control`] with an explicit timestamp (tests).
+    pub fn send_control_at(&mut self, msg: ControlMessage, now: Instant) -> Result<()> {
+        let track_cfg = matches!(msg, ControlMessage::StreamConfig { .. }).then(|| msg.clone());
+        self.send_control_raw(msg, now)?;
+        if let Some(cfg) = track_cfg {
+            self.last_stream_config = Some(cfg);
+            if !self.reliable {
+                self.stream_config_resends = Some((0, now));
+            }
+        }
         Ok(())
     }
 }

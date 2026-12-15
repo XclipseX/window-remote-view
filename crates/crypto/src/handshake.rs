@@ -222,7 +222,7 @@ mod tests {
         assert!(si.seal(MAX_NONCE + 1, &aad, b"").is_err());
     }
 
-    use crate::MAX_NONCE;
+    use crate::{ReplayWindow, MAX_NONCE};
 
     #[test]
     fn replay_and_reorder() {
@@ -233,8 +233,35 @@ mod tests {
         assert!(sr.open(4, b"", &c[4]).is_err()); // replay
         assert!(sr.open(2, b"", &c[2]).is_err());
         assert!(sr.open(0, b"", &c[0]).is_ok());
-        let far = si.seal(1000, b"", b"d").unwrap();
-        assert!(sr.open(1000, b"", &far).is_ok());
+        let far_nonce = ReplayWindow::SIZE + 1000;
+        let far = si.seal(far_nonce, b"", b"d").unwrap();
+        assert!(sr.open(far_nonce, b"", &far).is_ok());
         assert!(sr.open(1, b"", &c[1]).is_err()); // too old
+    }
+
+    #[test]
+    fn session_2048_window_heavy_reordering_and_buffer_reuse() {
+        let (si, mut sr) = pair();
+        let mut scratch = Vec::new();
+        let mut ct = Vec::new();
+        let mut pt = Vec::new();
+        let aad = b"hdr-12-bytes";
+        let mut sealed = Vec::with_capacity(2048);
+        for n in 0..2048u64 {
+            ct.clear();
+            let payload = format!("shard-{n:04}");
+            si.seal_into(n, aad, payload.as_bytes(), &mut scratch, &mut ct).unwrap();
+            sealed.push((n, ct.clone(), payload));
+        }
+        // Deliver newest first, then reversed chunks across the entire 2048-packet span.
+        let (n_last, c_last, p_last) = &sealed[2047];
+        assert_eq!(sr.open_into(*n_last, aad, c_last, &mut pt).unwrap(), p_last.as_bytes());
+        for (n, c, p) in sealed[..2047].iter().rev() {
+            assert_eq!(sr.open_into(*n, aad, c, &mut pt).unwrap(), p.as_bytes());
+        }
+        // Replays across the whole burst must fail.
+        for (n, c, _) in &sealed {
+            assert!(sr.open_into(*n, aad, c, &mut pt).is_err());
+        }
     }
 }

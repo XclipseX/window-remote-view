@@ -36,6 +36,7 @@ class AccessoryLink(
     private val fdLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pfd: ParcelFileDescriptor? = null
+    private val opening = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var openThread: Thread? = null
     @Volatile private var accessory: UsbAccessory? = null
     private var receiverRegistered = false
@@ -129,6 +130,7 @@ class AccessoryLink(
     }
 
     private fun openAccessory(acc: UsbAccessory) {
+        if (isClosed || !opening.compareAndSet(false, true)) return
         val t = Thread({
             try {
                 var fd: ParcelFileDescriptor? = null

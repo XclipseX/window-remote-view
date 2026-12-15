@@ -365,8 +365,8 @@ impl AoaDevice {
 
     fn open(dev: Device<Context>, _token: Option<&str>) -> Result<Self> {
         let cfg = dev.active_config_descriptor()?;
-        let mut found = None;
-        'outer: for iface in cfg.interfaces() {
+        let mut candidates = Vec::new();
+        for iface in cfg.interfaces() {
             for alt in iface.descriptors() {
                 let (mut i, mut o) = (None, None);
                 let mut o_mps = 0u16;
@@ -385,17 +385,22 @@ impl AoaDevice {
                     }
                 }
                 if let (Some(i), Some(o)) = (i, o) {
-                    // Prefer the vendor-specific accessory interface (class 0xFF);
-                    // with 2D01 the adb interface is class 0xFF subclass 0x42, skip it.
-                    if alt.class_code() == 0xFF && alt.sub_class_code() == 0x42 {
-                        continue;
-                    }
-                    found = Some((alt.interface_number(), i, o, o_mps));
-                    break 'outer;
+                    candidates.push(IfaceEndpoints {
+                        iface: alt.interface_number(),
+                        alt_setting: alt.setting_number(),
+                        class: alt.class_code(),
+                        subclass: alt.sub_class_code(),
+                        protocol: alt.protocol_code(),
+                        ep_in: i,
+                        ep_out: o,
+                        max_packet_out: o_mps,
+                    });
                 }
             }
         }
-        let (iface, ep_in, ep_out, max_packet_out) = found.ok_or(LinkError::NoEndpoints)?;
+        let chosen = select_aoa_interface(&candidates).ok_or(LinkError::NoEndpoints)?;
+        let (iface, ep_in, ep_out, max_packet_out) =
+            (chosen.iface, chosen.ep_in, chosen.ep_out, chosen.max_packet_out);
         let speed = match dev.speed() {
             rusb::Speed::SuperPlus => "super+",
             rusb::Speed::Super => "super",
@@ -407,6 +412,9 @@ impl AoaDevice {
         let handle = dev.open()?;
         let _ = handle.set_auto_detach_kernel_driver(true); // unsupported on Windows
         handle.claim_interface(iface)?;
+        if chosen.alt_setting != 0 {
+            let _ = handle.set_alternate_setting(iface, chosen.alt_setting);
+        }
         // Clear any stale halt/toggle state left by an earlier session.
         let _ = handle.clear_halt(ep_in);
         let _ = handle.clear_halt(ep_out);
@@ -446,6 +454,42 @@ impl AoaDevice {
             },
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IfaceEndpoints {
+    iface: u8,
+    alt_setting: u8,
+    class: u8,
+    subclass: u8,
+    protocol: u8,
+    ep_in: u8,
+    ep_out: u8,
+    max_packet_out: u16,
+}
+
+/// Chooses the Android Open Accessory bulk IN/OUT interface from all descriptor candidates.
+///
+/// On Google AOA composite devices (`18D1:2D01`, accessory + ADB):
+/// - `MI_00` (interface 0): class `0xFF`, subclass `0xFF`, protocol `0x00` (AOA bulk interface).
+/// - `MI_01` (interface 1): class `0xFF`, subclass `0x42`, protocol `0x01` (ADB) — MUST NEVER be selected.
+fn select_aoa_interface(candidates: &[IfaceEndpoints]) -> Option<IfaceEndpoints> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|c| !(c.class == 0xFF && c.subclass == 0x42))
+        .min_by_key(|c| {
+            let tier: u8 = if c.class == 0xFF && c.subclass == 0xFF && c.iface == 0 {
+                0
+            } else if c.class == 0xFF && c.subclass == 0xFF {
+                1
+            } else if c.class == 0xFF {
+                2
+            } else {
+                3
+            };
+            (tier, c.alt_setting != 0, c.protocol != 0, c.iface != 0, c.iface, c.alt_setting)
+        })
 }
 
 fn is_transient_open_err(err: &LinkError) -> bool {
@@ -549,5 +593,54 @@ mod tests {
         assert!(is_transient_open_err(&LinkError::Usb(rusb::Error::Pipe)));
         assert!(!is_transient_open_err(&LinkError::Usb(rusb::Error::NotSupported)));
         assert!(!is_transient_open_err(&LinkError::NoEndpoints));
+    }
+
+    #[test]
+    fn select_aoa_interface_prefers_mi00_and_never_picks_adb_on_2d01() {
+        let adb = IfaceEndpoints {
+            iface: 1,
+            alt_setting: 0,
+            class: 0xFF,
+            subclass: 0x42,
+            protocol: 0x01,
+            ep_in: 0x82,
+            ep_out: 0x02,
+            max_packet_out: 1024,
+        };
+        let other_vendor = IfaceEndpoints {
+            iface: 2,
+            alt_setting: 0,
+            class: 0xFF,
+            subclass: 0x00,
+            protocol: 0x00,
+            ep_in: 0x83,
+            ep_out: 0x03,
+            max_packet_out: 512,
+        };
+        let aoa_alt1 = IfaceEndpoints {
+            iface: 0,
+            alt_setting: 1,
+            class: 0xFF,
+            subclass: 0xFF,
+            protocol: 0x00,
+            ep_in: 0x81,
+            ep_out: 0x01,
+            max_packet_out: 1024,
+        };
+        let aoa_mi00 = IfaceEndpoints {
+            iface: 0,
+            alt_setting: 0,
+            class: 0xFF,
+            subclass: 0xFF,
+            protocol: 0x00,
+            ep_in: 0x81,
+            ep_out: 0x01,
+            max_packet_out: 1024,
+        };
+        // Even if ADB and other interfaces appear first in descriptor order, MI_00 alt 0 wins.
+        assert_eq!(select_aoa_interface(&[adb, other_vendor, aoa_alt1, aoa_mi00]), Some(aoa_mi00));
+        // Only ADB present -> None (never hijack the ADB bulk endpoints).
+        assert_eq!(select_aoa_interface(&[adb]), None);
+        assert_eq!(select_aoa_interface(&[]), None);
     }
 }

@@ -21,6 +21,10 @@ pub struct Session {
     handshake_hash: Vec<u8>,
 }
 
+/// Stack scratch limit for `seal` / `seal_into`: covers all standard MTU video/audio shards
+/// without heap allocation.
+const STACK_SEAL_SCRATCH: usize = 2048;
+
 impl Session {
     pub(crate) fn new(state: StatelessTransportState, remote_static: Option<[u8; 32]>, handshake_hash: Vec<u8>) -> Self {
         Self { state, replay: ReplayWindow::new(), remote_static, handshake_hash }
@@ -37,19 +41,72 @@ impl Session {
     }
 
     pub fn seal(&self, nonce_counter: u64, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if nonce_counter > MAX_NONCE {
-            return Err(CryptoError::NonceOutOfRange);
-        }
-        let mut buf = Vec::with_capacity(AAD_DIGEST + plaintext.len());
-        buf.extend_from_slice(&aad_digest(aad));
-        buf.extend_from_slice(plaintext);
-        let mut out = vec![0u8; buf.len() + TAG];
-        let n = self.state.write_message(nonce_counter, &buf, &mut out)?;
-        out.truncate(n);
+        let mut scratch = Vec::new();
+        let mut out = Vec::with_capacity(AAD_DIGEST + plaintext.len() + TAG);
+        self.seal_into(nonce_counter, aad, plaintext, &mut scratch, &mut out)?;
         Ok(out)
     }
 
+    /// Seal `plaintext` bound to `aad` and append ciphertext+tag to `out`, reusing `scratch`
+    /// (and avoiding heap allocation altogether for packets <= 2032 bytes). Rolls `out` back on error.
+    pub fn seal_into(
+        &self,
+        nonce_counter: u64,
+        aad: &[u8],
+        plaintext: &[u8],
+        scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        if nonce_counter > MAX_NONCE {
+            return Err(CryptoError::NonceOutOfRange);
+        }
+        let plain_len = AAD_DIGEST + plaintext.len();
+        let start = out.len();
+        out.resize(start + plain_len + TAG, 0);
+
+        let write_res = if plain_len <= STACK_SEAL_SCRATCH {
+            let mut stack_buf = [0u8; STACK_SEAL_SCRATCH];
+            stack_buf[..AAD_DIGEST].copy_from_slice(&aad_digest(aad));
+            stack_buf[AAD_DIGEST..plain_len].copy_from_slice(plaintext);
+            self.state.write_message(nonce_counter, &stack_buf[..plain_len], &mut out[start..])
+        } else {
+            scratch.clear();
+            scratch.reserve(plain_len);
+            scratch.extend_from_slice(&aad_digest(aad));
+            scratch.extend_from_slice(plaintext);
+            self.state.write_message(nonce_counter, scratch, &mut out[start..])
+        };
+
+        match write_res {
+            Ok(n) => {
+                out.truncate(start + n);
+                Ok(())
+            }
+            Err(e) => {
+                out.truncate(start);
+                Err(e.into())
+            }
+        }
+    }
+
     pub fn open(&mut self, nonce_counter: u64, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut buf = Vec::new();
+        let slice = self.open_into(nonce_counter, aad, ciphertext, &mut buf)?;
+        let len = slice.len();
+        buf.copy_within(AAD_DIGEST..AAD_DIGEST + len, 0);
+        buf.truncate(len);
+        Ok(buf)
+    }
+
+    /// Decrypt and authenticate `ciphertext` into `out` (reusing its allocation), returning the
+    /// plaintext slice inside `out`.
+    pub fn open_into<'a>(
+        &mut self,
+        nonce_counter: u64,
+        aad: &[u8],
+        ciphertext: &[u8],
+        out: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], CryptoError> {
         if nonce_counter > MAX_NONCE {
             return Err(CryptoError::NonceOutOfRange);
         }
@@ -59,22 +116,25 @@ impl Session {
         if !self.replay.check(nonce_counter) {
             return Err(CryptoError::Replay);
         }
-        let mut buf = vec![0u8; ciphertext.len()];
+        out.resize(ciphertext.len(), 0);
         let n = self
             .state
-            .read_message(nonce_counter, ciphertext, &mut buf)
+            .read_message(nonce_counter, ciphertext, out)
             .map_err(|_| CryptoError::AuthFailed)?;
-        buf.truncate(n);
+        if n < AAD_DIGEST {
+            return Err(CryptoError::AuthFailed);
+        }
+        out.truncate(n);
         let expect = aad_digest(aad);
         let mut diff = 0u8;
-        for (a, b) in buf[..AAD_DIGEST].iter().zip(expect.iter()) {
+        for (a, b) in out[..AAD_DIGEST].iter().zip(expect.iter()) {
             diff |= a ^ b;
         }
         if diff != 0 {
             return Err(CryptoError::AuthFailed);
         }
         self.replay.update(nonce_counter);
-        Ok(buf.split_off(AAD_DIGEST))
+        Ok(&out[AAD_DIGEST..n])
     }
 }
 
@@ -84,3 +144,4 @@ fn aad_digest(aad: &[u8]) -> [u8; AAD_DIGEST] {
     o.copy_from_slice(&d[..AAD_DIGEST]);
     o
 }
+

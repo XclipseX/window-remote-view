@@ -914,7 +914,7 @@ fn reliable_client_requests_idr_on_frame_id_gap_and_rerequests_until_key() {
 #[test]
 fn late_delta_frame_is_not_fed_to_the_decoder_and_forces_idr() {
     let mut r = reliable_rig();
-    // frames 0 (key), then 2 completes before 1 (reordered) -> 1 must not reach the decoder.
+    // frames 0 (key), then 2 completes before 1 (reordered) -> both 2 (gap) and 1 (late) are gated until IDR.
     let mut sent = Vec::new();
     for (id, key) in [(0u32, true), (1, false), (2, false)] {
         let f = frame_bytes(id, 2_000);
@@ -930,11 +930,44 @@ fn late_delta_frame_is_not_fed_to_the_decoder_and_forces_idr() {
         .into_iter()
         .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
         .collect();
-    assert_eq!(ids, vec![0, 2], "the late frame 1 is dropped, not decoded after 2");
+    assert_eq!(ids, vec![0], "gapped frame 2 and late frame 1 must both be gated until IDR");
+    assert_eq!(r.client.health().gaps.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(r.client.health().late_dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
     r.client.tick(r.now);
     r.pump();
     assert_eq!(host_requests_seen(&mut r), 1);
+
+    // Next IDR resumes delivery.
+    let f3 = frame_bytes(3, 2_000);
+    r.host.send_video_frame(3, 3 * 8_333, &f3, true).unwrap();
+    r.pump();
+    let resumed: Vec<u32> = events_c(&mut r)
+        .into_iter()
+        .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+        .collect();
+    assert_eq!(resumed, vec![3]);
+}
+
+#[test]
+fn late_delta_after_newer_keyframe_is_dropped() {
+    let mut r = reliable_rig();
+    let mut sent = Vec::new();
+    for (id, key) in [(0u32, true), (1, false), (2, true)] {
+        let f = frame_bytes(id, 2_000);
+        r.host.send_video_frame(id, id * 8_333, &f, key).unwrap();
+        sent.push(drain(&r.to_client));
+    }
+    for i in [0usize, 2, 1] {
+        for d in &sent[i] {
+            r.client.handle_datagram_at(d, r.now).unwrap();
+        }
+    }
+    let ids: Vec<u32> = events_c(&mut r)
+        .into_iter()
+        .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+        .collect();
+    assert_eq!(ids, vec![0, 2]);
+    assert_eq!(r.client.health().late_dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -977,3 +1010,202 @@ fn host_loss_floor_adds_parity() {
     let with = r.host.send_video_frame(1, 0, &f, false).unwrap();
     assert!(with > plain, "{with} vs {plain}");
 }
+
+#[test]
+fn video_config_epoch_gating_purges_inflight_and_gates_pframes_until_idr() {
+    let mut r = rig("123456", 0.0);
+    r.connect();
+    events_c(&mut r);
+    host_requests_seen(&mut r);
+
+    // 1. Initial H.264 1280x800 stream: start a partial multi-shard frame 10 and leave it incomplete.
+    r.host.set_codec(rv_proto::codec_flags::CODEC_H264);
+    let cfg1 = ControlMessage::StreamConfig {
+        codec: rv_proto::codec_flags::CODEC_H264,
+        width: 1280,
+        height: 800,
+        fps: 60,
+        bitrate_kbps: 20_000,
+    };
+    r.host.send_control(cfg1).unwrap();
+    r.pump();
+    events_c(&mut r);
+
+    let f0 = frame_bytes(0, 4_000);
+    r.host.send_video_frame(0, 0, &f0, true).unwrap();
+    r.pump();
+    assert_eq!(
+        events_c(&mut r)
+            .into_iter()
+            .filter(|e| matches!(e, ClientEvent::Frame(_)))
+            .count(),
+        1
+    );
+
+    // Partial frame 1 (old config) sits in reassembler.
+    let f1 = frame_bytes(1, 4_000);
+    r.host.send_video_frame(1, 1000, &f1, false).unwrap();
+    let mut old_dgs = drain(&r.to_client);
+    let old_last = old_dgs.pop().unwrap();
+    for d in old_dgs {
+        r.client.handle_datagram_at(&d, r.now).unwrap();
+    }
+
+    // 2. Host switches to HEVC 2800x1752 -> must purge partial frame 1 and gate P-frames until IDR.
+    r.host.set_codec(rv_proto::codec_flags::CODEC_H265);
+    let cfg2 = ControlMessage::StreamConfig {
+        codec: rv_proto::codec_flags::CODEC_H265,
+        width: 2800,
+        height: 1752,
+        fps: 120,
+        bitrate_kbps: 80_000,
+    };
+    r.host.send_control(cfg2.clone()).unwrap();
+    r.pump();
+    let evs = events_c(&mut r);
+    assert_eq!(evs, vec![ClientEvent::Control(cfg2)]);
+
+    // Delivering the remaining shard of old frame 1 must NOT complete or emit it.
+    r.client.handle_datagram_at(&old_last, r.now).unwrap();
+    assert!(events_c(&mut r).is_empty());
+
+    // A non-key P-frame arriving first after StreamConfig must be gated AND auto-trigger RequestIdr.
+    let f2 = frame_bytes(0, 3_000);
+    r.host.send_video_frame(0, 2000, &f2, false).unwrap();
+    r.pump();
+    assert!(events_c(&mut r)
+        .into_iter()
+        .all(|e| !matches!(e, ClientEvent::Frame(_))));
+    assert_eq!(host_requests_seen(&mut r), 1, "non-key before IDR must auto-trigger RequestIdr");
+
+    // 3. Real IDR arrives -> delivered cleanly, and subsequent FPS/bitrate-only StreamConfig keeps P-chain.
+    let f3 = frame_bytes(1, 5_000);
+    r.host.send_video_frame(1, 3000, &f3, true).unwrap();
+    r.pump();
+    assert_eq!(
+        events_c(&mut r)
+            .into_iter()
+            .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let cfg2_fps = ControlMessage::StreamConfig {
+        codec: rv_proto::codec_flags::CODEC_H265,
+        width: 2800,
+        height: 1752,
+        fps: 60,
+        bitrate_kbps: 50_000,
+    };
+    r.host.send_control(cfg2_fps.clone()).unwrap();
+    r.pump();
+    assert_eq!(events_c(&mut r), vec![ClientEvent::Control(cfg2_fps)]);
+    let f4 = frame_bytes(2, 2_500);
+    r.host.send_video_frame(2, 4000, &f4, false).unwrap();
+    r.pump();
+    assert_eq!(
+        events_c(&mut r)
+            .into_iter()
+            .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+}
+
+#[test]
+fn udp_request_idr_and_stream_config_resilience() {
+    let mut r = rig("123456", 0.0);
+    r.connect();
+    events_c(&mut r);
+    host_requests_seen(&mut r);
+
+    // 1. Simulate initial StreamConfig UDP packet being lost: HostSession::tick retransmits it!
+    let cfg = ControlMessage::StreamConfig {
+        codec: rv_proto::codec_flags::CODEC_H265,
+        width: 2800,
+        height: 1752,
+        fps: 120,
+        bitrate_kbps: 80_000,
+    };
+    r.host.send_control_at(cfg.clone(), r.now).unwrap();
+    let dropped_cfg = drain(&r.to_client);
+    assert_eq!(dropped_cfg.len(), 1); // lost on UDP!
+
+    r.advance(Duration::from_millis(90));
+    r.host.tick(r.now);
+    r.pump();
+    assert_eq!(
+        events_c(&mut r),
+        vec![ClientEvent::Control(cfg.clone())],
+        "HostSession::tick must retransmit dropped StreamConfig over UDP"
+    );
+
+    // Duplicate StreamConfig retransmissions are deduplicated on ClientSession (no spam).
+    r.advance(Duration::from_millis(90));
+    r.host.tick(r.now);
+    r.pump();
+    assert!(events_c(&mut r).is_empty());
+
+    // 2. Simulate RequestIdr dropped on UDP: ClientSession retransmits at 200ms backoff until IDR arrives.
+    r.client.request_idr_at(r.now).unwrap();
+    let dropped_req = drain(&r.to_host);
+    assert_eq!(dropped_req.len(), 1); // lost on UDP!
+    assert_eq!(host_requests_seen(&mut r), 0);
+
+    // After 200ms, tick retransmits RequestIdr and HostSession surfaces it immediately.
+    r.advance(Duration::from_millis(200));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 1);
+
+    // Host responds with IDR -> stops re-asking.
+    let f = frame_bytes(0, 4_000);
+    r.host.send_video_frame(0, 0, &f, true).unwrap();
+    r.pump();
+    events_c(&mut r);
+    r.advance(Duration::from_secs(1));
+    r.client.tick(r.now);
+    r.pump();
+    assert_eq!(host_requests_seen(&mut r), 0);
+}
+
+#[test]
+fn gap_detection_gates_dependent_pframes_on_usb_and_lan() {
+    for reliable in [false, true] {
+        let mut r = rig("123456", 0.0);
+        r.host.set_reliable(reliable);
+        r.client.set_reliable(reliable);
+        r.connect();
+        events_c(&mut r);
+        host_requests_seen(&mut r);
+
+        // Deliver frame 0 (key), frame 1 (P), drop frame 2, deliver frames 3 (P) & 4 (P), then 5 (key).
+        let f0 = frame_bytes(0, 2_000);
+        let f1 = frame_bytes(1, 2_000);
+        let f3 = frame_bytes(3, 2_000);
+        let f4 = frame_bytes(4, 2_000);
+        let f5 = frame_bytes(5, 3_000);
+
+        r.host.send_video_frame(0, 0, &f0, true).unwrap();
+        r.host.send_video_frame(1, 10, &f1, false).unwrap();
+        r.host.send_video_frame(3, 30, &f3, false).unwrap();
+        r.host.send_video_frame(4, 40, &f4, false).unwrap();
+        r.pump();
+
+        let delivered: Vec<u32> = events_c(&mut r)
+            .into_iter()
+            .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+            .collect();
+        assert_eq!(delivered, vec![0, 1], "reliable={reliable}: dependent P-frames 3,4 must be gated after gap");
+        assert!(host_requests_seen(&mut r) >= 1, "reliable={reliable}: gap must request IDR");
+
+        r.host.send_video_frame(5, 50, &f5, true).unwrap();
+        r.pump();
+        let resumed: Vec<u32> = events_c(&mut r)
+            .into_iter()
+            .filter_map(|e| if let ClientEvent::Frame(f) = e { Some(f.frame_id) } else { None })
+            .collect();
+        assert_eq!(resumed, vec![5]);
+    }
+}
+

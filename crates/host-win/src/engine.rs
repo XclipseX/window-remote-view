@@ -10,7 +10,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rv_crypto::Keypair;
@@ -20,8 +20,9 @@ use crate::control::{self, Command, DeviceItem, Level, State, Stats};
 use crate::cursor::{CursorTracker, CursorUpdate};
 use crate::logfile::{LogAssembler, WarnGate};
 use crate::encode::{
-    cap_software, create_encoder, hw_exhausted, EncodedUnit, on_hw_failure, CodecPref, EncoderConfig, EncoderKind, EncoderPref, HwFailAction,
-    HwSupervisor, VideoEncoder,
+    cap_software, clear_transient_blocks, create_encoder, hw_exhausted, on_hw_failure, CodecPref,
+    EncodedUnit, EncoderConfig, EncoderKind, EncoderPref, HwFailAction, HwSupervisor, VideoEncoder,
+    ENCODER_BLOCK_TTL,
 };
 use crate::input::{InputInjector, WinInjector};
 use crate::vdisplay::{DisplayMode, ExistingOutput, VirtualDisplay};
@@ -137,7 +138,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         encoder: EncoderPref::Auto,
         json: false,
         bitrate_mbps: None,
-        bind: "0.0.0.0:47800".parse().unwrap(),
+        bind: SocketAddr::from(([0, 0, 0, 0], 47800)),
         otp: None,
         scan_all: false,
         list: false,
@@ -278,7 +279,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
 /// Cloneable handle on the LAN socket so it survives session restarts.
 #[derive(Clone)]
 struct LanHandle {
-    io: Arc<Mutex<UdpIo>>,
+    _io: Arc<Mutex<UdpIo>>,
     rx: Arc<Mutex<Receiver<Vec<u8>>>>,
     peer: SharedPeer,
     established: Arc<AtomicBool>,
@@ -439,7 +440,7 @@ impl Transport {
     }
     fn lan(h: LanHandle) -> Self {
         h.established.store(false, Ordering::Relaxed);
-        *h.peer.lock().unwrap() = None;
+        *h.peer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Self { kind: TransportKind::Lan(h), io: Arc::default() }
     }
     fn try_recv(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -450,7 +451,7 @@ impl Transport {
                 }
                 l.try_recv().map_err(|e| format!("{e} ({})", l.stats().last_error().unwrap_or_default()))
             }
-            TransportKind::Lan(h) => match h.rx.lock().unwrap().try_recv() {
+            TransportKind::Lan(h) => match h.rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv() {
                 Ok(v) => Ok(Some(v)),
                 Err(TryRecvError::Empty) => Ok(None),
                 Err(TryRecvError::Disconnected) => Err("udp receiver stopped".into()),
@@ -470,7 +471,7 @@ impl Transport {
                 }
                 l.recv_timeout(t).map_err(|e| format!("{e} ({})", l.stats().last_error().unwrap_or_default()))
             }
-            TransportKind::Lan(h) => match h.rx.lock().unwrap().recv_timeout(t) {
+            TransportKind::Lan(h) => match h.rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(t) {
                 Ok(v) => Ok(Some(v)),
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
                 Err(_) => Err("udp receiver stopped".into()),
@@ -583,7 +584,13 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
     let sh_thread = sh.clone();
     std::thread::spawn(move || {
         let sh = sh_thread;
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("tokio runtime: {e}")));
+                return;
+            }
+        };
         rt.block_on(async move {
             match UdpIo::bind(bind, None) {
                 Err(e) => {
@@ -737,7 +744,7 @@ fn open_lan(bind: SocketAddr, host_id: [u8; 16], sh: Arc<Shared>) -> Result<LanH
     let peer = io.peer_handle();
     let io = Arc::new(Mutex::new(io));
     let pace = lanpace::PacedSender::spawn(io.clone());
-    Ok(LanHandle { io, rx: Arc::new(Mutex::new(rx)), peer, established, pace })
+    Ok(LanHandle { _io: io, rx: Arc::new(Mutex::new(rx)), peer, established, pace })
 }
 
 fn open_usb(a: &Args, token: &str, sh: Option<&Shared>) -> Result<(Transport, &'static str), String> {
@@ -745,7 +752,15 @@ fn open_usb(a: &Args, token: &str, sh: Option<&Shared>) -> Result<(Transport, &'
 }
 
 fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str, sh: Option<&Shared>) -> Result<(Transport, &'static str), String> {
-    if !adb_only {
+    // Keep 127.0.0.1:ADB_PORT persistently bound before any AOA probing so `adbd`
+    // reverse-forwarded connections never hit Windows' 2 s loopback WSAECONNREFUSED (`đầu kia đã đóng`).
+    let _ = adb::ensure_listener();
+    if let Ok(Some(l)) = adb::accept_pending() {
+        info!("USB: accepted queued adb reverse connection on tcp:{}", rv_usb_link::ADB_PORT);
+        return Ok((Transport::stream(l), "adb"));
+    }
+    let aoa_driver_broken = sh.is_some_and(|s| s.usb_aoa_driver_broken.load(Ordering::Relaxed));
+    if !adb_only && !aoa_driver_broken {
         let info = aoa::AccessoryInfo::new(&control::computer_name(), token);
         match aoa::AoaDevice::connect(&info, scan_all, Duration::from_secs(8)) {
             Ok(dev) => {
@@ -787,7 +802,9 @@ fn open_usb_opts(adb_only: bool, scan_all: bool, token: &str, sh: Option<&Shared
     }
     if adb::device_present() {
         info!("USB: trying adb reverse tcp:{}", rv_usb_link::ADB_PORT);
-        let l = adb::connect(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        // The persistent listener stays bound on timeout, so 3 s keeps stop/kick responsive
+        // without ever dropping a queued Android client.
+        let l = adb::connect(Duration::from_secs(3)).map_err(|e| e.to_string())?;
         return Ok((Transport::stream(l), "adb"));
     }
     Err("no USB link: AOA failed and no adb device".into())
@@ -840,6 +857,9 @@ struct Shared {
     locked: AtomicBool,
     /// Both mode: no USB client / pending transport exists, the opener thread may probe the device.
     usb_slot_free: AtomicBool,
+    /// Both mode: an unestablished AOA link has received 0 bytes for >= 2 s; arm ADB reverse in
+    /// the background and promote an incoming ADB client immediately to evict the silent AOA slot.
+    usb_aoa_silent: AtomicBool,
     /// Both mode: probe USB right now (GUI "Kết nối").
     usb_kick: AtomicBool,
     /// Both mode: `mono_ms() + 1` when an open USB link broke (0 = none): probe fast for a while.
@@ -862,11 +882,44 @@ struct Shared {
     cap_rect: Mutex<crate::Rect>,
     /// Updated GDI output name if SudoVDA is renumbered after Winlogon -> Default or sleep/wake.
     preferred_output: Mutex<Option<String>>,
+    /// Wakes suspended video/audio/cursor threads immediately when `ready`, `paused`, or `stop` changes.
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
 }
 
 impl Shared {
     fn bump(&self) {
         self.cfg_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn notify_wake(&self) {
+        let _g = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake_cv.notify_all();
+    }
+
+    fn wait_wake(&self, max_wait: Duration) {
+        let g = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.wake_cv.wait_timeout(g, max_wait);
+    }
+
+    fn set_ready(&self, ready: bool) {
+        let prev = self.ready.swap(ready, Ordering::SeqCst);
+        if ready && !prev {
+            self.notify_wake();
+        }
+    }
+
+    fn set_paused(&self, paused: bool) -> bool {
+        let prev = self.paused.swap(paused, Ordering::SeqCst);
+        if prev && !paused {
+            self.notify_wake();
+        }
+        prev
+    }
+
+    fn set_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.notify_wake();
     }
 }
 
@@ -875,6 +928,13 @@ struct VideoOut {
     ts_us: u32,
     key: bool,
     codec_flag: u8,
+    /// Monotonic config epoch bumped on encoder create / rebuild / actual encoded size change.
+    config_epoch: u64,
+    /// Actual encoded frame dimensions & rate matching this access unit.
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
     data: Vec<u8>,
     /// When the video thread queued it (benchmark: wait in the channel before the session loop).
     enq: Instant,
@@ -893,13 +953,181 @@ struct ActiveEnc {
     height: u32,
     fps: u32,
     bitrate_bps: u32,
+    config_epoch: u64,
 }
 
 enum VideoEvent {
     Active(ActiveEnc),
+    RateUpdate { fps: u32, bitrate_bps: u32 },
     Bitrate(u32),
     Stats { fps: f64, kbps: u64, encode_ms: f64 },
     Fatal(String),
+}
+
+/// Wire-level stream configuration sent via `DisplayConfigChange` + `StreamConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WireStreamConfig {
+    pub config_epoch: u64,
+    pub codec: u8,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl WireStreamConfig {
+    fn from_active(a: ActiveEnc) -> Self {
+        Self {
+            config_epoch: a.config_epoch,
+            codec: a.kind.codec_flag(),
+            width: a.width,
+            height: a.height,
+            fps: a.fps,
+            bitrate_kbps: a.bitrate_bps / 1000,
+        }
+    }
+
+    fn from_video_out(v: &VideoOut) -> Self {
+        Self {
+            config_epoch: v.config_epoch,
+            codec: v.codec_flag,
+            width: v.width,
+            height: v.height,
+            fps: v.fps,
+            bitrate_kbps: v.bitrate_bps / 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigEmitAction {
+    None,
+    /// Structural change (first config, codec, WxH, or config_epoch): send `DisplayConfigChange`
+    /// and `StreamConfig` immediately before the matching IDR frame.
+    Full(WireStreamConfig),
+    /// Rate-only live update (same codec, WxH, and epoch): send `StreamConfig` only, debounced.
+    RateOnly(WireStreamConfig),
+}
+
+/// Per-client `VideoConfig` emission controller:
+/// - Structural changes (`config_epoch`, `codec`, `width`, `height`) emit immediately with zero
+///   debounce so a `1278x800` IDR is NEVER sent under a `2800x1752` `VideoConfig`.
+/// - Rate-only changes (`fps` / `bitrate_kbps` via live `update_rate`) are debounced and minor
+///   bitrate jitters (< 10% and < 1000 kbps) are suppressed so Android `MediaCodec` is never spammed.
+pub(crate) struct StreamConfigEmitter {
+    sent: Option<WireStreamConfig>,
+    pending_rate: Option<(u32, u32, Instant)>,
+    last_rate_sent: Option<Instant>,
+}
+
+impl StreamConfigEmitter {
+    const RATE_SETTLE: Duration = Duration::from_millis(450);
+    const RATE_MIN_GAP: Duration = Duration::from_millis(1500);
+    const BITRATE_MINOR_PCT: u32 = 10;
+    const BITRATE_MINOR_KBPS: u32 = 1000;
+
+    pub(crate) fn new() -> Self {
+        Self { sent: None, pending_rate: None, last_rate_sent: None }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.sent = None;
+        self.pending_rate = None;
+        self.last_rate_sent = None;
+    }
+
+    pub(crate) fn has_sent(&self) -> bool {
+        self.sent.is_some()
+    }
+
+    pub(crate) fn needs_structural(&self, cfg: WireStreamConfig) -> bool {
+        self.sent.is_none_or(|s| {
+            s.config_epoch != cfg.config_epoch
+                || s.codec != cfg.codec
+                || s.width != cfg.width
+                || s.height != cfg.height
+        })
+    }
+
+    pub(crate) fn emit_structural(&mut self, cfg: WireStreamConfig, now: Instant) -> ConfigEmitAction {
+        if self.needs_structural(cfg) {
+            self.sent = Some(cfg);
+            self.pending_rate = None;
+            self.last_rate_sent = Some(now);
+            ConfigEmitAction::Full(cfg)
+        } else {
+            ConfigEmitAction::None
+        }
+    }
+
+    pub(crate) fn note_rate(&mut self, fps: u32, bitrate_kbps: u32, now: Instant) {
+        if let Some(s) = self.sent {
+            if s.fps == fps && s.bitrate_kbps == bitrate_kbps {
+                self.pending_rate = None;
+                return;
+            }
+        }
+        match self.pending_rate {
+            Some((prev_fps, _prev_kbps, since)) => {
+                // Reset settling timer if FPS changed so rapid 60 <-> 120 blips collapse cleanly.
+                let next_since = if prev_fps != fps { now } else { since };
+                self.pending_rate = Some((fps, bitrate_kbps, next_since));
+            }
+            None => {
+                self.pending_rate = Some((fps, bitrate_kbps, now));
+            }
+        }
+    }
+
+    pub(crate) fn poll_rate(&mut self, now: Instant) -> ConfigEmitAction {
+        let (Some(mut s), Some((fps, kbps, since))) = (self.sent, self.pending_rate) else {
+            return ConfigEmitAction::None;
+        };
+        if s.fps == fps && s.bitrate_kbps == kbps {
+            self.pending_rate = None;
+            return ConfigEmitAction::None;
+        }
+        let fps_changed = s.fps != fps;
+        let kbps_diff = s.bitrate_kbps.abs_diff(kbps);
+        let bitrate_significant =
+            kbps_diff * 100 >= s.bitrate_kbps.max(1) * Self::BITRATE_MINOR_PCT
+                || kbps_diff >= Self::BITRATE_MINOR_KBPS;
+        if !fps_changed && !bitrate_significant {
+            self.pending_rate = None;
+            return ConfigEmitAction::None;
+        }
+        if now.saturating_duration_since(since) < Self::RATE_SETTLE {
+            return ConfigEmitAction::None;
+        }
+        if self.last_rate_sent.is_some_and(|t| now.saturating_duration_since(t) < Self::RATE_MIN_GAP) {
+            return ConfigEmitAction::None;
+        }
+        s.fps = fps;
+        s.bitrate_kbps = kbps;
+        self.sent = Some(s);
+        self.pending_rate = None;
+        self.last_rate_sent = Some(now);
+        ConfigEmitAction::RateOnly(s)
+    }
+}
+
+/// True when an encoder error message reflects a transient DXGI/D3D11 desktop-switch,
+/// Winlogon/UAC transition, or device reset rather than a broken hardware codec.
+fn is_transient_device_reset_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("access_lost")
+        || lower.contains("access lost")
+        || lower.contains("0x887a0026")
+        || lower.contains("device_removed")
+        || lower.contains("device removed")
+        || lower.contains("0x887a0005")
+        || lower.contains("device_reset")
+        || lower.contains("device reset")
+        || lower.contains("0x887a0007")
+        || lower.contains("device_hung")
+        || lower.contains("0x887a0006")
+        || lower.contains("session_disconnected")
+        || lower.contains("0x887a0028")
 }
 
 struct VideoPrefs {
@@ -909,7 +1137,7 @@ struct VideoPrefs {
 }
 
 /// A hardware encoder was declared broken: retry it once without D3D, else
-/// switch to OpenH264 for the rest of the process.
+/// put it on bounded cooldown (`ENCODER_BLOCK_TTL`) and try the next encoder.
 fn hw_gave_up(kind: EncoderKind, uses_d3d: bool, hevc_ok: bool, reason: &str) {
     warn!("video: hardware encoder {} failed ({reason})", kind.name());
     match on_hw_failure(kind, uses_d3d, hevc_ok) {
@@ -917,10 +1145,10 @@ fn hw_gave_up(kind: EncoderKind, uses_d3d: bool, hevc_ok: bool, reason: &str) {
             info!("video: {} will be retried in system-memory mode (no D3D11 manager) after the other encoder's D3D path", kind.name())
         }
         HwFailAction::NextEncoder => {
-            info!("video: {} blocked; trying the next hardware encoder", kind.name())
+            info!("video: {} on transient cooldown; trying the next hardware encoder", kind.name())
         }
         HwFailAction::UseSoftware => {
-            warn!("video: falling back to OpenH264 (software H.264) for the rest of the session")
+            warn!("video: all hardware encoders on cooldown; temporarily falling back to OpenH264")
         }
     }
 }
@@ -1144,15 +1372,29 @@ fn video_thread(
     ev: Sender<VideoEvent>,
 ) {
     boost_thread_priority("video");
+    const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(3);
+    const DESKTOP_SWITCH_GRACE: Duration = Duration::from_millis(2500);
+    const SLEEP_WAKE_JUMP: Duration = Duration::from_secs(2);
+
     let mut cap = Capturer::new(Some(out_name), out_rect);
     cap.set_prefer_virtual(prefs.prefer_virtual);
+    let mut timer_guard: Option<HighResTimerGuard> = None;
+    let mut idle_since: Option<Instant> = None;
     let mut ready_since: Option<Instant> = None;
+    let mut desktop_switch_at: Option<Instant> = None;
+    let mut last_loop_tick: Option<Instant> = None;
     let mut sup = HwSupervisor::new();
     let mut first_input: Option<Instant> = None;
-    let mut force_sw = false;
+    let mut accepted_inputs: u64 = 0;
+    let mut transient_reset_count: u32 = 0;
+    let mut hw_retry_count: u32 = 0;
+    let mut last_hw_retry: Option<Instant> = None;
+    let mut hw_output_since: Option<Instant> = None;
     let mut enc: Option<Box<dyn VideoEncoder>> = None;
     let mut enc_from_gpu = false;
     let mut enc_device_id: Option<u64> = None;
+    let mut configured_target: Option<(u32, u32)> = None;
+    let mut config_epoch: u64 = 0;
     let mut active: Option<ActiveEnc> = None;
     let mut seen_gen = u32::MAX;
     let mut fail_streak: u32 = 0;
@@ -1174,8 +1416,7 @@ fn video_thread(
     let mut logged_pipe_depth = 0usize;
     // `frame_id` only advances when an output is forwarded, so it cannot tell whether a frame was submitted.
     let mut submitted_first = false;
-    // An encoded frame was dropped (video -> session channel full): every later delta references it, so
-    // deltas are discarded (never sent) until the forced key frame arrives. Value = when the wait started.
+    // An encoded frame was dropped or encoder/size changed: discard delta frames until a real IDR arrives.
     let mut await_key: Option<Instant> = None;
     // Fallback self-healing for encoders without intra refresh: force an IDR this often (None = off).
     let mut periodic_idr: Option<Duration> = None;
@@ -1188,25 +1429,42 @@ fn video_thread(
             if force {
                 sh.idr.store(true, Ordering::Relaxed);
             }
+            let in_switch_grace = sh.locked.load(Ordering::Relaxed)
+                || desktop_switch_at.is_some_and(|t| t.elapsed() < DESKTOP_SWITCH_GRACE);
             if k != EncoderKind::OpenH264 {
-                // Hardware MFT silent for >1 s after its first input: give up on it.
-                let fi = first_input.unwrap_or_else(Instant::now);
-                if let Some(reason) = sup.on_empty(fi.elapsed()) {
-                    hw_gave_up(k, d3d, sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
-                    force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
-                    sh.idr.store(true, Ordering::Relaxed);
-                    empty_since = None;
-                    enc = None;
-                    active = None;
+                // Never condemn AMF/MF on a static desktop (0 accepted inputs) or during a transient
+                // desktop switch / Winlogon transition.
+                if !in_switch_grace && accepted_inputs > 0 {
+                    if let Some(fi) = first_input {
+                        let el = fi.elapsed();
+                        let enough_evidence = (accepted_inputs >= 3 && el > crate::encode::HW_FIRST_OUTPUT)
+                            || el > Duration::from_secs(3);
+                        if enough_evidence {
+                            if let Some(reason) = sup.on_empty(el) {
+                                let hevc_ok = sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264;
+                                hw_gave_up(k, d3d, hevc_ok, reason);
+                                sh.idr.store(true, Ordering::Relaxed);
+                                empty_since = None;
+                                first_input = None;
+                                accepted_inputs = 0;
+                                enc = None;
+                                active = None;
+                                configured_target = None;
+                            }
+                        }
+                    }
                 }
-            } else {
+            } else if accepted_inputs > 0 {
                 // A software encoder that accepts input but never produces output for 2 s is broken.
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > Duration::from_secs(2) {
                     warn!("video: encoder {} produced no output for 2 s; rebuilding", k.name());
                     empty_since = None;
+                    first_input = None;
+                    accepted_inputs = 0;
                     enc = None;
                     active = None;
+                    configured_target = None;
                 }
             }
         }};
@@ -1215,23 +1473,47 @@ fn video_thread(
     macro_rules! on_encoder_error {
         ($err:expr, $k:expr, $d3d:expr) => {{
             let (err, k, d3d) = ($err, $k, $d3d);
-            warn!("video: encode error: {err}");
-            fail_streak += 1;
-            if k != EncoderKind::OpenH264 {
-                // Error before any output, or repeated errors: stop using this hardware path now.
-                let first = sup.on_error();
-                let reason = first.or(if fail_streak >= 3 { Some("3 consecutive errors") } else { None });
-                if let Some(reason) = reason {
-                    hw_gave_up(k, d3d, sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264, reason);
-                    force_sw = hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
-                    fail_streak = 0;
+            let err_str = err.to_string();
+            let in_switch_grace = sh.locked.load(Ordering::Relaxed)
+                || desktop_switch_at.is_some_and(|t| t.elapsed() < DESKTOP_SWITCH_GRACE)
+                || is_transient_device_reset_error(&err_str);
+            if k != EncoderKind::OpenH264 && in_switch_grace && transient_reset_count < 3 {
+                transient_reset_count += 1;
+                warn!(
+                    "video: transient desktop-switch/DXGI reset on {} ({err_str}); preserving HW codec without blocking ({transient_reset_count}/3)",
+                    k.name()
+                );
+                clear_transient_blocks();
+                cap.set_nv12_target(None);
+                cap.reopen();
+                last_frame = None;
+                dirty = false;
+                ready_since = Some(Instant::now());
+                desktop_switch_at = Some(Instant::now());
+                sup = HwSupervisor::new();
+                fail_streak = 0;
+            } else {
+                warn!("video: encode error: {err_str}");
+                fail_streak += 1;
+                if k != EncoderKind::OpenH264 {
+                    // Error before any output, or repeated errors: put this HW path on bounded cooldown.
+                    let first = sup.on_error();
+                    let reason = first.or(if fail_streak >= 3 { Some("3 consecutive errors") } else { None });
+                    if let Some(reason) = reason {
+                        let hevc_ok = sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264;
+                        hw_gave_up(k, d3d, hevc_ok, reason);
+                        fail_streak = 0;
+                    }
                 }
             }
             sh.idr.store(true, Ordering::Relaxed);
-            // A wedged encoder: rebuild it on the next frame.
+            // Rebuild cleanly on the next frame.
             empty_since = None;
+            first_input = None;
+            accepted_inputs = 0;
             enc = None;
             active = None;
+            configured_target = None;
             stash.clear();
             std::thread::sleep(Duration::from_millis(50));
         }};
@@ -1243,28 +1525,113 @@ fn video_thread(
                 cap.set_preferred_name(name);
             }
         }
-        if !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+        let ready = sh.ready.load(Ordering::Relaxed);
+        let paused = sh.paused.load(Ordering::Relaxed);
+        if !ready || paused {
             ready_since = None;
-            std::thread::sleep(Duration::from_millis(5));
+            last_loop_tick = None;
+            if !ready {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= IDLE_RELEASE_DELAY
+                    && (enc.is_some() || last_frame.is_some() || timer_guard.is_some())
+                {
+                    drop(enc.take());
+                    drop(timer_guard.take());
+                    cap.set_nv12_target(None);
+                    cap.reopen();
+                    last_frame = None;
+                    dirty = false;
+                    stash.clear();
+                    active = None;
+                    configured_target = None;
+                    enc_from_gpu = false;
+                    enc_device_id = None;
+                    submitted_first = false;
+                    await_key = None;
+                    first_input = None;
+                    accepted_inputs = 0;
+                    sup = HwSupervisor::new();
+                    fail_streak = 0;
+                    empty_since = None;
+                    transient_reset_count = 0;
+                    hw_retry_count = 0;
+                    last_hw_retry = None;
+                    hw_output_since = None;
+                    clear_transient_blocks();
+                    sh.codec_flag.store(0, Ordering::SeqCst);
+                    debug!("video: suspended capture + encoder after idle (~0% CPU/GPU)");
+                }
+                let wait = if enc.is_none() && last_frame.is_none() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(250)
+                };
+                sh.wait_wake(wait);
+            } else {
+                idle_since = None;
+                sh.wait_wake(Duration::from_millis(250));
+            }
             continue;
         }
+        idle_since = None;
+        if timer_guard.is_none() {
+            timer_guard = Some(HighResTimerGuard::new());
+        }
+
+        // Sleep/wake or system-freeze jump watchdog: recover cleanly without poisoning AMF HEVC.
+        let now_tick = Instant::now();
+        if let Some(prev) = last_loop_tick {
+            let jump = now_tick.saturating_duration_since(prev);
+            if jump >= SLEEP_WAKE_JUMP {
+                info!(
+                    "video: sleep/wake or stall jump detected ({:.1} s); resetting capture + encoder without penalizing HW codec",
+                    jump.as_secs_f64()
+                );
+                clear_transient_blocks();
+                drop(enc.take());
+                active = None;
+                configured_target = None;
+                stash.clear();
+                cap.set_nv12_target(None);
+                cap.reopen();
+                last_frame = None;
+                dirty = false;
+                submitted_first = false;
+                await_key = Some(now_tick);
+                ready_since = Some(now_tick);
+                desktop_switch_at = Some(now_tick);
+                sup = HwSupervisor::new();
+                first_input = None;
+                accepted_inputs = 0;
+                fail_streak = 0;
+                empty_since = None;
+                transient_reset_count = 0;
+                sh.idr.store(true, Ordering::Relaxed);
+                last_loop_tick = Some(now_tick);
+                continue;
+            }
+        }
+        last_loop_tick = Some(now_tick);
+
         let rs = *ready_since.get_or_insert_with(Instant::now);
         if crate::bench::take_rebuild() {
             // Benchmark A/B override (or its removal) changed: rebuild capture + encoder from scratch.
             info!("bench: rebuilding capture + encoder (A/B override changed)");
             drop(enc.take());
             active = None;
+            configured_target = None;
             cap.set_nv12_target(None);
             cap.reopen();
             last_frame = None;
             dirty = false;
+            submitted_first = false;
+            await_key = Some(Instant::now());
             sh.idr.store(true, Ordering::Relaxed);
             continue;
         }
         // Compute target cadence and minimum floor FPS before acquire so wait timeout stays aligned.
-        let sw_mode = force_sw
-            || prefs.encoder == EncoderPref::Sw
-            || hw_exhausted(sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264);
+        let hevc_ok = sh.client_hevc.load(Ordering::Relaxed) && prefs.codec != CodecPref::H264;
+        let sw_mode = prefs.encoder == EncoderPref::Sw || hw_exhausted(hevc_ok);
         let mut fps = sh.fps.load(Ordering::Relaxed).max(1);
         let client_max_fps = sh.client_max_fps.load(Ordering::Relaxed);
         if client_max_fps > 0 {
@@ -1306,8 +1673,8 @@ fn video_thread(
             }
         }
         if let Some(t) = await_key {
-            // The IDR that ends the wait can itself be lost / skipped: ask again until a key frame goes out.
-            if t.elapsed() >= Duration::from_millis(400) {
+            // The IDR that ends the wait can itself be lost / skipped: re-request promptly until a real IDR goes out.
+            if t.elapsed() >= Duration::from_millis(150) {
                 await_key = Some(Instant::now());
                 sh.idr.store(true, Ordering::Relaxed);
             }
@@ -1321,12 +1688,42 @@ fn video_thread(
         }
         if let Some(e) = enc.as_mut() {
             if !stash.is_empty() {
+                // Verify actual encoder output size BEFORE forwarding any access unit so an internal
+                // step-down (e.g. OpenH264 -> 1278x800) ALWAYS emits a matching VideoConfig + IDR first.
+                if let Some(a) = active.as_mut() {
+                    if let Some((ew, eh)) = e.encoded_size() {
+                        if ew > 0 && eh > 0 && (ew != a.width || eh != a.height) {
+                            warn!(
+                                "video: encoder actual output size changed {}x{} -> {ew}x{eh}; emitting matching VideoConfig + IDR",
+                                a.width, a.height
+                            );
+                            a.width = ew;
+                            a.height = eh;
+                            config_epoch = config_epoch.wrapping_add(1).max(1);
+                            a.config_epoch = config_epoch;
+                            await_key = Some(Instant::now());
+                            if !stash.iter().any(|u| u.key) {
+                                sh.idr.store(true, Ordering::Relaxed);
+                            }
+                            let _ = ev.send(VideoEvent::Active(*a));
+                        }
+                    }
+                }
                 let codec_flag = e.codec();
+                let enc_kind = e.kind();
+                let cur_a = active;
                 let mut new_rc = None;
                 for u in stash.drain(..) {
                     sup.on_output();
                     fail_streak = 0;
                     empty_since = None;
+                    transient_reset_count = 0;
+                    if enc_kind != EncoderKind::OpenH264 {
+                        let since = *hw_output_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(5) {
+                            hw_retry_count = 0;
+                        }
+                    }
                     let recv_at = Instant::now();
                     let dt = u.done.saturating_duration_since(u.submitted);
                     let pickup_ms = recv_at.saturating_duration_since(u.done).as_secs_f64() * 1000.0;
@@ -1338,10 +1735,10 @@ fn video_thread(
                     if u.key {
                         last_key_out = Instant::now();
                         if await_key.take().is_some() {
-                            info!("video: key frame produced after a dropped frame; resuming delta frames");
+                            info!("video: key frame produced; resuming delta frames");
                         }
                     } else if await_key.is_some() {
-                        // Would reference the dropped frame: the client could only show corrupted blocks.
+                        // Would reference a dropped frame or old VideoConfig: discard until a real IDR arrives.
                         crate::health::on_delta_discarded();
                         continue;
                     }
@@ -1351,11 +1748,20 @@ fn video_thread(
                             bitstream_dump = None;
                         }
                     }
+                    let (out_epoch, out_w, out_h, out_fps, out_bps) = cur_a.map_or(
+                        (config_epoch.max(1), 0, 0, fps, 0),
+                        |a| (a.config_epoch, a.width, a.height, a.fps, a.bitrate_bps),
+                    );
                     let out = VideoOut {
                         frame_id,
                         ts_us,
                         key: u.key,
                         codec_flag,
+                        config_epoch: out_epoch,
+                        width: out_w,
+                        height: out_h,
+                        fps: out_fps,
+                        bitrate_bps: out_bps,
                         data: u.data,
                         enq: Instant::now(),
                     };
@@ -1368,7 +1774,7 @@ fn video_thread(
                         crate::bench::on_queue_drop();
                         crate::health::on_enc_dropped();
                         // Dropped an encoded frame (delta OR key): the chain is broken for everything after it.
-                        // Force an IDR and discard the deltas that are already encoded / in flight meanwhile.
+                        // Force an IDR immediately and discard deltas until a real key frame arrives.
                         if await_key.is_none() {
                             warn!("video: encoded frame dropped (channel to the session loop full); forcing a key frame");
                         }
@@ -1424,9 +1830,20 @@ fn video_thread(
         };
         if cap.take_reset_flag() {
             // Desktop switched (Winlogon <-> Default / UAC) or DXGI reopened on a new ID3D11Device:
-            // drop any stale frame tied to the previous device and ask for a fresh IDR.
+            // drop any stale frame tied to the previous device, reset CPU-fallback grace timer and
+            // transient blocks so AMF HEVC is preserved across desktop switches, and request an IDR.
             last_frame = None;
             dirty = false;
+            ready_since = Some(Instant::now());
+            desktop_switch_at = Some(Instant::now());
+            clear_transient_blocks();
+            sup = HwSupervisor::new();
+            first_input = None;
+            accepted_inputs = 0;
+            fail_streak = 0;
+            empty_since = None;
+            transient_reset_count = 0;
+            hw_retry_count = 0;
             sh.idr.store(true, Ordering::Relaxed);
         }
         if let Some(f) = acquired {
@@ -1440,7 +1857,8 @@ fn video_thread(
                 *g = r;
             }
         }
-        if last_frame.is_none() && (locked || rs.elapsed() > Duration::from_millis(1500)) {
+        let rs_cur = ready_since.unwrap_or(rs);
+        if last_frame.is_none() && (locked || rs_cur.elapsed() > DESKTOP_SWITCH_GRACE) {
             // Nothing captured yet (locked at start, or capture failing): send black so the client does not time out.
             let (w, h) = ((r.width().max(2) as u32) & !1, (r.height().max(2) as u32) & !1);
             last_frame = Some(CapturedFrame::from_bgra(w, h, vec![0u8; (w * h * 4) as usize]));
@@ -1509,26 +1927,47 @@ fn video_thread(
         let gpu_upgraded = enc.is_some() && gpu_frame && !enc_from_gpu && !sw_mode && prefs.encoder != EncoderPref::Sw;
         let gpu_downgraded = enc.is_some() && enc_from_gpu && !gpu_frame;
         let device_changed = enc.is_some() && enc_from_gpu && gpu_frame && frame_device_id != enc_device_id;
+        let hw_recovery_due = enc.as_ref().is_some_and(|e| e.kind() == EncoderKind::OpenH264)
+            && gpu_frame
+            && prefs.encoder != EncoderPref::Sw
+            && !hw_exhausted(hevc_ok)
+            && hw_retry_count < 3
+            && last_hw_retry.is_none_or(|t| t.elapsed() >= ENCODER_BLOCK_TTL * (1u32 << hw_retry_count.min(2)));
         if gpu_upgraded {
             info!("video: DXGI GPU frame arrived; upgrading encoder from CPU init to GPU zero-copy");
         } else if device_changed {
             info!("video: DXGI D3D11 device changed (desktop switch / reset); rebuilding GPU encoder cleanly");
         } else if gpu_downgraded {
             info!("video: capture switched to CPU/GDI fallback; rebuilding encoder for CPU input");
+        } else if hw_recovery_due {
+            info!("video: HW encoder cooldown expired; retrying hardware encoder from OpenH264 fallback");
         }
-        let geometry_changed = codec_mismatch
+        // Structural changes require tearing down and recreating the encoder; FPS/bitrate-only
+        // changes are applied in-place via `encoder.update_rate(fps, bitrate_bps)` without rebuild.
+        let structural_changed = codec_mismatch
             || gpu_upgraded
             || gpu_downgraded
             || device_changed
-            || active.is_none_or(|a| (a.width, a.height, a.fps) != (tw, th, fps));
-        if enc.is_none() || geometry_changed || gen != seen_gen {
+            || hw_recovery_due
+            || configured_target != Some((tw, th));
+        let rate_changed = active.is_some_and(|a| a.fps != fps);
+        if enc.is_none() || structural_changed || rate_changed || gen != seen_gen {
             seen_gen = gen;
             let mut applied_live = false;
             if let (Some(e), Some(a)) = (enc.as_mut(), active.as_mut()) {
-                if !geometry_changed {
+                if !structural_changed {
                     let b = bitrate_for(e.kind().slider_codec());
-                    if b == a.bitrate_bps {
+                    if a.fps == fps && b == a.bitrate_bps {
                         applied_live = true;
+                    } else if a.fps != fps {
+                        if e.update_rate(fps, b) {
+                            a.fps = fps;
+                            a.bitrate_bps = b;
+                            applied_live = true;
+                            rc_adapt = RcFpsAdapter::new(fps, Instant::now());
+                            info!("encoder: rate -> {} fps, {} kbps (live, no rebuild)", fps, b / 1000);
+                            let _ = ev.send(VideoEvent::RateUpdate { fps, bitrate_bps: b });
+                        }
                     } else if matches!(e.set_bitrate(b), Ok(true)) {
                         a.bitrate_bps = b;
                         applied_live = true;
@@ -1538,6 +1977,13 @@ fn video_thread(
                 }
             }
             if !applied_live {
+                if gpu_upgraded || device_changed {
+                    clear_transient_blocks();
+                }
+                if hw_recovery_due {
+                    hw_retry_count = hw_retry_count.saturating_add(1);
+                    last_hw_retry = Some(Instant::now());
+                }
                 if let Some(sz) = frame.nv12_size() {
                     if sz != (tw, th) {
                         // The retained frame was converted to NV12 for the previous encode size: it
@@ -1546,6 +1992,7 @@ fn video_thread(
                         info!("video: encode size {}x{} -> {tw}x{th}: re-capturing a BGRA frame", sz.0, sz.1);
                         drop(enc.take());
                         active = None;
+                        configured_target = None;
                         cap.set_nv12_target(None);
                         cap.reopen();
                         last_frame = None;
@@ -1558,14 +2005,28 @@ fn video_thread(
                 let mut log = |m: &str| info!("{m}");
                 match create_encoder(eff_codec, if sw_mode { EncoderPref::Sw } else { prefs.encoder }, cfg, frame, &bitrate_for, &mut log) {
                     Ok(e) => {
+                        let (actual_w, actual_h) = e
+                            .encoded_size()
+                            .filter(|&(w, h)| w > 0 && h > 0)
+                            .unwrap_or((tw, th));
+                        config_epoch = config_epoch.wrapping_add(1).max(1);
                         let a = ActiveEnc {
                             kind: e.kind(),
-                            width: tw,
-                            height: th,
+                            width: actual_w,
+                            height: actual_h,
                             fps,
                             bitrate_bps: bitrate_for(e.kind().slider_codec()),
+                            config_epoch,
                         };
-                        info!("encoder active: {} {}x{}@{} {} kbps", a.kind.name(), tw, th, fps, a.bitrate_bps / 1000);
+                        info!(
+                            "encoder active: {} {}x{}@{} {} kbps (epoch={})",
+                            a.kind.name(),
+                            actual_w,
+                            actual_h,
+                            fps,
+                            a.bitrate_bps / 1000,
+                            config_epoch
+                        );
                         // Self-healing: gradual intra refresh when the encoder runs one, else a periodic IDR
                         // (only at a bitrate that can afford it), else nothing but RequestIdr / gap detection.
                         let (mech, period) = match e.intra_refresh_cycle() {
@@ -1579,15 +2040,19 @@ fn video_thread(
                         info!("resilience: self-healing mechanism = {}", mech.describe());
                         periodic_idr = period;
                         last_key_out = Instant::now();
-                        await_key = None;
+                        submitted_first = false;
+                        await_key = Some(Instant::now());
                         sh.codec_flag.store(e.codec() as u32, Ordering::SeqCst);
                         enc_from_gpu = gpu_frame;
                         enc_device_id = frame_device_id;
+                        configured_target = Some((tw, th));
                         active = Some(a);
                         enc = Some(e);
                         empty_since = None;
                         sup = HwSupervisor::new();
                         first_input = None;
+                        accepted_inputs = 0;
+                        hw_output_since = None;
                         rc_adapt = RcFpsAdapter::new(fps, Instant::now());
                         sh.idr.store(true, Ordering::Relaxed);
                         let _ = ev.send(VideoEvent::Active(a));
@@ -1596,6 +2061,7 @@ fn video_thread(
                         // Only AMF can consume a capture-converted NV12 frame; anything else needs BGRA.
                         warn!("video: encoder cannot start from a pre-converted NV12 frame ({e}); re-capturing a BGRA frame");
                         active = None;
+                        configured_target = None;
                         cap.set_nv12_target(None);
                         cap.reopen();
                         last_frame = None;
@@ -1612,9 +2078,7 @@ fn video_thread(
         let Some(e) = enc.as_mut() else { continue };
 
         let force = sh.idr.swap(false, Ordering::Relaxed) || !submitted_first;
-        submitted_first = true;
         let t0 = Instant::now();
-        first_input.get_or_insert(t0);
         if crate::bench::active() {
             match frame_fresh_at.take() {
                 Some(at) => crate::bench::on_stage(crate::bench::Stage::LoopSched, t0.saturating_duration_since(at).as_secs_f64() * 1000.0),
@@ -1623,8 +2087,17 @@ fn video_thread(
         }
         let r = e.encode_units(frame, force);
         // An encoder that refused the frame (input full / stalled) did not encode it: keep it dirty so it is
-        // submitted again at the next slot instead of being lost when the screen stops changing.
-        dirty = e.take_skipped();
+        // submitted again at the next slot, and never lose a `force_idr` request on a skipped input.
+        let skipped = e.take_skipped();
+        dirty = skipped;
+        if skipped && force {
+            sh.idr.store(true, Ordering::Relaxed);
+        }
+        if r.is_ok() && !skipped {
+            submitted_first = true;
+            first_input.get_or_insert(t0);
+            accepted_inputs = accepted_inputs.saturating_add(1);
+        }
         // Pace from the start of the frame so the encode time is not added as an idle penalty.
         last_encode = t0;
         let (k, d3d) = (e.kind(), e.uses_d3d());
@@ -1652,6 +2125,7 @@ fn video_thread(
 
 fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, tx: SyncSender<AudioOut>) {
     crate::winperf::mmcss_audio_this_thread();
+    const AUDIO_IDLE_DROP: Duration = Duration::from_secs(3);
     let mut enc = match OpusFrameEncoder::new(128_000) {
         Ok(e) => e,
         Err(e) => return warn!("audio: opus init failed: {e}"),
@@ -1660,6 +2134,11 @@ fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, t
     let mut backoff = Duration::from_secs(1);
     let mut warn_gate = WarnGate::new();
     while !sh.stop.load(Ordering::Relaxed) {
+        // Suspend audio loopback completely while 0 clients are active (~0% CPU).
+        if !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+            sh.wait_wake(Duration::from_millis(500));
+            continue;
+        }
         let mut cap = match LoopbackCapture::new(audio_device.as_deref()) {
             Ok(c) => {
                 if let Some(n) = warn_gate.recovered() {
@@ -1675,12 +2154,13 @@ fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, t
                 }
                 let deadline = Instant::now() + backoff;
                 while Instant::now() < deadline && !sh.stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
+                    sh.wait_wake(Duration::from_millis(100));
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
             }
         };
+        let mut idle_since: Option<Instant> = None;
         while !sh.stop.load(Ordering::Relaxed) {
             pcm.clear();
             if let Err(e) = cap.wait_and_poll(&mut pcm, &sh.stop) {
@@ -1690,8 +2170,14 @@ fn audio_thread(audio_device: Option<String>, start: Instant, sh: Arc<Shared>, t
                 }
                 break;
             }
-            // Drained above; drop it while no client is ready or the client paused (backgrounded).
-            if pcm.is_empty() || !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+            if !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+                if idle_since.get_or_insert_with(Instant::now).elapsed() >= AUDIO_IDLE_DROP {
+                    break; // release WASAPI loopback until a client connects/resumes
+                }
+                continue;
+            }
+            idle_since = None;
+            if pcm.is_empty() {
                 continue;
             }
             let vol = sh.audio_volume.load(Ordering::Relaxed);
@@ -1816,14 +2302,11 @@ fn cursor_thread(sh: Arc<Shared>, tx: Sender<CursorUpdate>) {
         if follower.poll() {
             tracker.reset(); // shapes / handles differ per desktop
         }
-        if !sh.ready.load(Ordering::Relaxed) {
-            tracker.reset(); // the next client gets shape + position again
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        if sh.paused.load(Ordering::Relaxed) {
-            // Video is paused (client in background): nothing to draw the cursor on.
-            std::thread::sleep(Duration::from_millis(50));
+        if !sh.ready.load(Ordering::Relaxed) || sh.paused.load(Ordering::Relaxed) {
+            if !sh.ready.load(Ordering::Relaxed) {
+                tracker.reset(); // the next client gets shape + position again
+            }
+            sh.wait_wake(Duration::from_millis(500));
             continue;
         }
         if sh.cursor_reset.swap(false, Ordering::Relaxed) {
@@ -1960,7 +2443,7 @@ pub fn scan_devices(last_name: &mut Option<String>) -> Vec<DeviceItem> {
 }
 
 fn list_devices(scan_all: bool, sh: &Shared, adb: &[String], last_name: &mut Option<String>) -> Vec<DeviceItem> {
-    let peer_name = sh.peer_name.lock().unwrap().clone();
+    let peer_name = sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let link_open = sh.usb_link_open.load(Ordering::Relaxed);
     let mut v = list_devices_with(scan_all, link_open, !link_open, adb, peer_name.as_deref(), last_name);
     let has_accessory = v.iter().any(|d| d.accessory);
@@ -2024,7 +2507,7 @@ fn devices_thread(scan_all: bool, sh: Arc<Shared>) {
 fn stdin_thread(tx: Sender<Command>, sh: Arc<Shared>) {
     use std::io::BufRead;
     let stop = |tx: &Sender<Command>| {
-        sh.stop.store(true, Ordering::SeqCst);
+        sh.set_stop();
         let _ = tx.send(Command::Stop);
         // Main may be blocked in a link open (up to ~30 s): do not hang the GUI.
         std::thread::sleep(Duration::from_secs(2));
@@ -2065,6 +2548,8 @@ struct Ctx {
     /// Persistent per-user 8-digit pairing token for USB: AOA serial and session OTP.
     usb_token: String,
     lan: Option<LanHandle>,
+    /// Live ADB reverse connection accepted while evicting a silent AOA slot in single-transport mode.
+    pending_adb: Option<UsbDatagramLink>,
     injector: Option<WinInjector>,
     vrx: Receiver<VideoOut>,
     arx: Receiver<AudioOut>,
@@ -2212,7 +2697,7 @@ impl Ctx {
                 sh.dev_refresh.store(true, Ordering::Relaxed);
             }
             Command::Stop => {
-                sh.stop.store(true, Ordering::SeqCst);
+                sh.set_stop();
                 return Action::Stop;
             }
         }
@@ -2232,25 +2717,33 @@ impl Ctx {
         (stop, otp)
     }
 
-    fn send_stream_config_only<I: DatagramIo>(&self, session: &mut HostSession<I>) {
-        let Some(a) = self.active else { return };
-        let _ = session.send_control(ControlMessage::StreamConfig {
-            codec: a.kind.codec_flag(),
-            width: a.width.min(u16::MAX as u32) as u16,
-            height: a.height.min(u16::MAX as u32) as u16,
-            fps: a.fps as u16,
-            bitrate_kbps: a.bitrate_bps / 1000,
-        });
-    }
-
-    fn send_stream_config<I: DatagramIo>(&self, session: &mut HostSession<I>) {
-        let Some(a) = self.active else { return };
-        let _ = session.send_control(ControlMessage::DisplayConfigChange {
-            w: a.width.min(u16::MAX as u32) as u16,
-            h: a.height.min(u16::MAX as u32) as u16,
-            fps: a.fps as u16,
-        });
-        self.send_stream_config_only(session);
+    fn send_wire_config<I: DatagramIo>(&self, session: &mut HostSession<I>, action: ConfigEmitAction) {
+        match action {
+            ConfigEmitAction::None => {}
+            ConfigEmitAction::Full(c) => {
+                let _ = session.send_control(ControlMessage::DisplayConfigChange {
+                    w: c.width.min(u16::MAX as u32) as u16,
+                    h: c.height.min(u16::MAX as u32) as u16,
+                    fps: c.fps.min(u16::MAX as u32) as u16,
+                });
+                let _ = session.send_control(ControlMessage::StreamConfig {
+                    codec: c.codec,
+                    width: c.width.min(u16::MAX as u32) as u16,
+                    height: c.height.min(u16::MAX as u32) as u16,
+                    fps: c.fps.min(u16::MAX as u32) as u16,
+                    bitrate_kbps: c.bitrate_kbps,
+                });
+            }
+            ConfigEmitAction::RateOnly(c) => {
+                let _ = session.send_control(ControlMessage::StreamConfig {
+                    codec: c.codec,
+                    width: c.width.min(u16::MAX as u32) as u16,
+                    height: c.height.min(u16::MAX as u32) as u16,
+                    fps: c.fps.min(u16::MAX as u32) as u16,
+                    bitrate_kbps: c.bitrate_kbps,
+                });
+            }
+        }
     }
 
     /// Sleep that keeps servicing GUI commands. Returns true on stop.
@@ -2267,6 +2760,9 @@ impl Ctx {
     }
 
     fn open_transport(&mut self) -> Result<(Transport, &'static str), String> {
+        if let Some(l) = self.pending_adb.take() {
+            return Ok((Transport::stream(l), "adb"));
+        }
         let sticky = self.usb_lost_at.is_some() && self.args.mode == Mode::Auto;
         let want_usb = match self.args.mode {
             Mode::Usb | Mode::Adb => true,
@@ -2297,7 +2793,8 @@ impl Ctx {
             host_id.copy_from_slice(&self.kp.public_bytes()[..16]);
             self.lan = Some(open_lan(self.args.bind, host_id, self.sh.clone())?);
         }
-        Ok((Transport::lan(self.lan.clone().unwrap()), "lan"))
+        let lan = self.lan.clone().ok_or_else(|| "LAN handle unavailable".to_string())?;
+        Ok((Transport::lan(lan), "lan"))
     }
 }
 
@@ -2353,8 +2850,8 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
         TransportKind::Lan(h) => {
             // Forget the previous client and any stale datagrams.
             h.established.store(false, Ordering::SeqCst);
-            *h.peer.lock().unwrap() = None;
-            while h.rx.lock().unwrap().try_recv().is_ok() {}
+            *h.peer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            while h.rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv().is_ok() {}
             (Some(h.peer.clone()), Some(h.established.clone()))
         }
         _ => (None, None),
@@ -2364,13 +2861,16 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
         HostSession::new(transport, ctx.kp.clone(), &session_otp, rv_session::USB_HOST_ID).map_err(|e| e.to_string())?;
     session.set_codec(rv_proto::codec_flags::CODEC_H264);
     session.set_reliable(reliable);
+    let mut fec = lanpace::FecCtl::new();
     if !reliable {
-        session.set_loss_floor(0.02); // Wi-Fi: parity from the first frame
+        session.set_loss_floor(fec.floor()); // Wi-Fi: parity from the first frame
     }
     ctx.sh.usb_link_open.store(link != "lan", Ordering::Relaxed);
     ctx.sh.reliable_link.store(reliable, Ordering::Relaxed);
     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
     let _guard = LinkGuard { sh: ctx.sh.clone(), lan_established: lan_established.clone() };
+    let session_opened_at = Instant::now();
+    let mut adb_fallback_armed = false;
     let mut last_dbg = Instant::now();
     let mut last_session_err = String::new();
     let mut session_err_gate = WarnGate::new();
@@ -2393,13 +2893,15 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     let mut last_log_flush = Instant::now();
     let mut last_activity = Instant::now();
     let mut pending_video: Option<VideoOut> = None;
-    // A send failed part-way: deltas would reference the frame the client never fully got; wait for a key frame.
-    let mut need_key = false;
+    // Always require a real IDR on initial join, resume, config change, RequestIdr, or send error.
+    let mut need_key = true;
+    let mut cfg_emitter = StreamConfigEmitter::new();
+    let mut latest_config_epoch: u64 = ctx.active.map_or(0, |a| a.config_epoch);
 
     loop {
         let (stop, otp_changed) = ctx.poll_commands();
         if stop {
-            ctx.sh.ready.store(false, Ordering::Relaxed);
+            ctx.sh.set_ready(false);
             return Ok(End::Stop);
         }
         if otp_changed && !established && link != "usb" {
@@ -2415,26 +2917,51 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
             info!("USB device appeared; switching from LAN to USB");
             return Ok(End::Reopen);
         }
+        // If AOA opened on a silent interface (0 bytes received for >= 2 s), arm ADB reverse in the
+        // background and promote an incoming ADB client immediately instead of holding a silent slot.
+        if !established
+            && link == "usb"
+            && io_stats.dg_in.load(Ordering::Relaxed) == 0
+            && session_opened_at.elapsed() >= Duration::from_secs(2)
+        {
+            if !adb_fallback_armed {
+                adb_fallback_armed = true;
+                std::thread::spawn(|| {
+                    let _ = adb::ensure_listener();
+                    if adb::device_present() {
+                        let _ = adb::arm_reverse();
+                    }
+                });
+            }
+            if let Ok(Some(adb_link)) = adb::accept_pending() {
+                info!("USB: AOA im lặng (0 B); chuyển ngay sang kết nối ADB reverse đang chờ");
+                ctx.pending_adb = Some(adb_link);
+                return Ok(End::Reopen);
+            }
+        }
 
         let mut got_rx = false;
         let max_rx_batch = if established { 64 } else { 1 };
+        let idle_wait = if connecting { Duration::from_millis(2) } else { Duration::from_millis(25) };
         for _ in 0..max_rx_batch {
             let rx_res = if established {
                 session.io_mut().try_recv()
             } else {
-                session.io_mut().recv(Duration::from_millis(2))
+                session.io_mut().recv(idle_wait)
             };
             match rx_res {
                 Ok(Some(dg)) => {
                     got_rx = true;
                     if let Some(p) = &lan_peer {
-                        if let Some(addr) = *p.lock().unwrap() {
+                        if let Some(addr) = *p.lock().unwrap_or_else(|e| e.into_inner()) {
                             last_rx_peer_key = rv_session::peer_key(&addr);
                         }
                     }
                     if !established && !connecting && dg.first() == Some(&rv_session::HS_MAGIC) {
                         connecting = true;
-                        let peer = lan_peer.as_ref().and_then(|p| p.lock().unwrap().map(|a| a.to_string()));
+                        let peer = lan_peer
+                            .as_ref()
+                            .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).map(|a| a.to_string()));
                         ctx.set_status(State::Connecting, link, peer, "Đang bắt tay bảo mật với thiết bị...");
                     }
                     if let Err(e) = session.handle_datagram_from(last_rx_peer_key, &dg, Instant::now()) {
@@ -2470,7 +2997,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         ctx.usb_lost_at = Some(Instant::now());
                         ctx.usb_backoff_until = Instant::now();
                     }
-                    ctx.sh.ready.store(false, Ordering::Relaxed);
+                    ctx.sh.set_ready(false);
                     return Ok(End::Reopen);
                 }
             }
@@ -2526,6 +3053,8 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     established = true;
                     connecting = false;
                     streaming = false;
+                    need_key = true;
+                    cfg_emitter.reset();
                     last_session_err.clear();
                     let _ = session_err_gate.recovered();
                     if let Some(est) = &lan_established {
@@ -2533,24 +3062,33 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     }
                     let peer = lan_peer
                         .as_ref()
-                        .and_then(|p| p.lock().unwrap().map(|a| a.to_string()))
+                        .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).map(|a| a.to_string()))
                         .unwrap_or_else(|| client_static[..6].iter().map(|b| format!("{b:02x}")).collect::<String>());
                     ctx.set_status(State::Connected, link, Some(peer), "Đã kết nối, đang chuẩn bị truyền hình ảnh");
-                    ctx.send_stream_config(&mut session);
+                    if let Some(a) = ctx.active {
+                        latest_config_epoch = latest_config_epoch.max(a.config_epoch);
+                        let act = cfg_emitter.emit_structural(WireStreamConfig::from_active(a), Instant::now());
+                        ctx.send_wire_config(&mut session, act);
+                        if let TransportKind::Lan(h) = &session.io_mut().kind {
+                            h.pace.set_stream_bitrate(a.bitrate_bps as u64);
+                        }
+                    }
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
-                    ctx.sh.ready.store(true, Ordering::Relaxed);
+                    ctx.sh.set_ready(true);
                 }
                 HostSessionEvent::Disconnected => {
                     info!("client disconnected; waiting for a new connection");
                     established = false;
                     streaming = false;
                     connecting = false;
+                    need_key = true;
+                    cfg_emitter.reset();
                     if let Some(est) = &lan_established {
                         est.store(false, Ordering::SeqCst);
                     }
-                    ctx.sh.ready.store(false, Ordering::Relaxed);
-                    ctx.sh.paused.store(false, Ordering::Relaxed);
+                    ctx.sh.set_ready(false);
+                    let _ = ctx.sh.set_paused(false);
                     // The client may vanish with fingers down (cable pulled, app killed): lift every
                     // contact so Windows does not keep a touch "held" (apps freeze / misbehave).
                     if let Some(inj) = ctx.injector.as_mut() {
@@ -2562,7 +3100,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     ctx.sh.client_max_h.store(0, Ordering::Relaxed);
                     ctx.sh.client_max_fps.store(0, Ordering::Relaxed);
                     ctx.set_status(State::Waiting, link, None, "Thiết bị đã ngắt kết nối, đang chờ kết nối lại...");
-                    *ctx.sh.peer_name.lock().unwrap() = None;
+                    *ctx.sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     if session_otp != ctx.otp_for(link) {
                         return Ok(End::Reopen);
@@ -2623,11 +3161,12 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 HostSessionEvent::Control(ControlMessage::RequestIdr) => {
                     crate::health::on_idr_request();
                     crate::health::on_idr_granted();
+                    need_key = true;
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                 }
                 HostSessionEvent::Control(ControlMessage::PauseVideo(p)) => {
-                    ctx.sh.paused.store(p, Ordering::Relaxed);
+                    let _ = ctx.sh.set_paused(p);
                     if p {
                         // App went to the background: its touch stream stops without UP events.
                         if let Some(inj) = ctx.injector.as_mut() {
@@ -2635,6 +3174,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         }
                     }
                     if !p {
+                        need_key = true;
                         ctx.sh.idr.store(true, Ordering::Relaxed);
                         ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                     }
@@ -2673,14 +3213,18 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 }
                 HostSessionEvent::Control(ControlMessage::DeviceInfo { name }) => {
                     info!("client DeviceInfo: {name:?}");
-                    *ctx.sh.peer_name.lock().unwrap() = Some(name.clone());
+                    *ctx.sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
                     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     let (st, msg) = (ctx.state, ctx.message.clone());
                     ctx.set_status(st, link, Some(name), &msg);
                 }
-                HostSessionEvent::Control(ControlMessage::FeedbackStats { rtt_us, decode_us, .. }) => {
+                HostSessionEvent::Control(ControlMessage::FeedbackStats { rtt_us, decode_us, loss_permille, .. }) => {
                     ctx.rtt_us = Some(rtt_us);
                     ctx.decode_us = (decode_us > 0).then_some(decode_us);
+                    if !reliable {
+                        fec.on_feedback(loss_permille);
+                        session.set_loss_floor(fec.floor());
+                    }
                 }
                 HostSessionEvent::Control(ControlMessage::LogChunk { name, seq, last, data }) => {
                     if let Some(done) = logs.push(&name, seq, last, &data, Instant::now()) {
@@ -2716,16 +3260,42 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
         loop {
             match ctx.evrx.try_recv() {
                 Ok(VideoEvent::Active(a)) => {
+                    latest_config_epoch = latest_config_epoch.max(a.config_epoch);
                     ctx.active = Some(a);
+                    if let TransportKind::Lan(h) = &session.io_mut().kind {
+                        h.pace.set_stream_bitrate(a.bitrate_bps as u64);
+                    }
                     if established {
-                        ctx.send_stream_config(&mut session);
+                        let wcfg = WireStreamConfig::from_active(a);
+                        if cfg_emitter.needs_structural(wcfg) {
+                            need_key = true;
+                            if !cfg_emitter.has_sent() {
+                                let act = cfg_emitter.emit_structural(wcfg, Instant::now());
+                                ctx.send_wire_config(&mut session, act);
+                            }
+                        }
+                    }
+                }
+                Ok(VideoEvent::RateUpdate { fps, bitrate_bps }) => {
+                    if let Some(a) = ctx.active.as_mut() {
+                        a.fps = fps;
+                        a.bitrate_bps = bitrate_bps;
+                    }
+                    if let TransportKind::Lan(h) = &session.io_mut().kind {
+                        h.pace.set_stream_bitrate(bitrate_bps as u64);
+                    }
+                    if established {
+                        cfg_emitter.note_rate(fps, bitrate_bps / 1000, Instant::now());
                     }
                 }
                 Ok(VideoEvent::Bitrate(bps)) => {
                     if let Some(a) = ctx.active.as_mut() {
                         a.bitrate_bps = bps;
+                        if let TransportKind::Lan(h) = &session.io_mut().kind {
+                            h.pace.set_stream_bitrate(bps as u64);
+                        }
                         if established {
-                            ctx.send_stream_config_only(&mut session);
+                            cfg_emitter.note_rate(a.fps, bps / 1000, Instant::now());
                         }
                     }
                 }
@@ -2749,6 +3319,9 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
             while ctx.curx.try_recv().is_ok() {}
             continue;
         }
+        let rate_act = cfg_emitter.poll_rate(Instant::now());
+        ctx.send_wire_config(&mut session, rate_act);
+
         if ctx.sh.log_request.swap(false, Ordering::SeqCst) {
             let _ = session.send_control(ControlMessage::RequestLog);
             info!("đã gửi yêu cầu lấy log từ thiết bị Android");
@@ -2763,7 +3336,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 ctx.rtt_us,
                 ctx.decode_us,
                 0,
-                if reliable { 0.0 } else { 0.02 },
+                if reliable { 0.0 } else { fec.floor() },
                 ctx.sh.lan_rate_pct.load(Ordering::Relaxed),
             ));
         }
@@ -2794,10 +3367,37 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     did_work = true;
                     let t_send = Instant::now();
                     let chan_ms = t_send.saturating_duration_since(v.enq).as_secs_f64() * 1000.0;
-                    if need_key && !v.key {
+                    // Drop frames from any superseded config epoch so stale frames never follow a new VideoConfig.
+                    if v.config_epoch < latest_config_epoch {
                         crate::health::on_delta_discarded();
                         crate::bench::on_frame_sent(false, chan_ms, 0.0);
-                    } else if let Err(e) = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key) {
+                        continue;
+                    }
+                    latest_config_epoch = latest_config_epoch.max(v.config_epoch);
+                    let wcfg = WireStreamConfig::from_video_out(&v);
+                    let needs_cfg = cfg_emitter.needs_structural(wcfg);
+                    if (needs_cfg || need_key) && !v.key {
+                        if needs_cfg {
+                            need_key = true;
+                            ctx.sh.idr.store(true, Ordering::Relaxed);
+                        }
+                        crate::health::on_delta_discarded();
+                        crate::bench::on_frame_sent(false, chan_ms, 0.0);
+                        continue;
+                    }
+                    if needs_cfg {
+                        let act = cfg_emitter.emit_structural(wcfg, Instant::now());
+                        ctx.send_wire_config(&mut session, act);
+                    }
+                    session.set_codec(v.codec_flag);
+                    if !reliable && v.key {
+                        session.set_loss_floor(fec.keyframe_floor());
+                    }
+                    let send_res = session.send_video_frame(v.frame_id, v.ts_us, &v.data, v.key);
+                    if !reliable && v.key {
+                        session.set_loss_floor(fec.floor());
+                    }
+                    if let Err(e) = send_res {
                         warn!("video send ({} B, key={}): {e}", v.data.len(), v.key);
                         crate::health::on_send_failed();
                         need_key = true;
@@ -2902,7 +3502,6 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         a.game_priority
     );
     crate::winperf::set_game_priority(a.game_priority);
-    let _timer = HighResTimerGuard::new();
     let dpi_line = crate::session_state::set_dpi_aware();
     if crate::session_state::running_as_system() {
         let desk = crate::session_state::follow_input_desktop().unwrap_or_else(|| "?".into());
@@ -2939,11 +3538,12 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         client_max_h: AtomicU32::new(0),
         client_max_fps: AtomicU32::new(0),
         usb_link_open: AtomicBool::new(false),
-            reliable_link: AtomicBool::new(true),
+        reliable_link: AtomicBool::new(true),
         peer_name: Mutex::new(None),
         dev_refresh: AtomicBool::new(false),
         locked: AtomicBool::new(false),
         usb_slot_free: AtomicBool::new(true),
+        usb_aoa_silent: AtomicBool::new(false),
         usb_kick: AtomicBool::new(false),
         usb_lost_ms: AtomicU64::new(0),
         usb_aoa_driver_broken: AtomicBool::new(false),
@@ -2954,6 +3554,8 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         lan_rate_pct: AtomicU32::new(100),
         cap_rect: Mutex::new(crate::Rect::default()),
         preferred_output: Mutex::new(None),
+        wake_lock: Mutex::new(()),
+        wake_cv: Condvar::new(),
     });
     let link0 = match a.mode {
         Mode::Usb => "usb",
@@ -3110,6 +3712,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         otp,
         usb_token: control::persistent_token(),
         lan: None,
+        pending_adb: None,
         injector,
         vrx,
         arx,
@@ -3155,6 +3758,9 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         match run_session(&mut ctx, transport, link)? {
             End::Stop => return Ok(()),
             End::Reopen => {
+                if ctx.pending_adb.is_some() {
+                    continue; // queued ADB fallback is already accepted; promote immediately
+                }
                 let ms = if ctx.usb_lost_at.is_some() { 100 } else { 300 };
                 if ctx.idle(Duration::from_millis(ms)) {
                     return Ok(());
@@ -3334,6 +3940,7 @@ mod tests {
             dev_refresh: AtomicBool::new(false),
             locked: AtomicBool::new(false),
             usb_slot_free: AtomicBool::new(true),
+            usb_aoa_silent: AtomicBool::new(false),
             usb_kick: AtomicBool::new(false),
             usb_lost_ms: AtomicU64::new(0),
             usb_aoa_driver_broken: AtomicBool::new(false),
@@ -3344,6 +3951,8 @@ mod tests {
             lan_rate_pct: AtomicU32::new(100),
             cap_rect: Mutex::new(crate::Rect::default()),
             preferred_output: Mutex::new(None),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
         });
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let bind_addr = probe.local_addr().unwrap();
@@ -3495,5 +4104,68 @@ mod tests {
         assert_eq!(acquire_wait_ms(120, 30, true, Duration::from_millis(5)), 0);
         assert_eq!(acquire_wait_ms(120, 30, false, Duration::from_millis(31)), 2);
         assert_eq!(acquire_wait_ms(120, 0, false, Duration::from_millis(31)), 8);
+    }
+
+    #[test]
+    fn stream_config_emitter_debounces_rate_blips_and_emits_resolution_change_immediately() {
+        let t0 = Instant::now();
+        let mut em = StreamConfigEmitter::new();
+        let initial = WireStreamConfig {
+            config_epoch: 1,
+            codec: rv_proto::codec_flags::CODEC_H265,
+            width: 2800,
+            height: 1752,
+            fps: 120,
+            bitrate_kbps: 45_000,
+        };
+        // Initial config emits immediately.
+        assert_eq!(em.emit_structural(initial, t0), ConfigEmitAction::Full(initial));
+        assert!(!em.needs_structural(initial));
+
+        // Rapid 120 -> 60 -> 120 FPS blip within 450 ms collapses to ZERO rate emissions.
+        em.note_rate(60, 30_000, t0 + Duration::from_millis(1600));
+        assert_eq!(em.poll_rate(t0 + Duration::from_millis(1800)), ConfigEmitAction::None);
+        em.note_rate(120, 45_000, t0 + Duration::from_millis(1850));
+        assert_eq!(em.poll_rate(t0 + Duration::from_millis(3000)), ConfigEmitAction::None);
+
+        // Minor bitrate jitter (<10% and <1000 kbps) is suppressed.
+        em.note_rate(120, 45_500, t0 + Duration::from_millis(3100));
+        assert_eq!(em.poll_rate(t0 + Duration::from_millis(5000)), ConfigEmitAction::None);
+
+        // Settled FPS change emits a RateOnly update (never Full/DisplayConfigChange) once settled + gap elapsed.
+        em.note_rate(60, 32_000, t0 + Duration::from_millis(5100));
+        assert_eq!(em.poll_rate(t0 + Duration::from_millis(5300)), ConfigEmitAction::None);
+        assert_eq!(
+            em.poll_rate(t0 + Duration::from_millis(5600)),
+            ConfigEmitAction::RateOnly(WireStreamConfig {
+                fps: 60,
+                bitrate_kbps: 32_000,
+                ..initial
+            })
+        );
+
+        // Hidden resolution step-down (e.g. OpenH264 1278x800) emits Full IMMEDIATELY with zero debounce!
+        let step_down = WireStreamConfig {
+            config_epoch: 2,
+            codec: rv_proto::codec_flags::CODEC_H264,
+            width: 1278,
+            height: 800,
+            fps: 60,
+            bitrate_kbps: 12_000,
+        };
+        assert!(em.needs_structural(step_down));
+        assert_eq!(
+            em.emit_structural(step_down, t0 + Duration::from_millis(5610)),
+            ConfigEmitAction::Full(step_down)
+        );
+    }
+
+    #[test]
+    fn transient_device_reset_error_classifier() {
+        assert!(is_transient_device_reset_error("DXGI_ERROR_ACCESS_LOST (0x887A0026)"));
+        assert!(is_transient_device_reset_error("CreateTexture2D failed: 0x887a0005 device_removed"));
+        assert!(is_transient_device_reset_error("D3D11 device reset after Winlogon switch"));
+        assert!(!is_transient_device_reset_error("AMF component init returned AMF_UNEXPECTED"));
+        assert!(!is_transient_device_reset_error("encoder output buffer empty"));
     }
 }

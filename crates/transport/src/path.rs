@@ -327,7 +327,7 @@ impl PathUpgrader {
             loop {
                 t.tick().await;
                 let targets: Vec<(u64, SocketAddr)> = {
-                    let g = st.lock().unwrap();
+                    let g = st.lock().unwrap_or_else(|e| e.into_inner());
                     g.nonces.iter().filter(|(_, c)| c.order() < g.current_order).map(|(nc, c)| (*nc, c.addr)).collect()
                 };
                 if targets.is_empty() {
@@ -344,7 +344,7 @@ impl PathUpgrader {
     /// Feed a received datagram. Returns the new path if it is an ack from a better one.
     pub fn on_packet(&self, data: &[u8]) -> Option<Connected> {
         let nonce = parse_ack(data)?;
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (_, c) = *g.nonces.iter().find(|(n, _)| *n == nonce)?;
         if c.order() >= g.current_order {
             return None;
@@ -356,7 +356,7 @@ impl PathUpgrader {
     }
 
     pub fn current(&self) -> Connected {
-        self.state.lock().unwrap().current
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).current
     }
 }
 

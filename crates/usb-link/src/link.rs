@@ -97,6 +97,7 @@ pub struct UsbDatagramLink {
     stop: Arc<AtomicBool>,
     broken: Arc<AtomicBool>,
     stats: Arc<LinkStats>,
+    tcp_shutdown: Option<std::net::TcpStream>,
     _reader: Option<JoinHandle<()>>,
     _writer: Option<JoinHandle<()>>,
 }
@@ -124,7 +125,7 @@ impl UsbDatagramLink {
         let stats = Arc::new(LinkStats::default());
         let st = stats.clone();
         let stop_r = stop.clone();
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("rv-usb-read".into())
             .spawn(move || {
                 let mut dec = RecordDecoder::new();
@@ -182,12 +183,17 @@ impl UsbDatagramLink {
                         },
                     }
                 }
-            })
-            .expect("spawn reader thread");
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                stats.set_err(format!("spawn reader thread: {e}"));
+                None
+            }
+        };
         let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE);
-        let broken = Arc::new(AtomicBool::new(false));
+        let broken = Arc::new(AtomicBool::new(handle.is_none()));
         let (st, br, stop_w) = (stats.clone(), broken.clone(), stop.clone());
-        let whandle = std::thread::Builder::new()
+        let whandle = match std::thread::Builder::new()
             .name("rv-usb-write".into())
             .spawn(move || {
                 let mut batch: Vec<u8> = Vec::with_capacity(WRITE_BATCH + crate::framing::MAX_RECORD + 8);
@@ -240,16 +246,23 @@ impl UsbDatagramLink {
                     st.dg_out.fetch_add(recs, Ordering::Relaxed);
                     st.raw_out_bytes.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 }
-            })
-            .expect("spawn writer thread");
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                stats.set_err(format!("spawn writer thread: {e}"));
+                broken.store(true, Ordering::Release);
+                None
+            }
+        };
         Self {
-            wtx: Some(wtx),
+            wtx: whandle.is_some().then_some(wtx),
             rx,
             stop,
             broken,
             stats,
-            _reader: Some(handle),
-            _writer: Some(whandle),
+            tcp_shutdown: None,
+            _reader: handle,
+            _writer: whandle,
         }
     }
 
@@ -261,10 +274,15 @@ impl UsbDatagramLink {
     /// TCP link (ADB reverse fallback or LAN-over-TCP).
     pub fn from_tcp(stream: std::net::TcpStream) -> Result<Self> {
         stream.set_nodelay(true)?;
-        // Short read timeout so `Drop` joins `rv-usb-read` promptly even if the peer stays open.
+        // Short read timeout so `Drop` joins `rv-usb-read` promptly even if the peer stays open;
+        // bounded write timeout so a wedged ADB tunnel never blocks `rv-usb-write` indefinitely.
         stream.set_read_timeout(Some(Duration::from_millis(150)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let r = stream.try_clone()?;
-        Ok(Self::from_stream(r, stream))
+        let shutdown = stream.try_clone().ok();
+        let mut link = Self::from_stream(r, stream);
+        link.tcp_shutdown = shutdown;
+        Ok(link)
     }
 
     /// USB link over an opened AOA accessory.
@@ -326,6 +344,10 @@ impl Drop for UsbDatagramLink {
         self.stop.store(true, Ordering::Release);
         // Dropping the sender wakes `wrx.recv()` so `rv-usb-write` exits promptly.
         drop(self.wtx.take());
+        // Wake any blocked TCP read/write immediately on teardown.
+        if let Some(s) = self.tcp_shutdown.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
         // Join both threads so `AoaDevice`'s `Release::drop()` has released the
         // WinUSB handle before any reconnect attempts `AoaDevice::connect()`.
         if let Some(h) = self._reader.take() {
@@ -521,5 +543,39 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "UsbDatagramLink::drop took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn tcp_read_timeout_preserves_live_stream_and_framing() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c = TcpStream::connect(addr).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let mut a = UsbDatagramLink::from_tcp(c).unwrap();
+        let b = UsbDatagramLink::from_tcp(s).unwrap();
+
+        a.send(b"before-idle");
+        assert_eq!(b.recv_timeout(Duration::from_secs(1)).unwrap().unwrap(), b"before-idle");
+
+        // Wait longer than the 150ms TCP read timeout so rv-usb-read cycles across multiple timeouts.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(b.try_recv().unwrap(), None);
+
+        a.send(b"after-idle");
+        assert_eq!(b.recv_timeout(Duration::from_secs(1)).unwrap().unwrap(), b"after-idle");
+        assert!(!b.is_broken());
+    }
+
+    #[test]
+    fn drop_tcp_link_returns_promptly_when_peer_is_silent() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let _peer = TcpStream::connect(addr).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let link = UsbDatagramLink::from_tcp(s).unwrap();
+
+        let t0 = std::time::Instant::now();
+        drop(link);
+        assert!(t0.elapsed() < Duration::from_millis(400));
     }
 }

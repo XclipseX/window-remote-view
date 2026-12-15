@@ -439,3 +439,35 @@ fn fuzz_mutated_valid_packets() {
         }
     }
 }
+
+#[test]
+fn decoder_bounds_reject_truncated_and_oversized_lengths() {
+    // ControlPacket claiming payload_len larger than remaining buffer.
+    let mut ctrl = Vec::new();
+    ControlPacket { ctrl_seq: 1, message: ControlMessage::RequestIdr }.encode(&mut ctrl).unwrap();
+    ctrl[4..6].copy_from_slice(&500u16.to_be_bytes());
+    assert!(matches!(ControlPacket::decode(&ctrl), Err(ProtoError::Truncated { .. })));
+
+    // InputPacket claiming payload_len larger than remaining buffer.
+    let mut inp = Vec::new();
+    InputPacket { input_seq: 1, flags: 0, event: InputEvent::SecureAttention }.encode(&mut inp).unwrap();
+    inp[4..6].copy_from_slice(&120u16.to_be_bytes());
+    assert!(matches!(InputPacket::decode(&inp), Err(ProtoError::Truncated { .. })));
+
+    // AudioPacket claiming payload_len > MAX_AUDIO_PAYLOAD or > remaining.
+    let mut aud = Vec::new();
+    AudioPacket { seq_num: 1, capture_ts_us: 2, duration_ms: 10, channels_rate: 0x21, payload: vec![1, 2, 3] }
+        .encode(&mut aud)
+        .unwrap();
+    aud[8..10].copy_from_slice(&((MAX_AUDIO_PAYLOAD + 1) as u16).to_be_bytes());
+    assert!(matches!(AudioPacket::decode(&aud), Err(ProtoError::TooLarge { .. })));
+    aud[8..10].copy_from_slice(&50u16.to_be_bytes());
+    assert!(matches!(AudioPacket::decode(&aud), Err(ProtoError::Truncated { .. })));
+
+    // VideoPacket claiming truncated payload.
+    let mut vid = Vec::new();
+    video(10).encode(&mut vid).unwrap();
+    vid.truncate(vid.len() - 1);
+    assert!(matches!(VideoPacket::decode(&vid), Err(ProtoError::Truncated { .. })));
+}
+

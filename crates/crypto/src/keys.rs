@@ -67,9 +67,10 @@ pub fn fingerprint_of(public: &[u8; 32]) -> String {
 fn x25519_public(private: &[u8; 32]) -> [u8; 32] {
     use snow::params::DHChoice;
     use snow::resolvers::{CryptoResolver, DefaultResolver};
-    let mut dh = DefaultResolver.resolve_dh(&DHChoice::Curve25519).expect("x25519 available");
-    dh.set(private);
     let mut out = [0u8; 32];
-    out.copy_from_slice(dh.pubkey());
+    if let Some(mut dh) = DefaultResolver.resolve_dh(&DHChoice::Curve25519) {
+        dh.set(private);
+        out.copy_from_slice(dh.pubkey());
+    }
     out
 }

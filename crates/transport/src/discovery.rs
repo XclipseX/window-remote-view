@@ -348,7 +348,7 @@ pub async fn run_listener(
     let mut buf = [0u8; 256];
     loop {
         let (n, from) = sock.recv_from(&mut buf).await?;
-        list.lock().unwrap().handle_packet(&buf[..n], from, Instant::now());
+        list.lock().unwrap_or_else(|e| e.into_inner()).handle_packet(&buf[..n], from, Instant::now());
     }
 }
 

@@ -275,14 +275,24 @@ fn open_link(exe: &PathBuf, args: &[String], allow_service: bool, stop: &AtomicB
         }
     }
     let mut child = spawn_child(exe, args)?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("child stdout missing"));
+    };
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("child stdin missing"));
+    };
     let job = crate::job::ChildJob::new();
     if let Some(ref j) = job {
         let _ = j.assign_child(&child);
     }
     let link = Link {
-        stdout: Box::new(child.stdout.take().expect("piped stdout")),
+        stdout: Box::new(stdout),
         stderr: child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
-        stdin: Box::new(child.stdin.take().expect("piped stdin")),
+        stdin: Box::new(stdin),
         end: LinkEnd::Child { child, _job: job },
     };
     Ok((link, "host: tiến trình con của app (không xử lý được màn hình khóa; cài dịch vụ để có)"))
@@ -525,6 +535,40 @@ fn supervise(
 
 pub fn new_channel() -> (Sender<UiMsg>, Receiver<UiMsg>) {
     channel()
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_flag_and_strip_flags_handle_version_skew() {
+        assert_eq!(
+            rejected_flag("service: argument not allowed: --idle-fps"),
+            Some("--idle-fps".into())
+        );
+        assert_eq!(
+            rejected_flag("error: unknown argument --audio-volume found"),
+            Some("--audio-volume".into())
+        );
+        assert_eq!(rejected_flag("argument not allowed: value_without_dash"), None);
+        assert_eq!(rejected_flag("unrelated error"), None);
+
+        let args: Vec<String> = vec![
+            "--both",
+            "--fps",
+            "120",
+            "--idle-fps",
+            "10",
+            "--audio-mute",
+            "--json-status",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let stripped = strip_flags(&args, &["--idle-fps".into(), "--audio-mute".into()]);
+        assert_eq!(stripped, vec!["--both", "--fps", "120", "--json-status"]);
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -488,6 +488,7 @@ pub const HEVC_PICTURE_TYPE_NONE: i64 = 0;
 pub const HEVC_PICTURE_TYPE_SKIP: i64 = 1;
 pub const HEVC_PICTURE_TYPE_IDR: i64 = 2;
 pub const HEVC_INSERT_HEADER: &str = "HevcInsertHeader";
+pub const HEVC_EXTRADATA: &str = "HevcExtraData";
 
 // ---- AVC / H.264 (`VideoEncoderVCE.h`) ----
 
@@ -552,6 +553,7 @@ pub const AVC_PICTURE_TYPE_SKIP: i64 = 1;
 pub const AVC_PICTURE_TYPE_IDR: i64 = 2;
 pub const AVC_INSERT_SPS: &str = "InsertSPS";
 pub const AVC_INSERT_PPS: &str = "InsertPPS";
+pub const AVC_EXTRADATA: &str = "ExtraData";
 
 // --------------------------------------------------------------------------
 // Opaque placeholder types for unused vtable signatures

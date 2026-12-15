@@ -235,11 +235,28 @@ pub fn devices_json(items: &[DeviceItem]) -> Value {
     })
 }
 
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    if getrandom::getrandom(&mut b).is_ok() {
+        return u64::from_le_bytes(b);
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FALLBACK_CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let c = FALLBACK_CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ c;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// Random 8-digit numeric pairing token for the USB link (AOA serial = session OTP).
 pub fn random_token() -> String {
-    let mut b = [0u8; 8];
-    getrandom::getrandom(&mut b).expect("rng");
-    format!("{:08}", u64::from_le_bytes(b) % 100_000_000)
+    format!("{:08}", random_u64() % 100_000_000)
 }
 
 fn user_data_dir() -> Option<std::path::PathBuf> {
@@ -366,9 +383,7 @@ fn round2(x: f64) -> f64 {
 
 /// Random 6-digit one-time password.
 pub fn random_otp() -> String {
-    let mut b = [0u8; 8];
-    getrandom::getrandom(&mut b).expect("rng");
-    format!("{:06}", u64::from_le_bytes(b) % 1_000_000)
+    format!("{:06}", random_u64() % 1_000_000)
 }
 
 #[cfg(test)]

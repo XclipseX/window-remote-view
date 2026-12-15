@@ -107,6 +107,7 @@ impl Shard {
             || self.block >= self.blocks
             || self.index >= self.k.saturating_add(self.m)
             || self.data.is_empty()
+            || self.data.len() > MAX_SHARD_PAYLOAD
             || !self.data.len().is_multiple_of(2)
         {
             return Err(FecError::Malformed);
@@ -126,49 +127,70 @@ pub fn encode_frame(frame_id: u32, frame: &[u8], loss: f32) -> Result<Vec<Shard>
     }
     // Equal shard size across the whole frame, rounded up to even.
     let size = (frame.len().div_ceil(est).max(2) + 1) & !1;
-    let mut data: Vec<Vec<u8>> = frame
-        .chunks(size)
-        .map(|c| {
-            let mut v = c.to_vec();
-            v.resize(size, 0);
-            v
-        })
-        .collect();
-    if data.is_empty() {
-        data.push(vec![0; size]);
-    }
-    let total = data.len();
+    let total = frame.len().div_ceil(size).max(1);
     let blocks = total.div_ceil(MAX_BLOCK_DATA_SHARDS);
     let per_block = total.div_ceil(blocks);
+
+    // Prepare padded final shard once before borrowing slices across blocks.
+    let mut tail_pad = [0u8; MAX_SHARD_PAYLOAD];
+    let tail_off = (total - 1) * size;
+    let tail_src = if tail_off < frame.len() { &frame[tail_off..] } else { &[] };
+    let tail_needs_pad = tail_src.len() < size;
+    if tail_needs_pad {
+        tail_pad[..tail_src.len()].copy_from_slice(tail_src);
+        tail_pad[tail_src.len()..size].fill(0);
+    }
+
     let mut per: Vec<Vec<Shard>> = Vec::with_capacity(blocks);
-    let mut it = data.into_iter();
+    let mut chunk_slices: Vec<&[u8]> = Vec::with_capacity(per_block);
+
     for b in 0..blocks {
-        let chunk: Vec<Vec<u8>> = it.by_ref().take(per_block).collect();
-        let k = chunk.len();
+        let start_shard = b * per_block;
+        let end_shard = ((b + 1) * per_block).min(total);
+        let k = end_shard - start_shard;
+        chunk_slices.clear();
+        for s_idx in start_shard..end_shard {
+            if s_idx == total - 1 && tail_needs_pad {
+                chunk_slices.push(&tail_pad[..size]);
+            } else {
+                let off = s_idx * size;
+                chunk_slices.push(&frame[off..off + size]);
+            }
+        }
         let m = parity_count(k, loss);
         let parity = if m > 0 {
-            reed_solomon_simd::encode(k, m, &chunk).map_err(|e| FecError::Codec(e.to_string()))?
+            reed_solomon_simd::encode(k, m, &chunk_slices).map_err(|e| FecError::Codec(e.to_string()))?
         } else {
             Vec::new()
         };
-        per.push(
-            chunk
-                .into_iter()
-                .chain(parity)
-                .enumerate()
-                .map(|(i, d)| Shard {
-                    frame_id,
-                    block: b as u8,
-                    blocks: blocks as u8,
-                    k: k as u16,
-                    m: m as u16,
-                    index: i as u16,
-                    frame_len: frame.len() as u32,
-                    data: d,
-                })
-                .collect(),
-        );
+        let mut block_shards = Vec::with_capacity(k + m);
+        for (i, slice) in chunk_slices.iter().enumerate() {
+            block_shards.push(Shard {
+                frame_id,
+                block: b as u8,
+                blocks: blocks as u8,
+                k: k as u16,
+                m: m as u16,
+                index: i as u16,
+                frame_len: frame.len() as u32,
+                data: slice.to_vec(),
+            });
+        }
+        for (i, d) in parity.into_iter().enumerate() {
+            block_shards.push(Shard {
+                frame_id,
+                block: b as u8,
+                blocks: blocks as u8,
+                k: k as u16,
+                m: m as u16,
+                index: (k + i) as u16,
+                frame_len: frame.len() as u32,
+                data: d,
+            });
+        }
+        per.push(block_shards);
     }
+
     let longest = per.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = Vec::with_capacity(per.iter().map(Vec::len).sum());
     let mut iters: Vec<_> = per.into_iter().map(Vec::into_iter).collect();
@@ -186,8 +208,16 @@ struct BlockState {
     k: u16,
     m: u16,
     shards: HashMap<u16, Vec<u8>>,
-    /// Recovered concatenated data shards of this block.
+    /// Recovered concatenated data shards of this block (for multi-block frames).
     done: Option<Vec<u8>>,
+}
+
+impl BlockState {
+    fn buffered_bytes(&self) -> usize {
+        let shard_bytes: usize = self.shards.values().map(Vec::len).sum();
+        let done_bytes = self.done.as_ref().map_or(0, Vec::len);
+        shard_bytes + done_bytes
+    }
 }
 
 struct Pending {
@@ -197,30 +227,113 @@ struct Pending {
     first_seen: Instant,
     states: HashMap<u8, BlockState>,
     blocks_done: usize,
+    buffered_bytes: usize,
+}
+
+#[derive(Default)]
+struct BufPool(Vec<Vec<u8>>);
+
+impl BufPool {
+    fn take(&mut self, cap: usize) -> Vec<u8> {
+        if let Some(idx) = self.0.iter().position(|b| b.capacity() >= cap) {
+            let mut b = self.0.swap_remove(idx);
+            b.clear();
+            return b;
+        }
+        if let Some(mut b) = self.0.pop() {
+            b.clear();
+            b.reserve(cap);
+            return b;
+        }
+        Vec::with_capacity(cap)
+    }
+
+    fn recycle(&mut self, mut buf: Vec<u8>) {
+        if self.0.len() < MAX_SPARE_BUFS && buf.capacity() <= MAX_SPARE_BUF_CAP {
+            buf.clear();
+            self.0.push(buf);
+        }
+    }
 }
 
 /// Collects shards and yields frames once every block has `k` of `k + m` shards.
 pub struct FrameReassembler {
     timeout: Duration,
     pending: HashMap<u32, Pending>,
+    pending_bytes: usize,
     done: VecDeque<u32>,
     evicted: u64,
+    pool: BufPool,
 }
 
 const DONE_MEMORY: usize = 512;
+/// Cap concurrent incomplete frames to bound reassembly memory against packet loss/floods.
+pub const MAX_PENDING_FRAMES: usize = 64;
+/// Cap total bytes buffered across incomplete frames (32 MiB covers multiple 1-8 MB frames).
+pub const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SPARE_BUFS: usize = 4;
+const MAX_SPARE_BUF_CAP: usize = 8 * 1024 * 1024;
 
 impl FrameReassembler {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout, pending: HashMap::new(), done: VecDeque::new(), evicted: 0 }
+        Self {
+            timeout,
+            pending: HashMap::new(),
+            pending_bytes: 0,
+            done: VecDeque::new(),
+            evicted: 0,
+            pool: BufPool::default(),
+        }
     }
 
-    /// Frames dropped by timeout so far.
+    /// Frames dropped by timeout or capacity eviction so far.
     pub fn evicted_frames(&self) -> u64 {
         self.evicted
     }
 
     pub fn pending_frames(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    /// Purge all incomplete frames without clearing `done` or `evicted`.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+    }
+
+    /// Purge both incomplete frames and the recently-completed `frame_id` set (e.g. on
+    /// `VideoConfig` epoch change or counter restart), preserving `evicted`.
+    pub fn reset_epoch(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.done.clear();
+    }
+
+    /// Return a frame buffer previously produced by `push` so its allocation can be reused.
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        self.pool.recycle(buf);
+    }
+
+    fn evict_oldest_pending(&mut self) -> bool {
+        let Some(oldest_id) = self
+            .pending
+            .iter()
+            .min_by_key(|(_, p)| p.first_seen)
+            .map(|(&id, _)| id)
+        else {
+            return false;
+        };
+        if let Some(p) = self.pending.remove(&oldest_id) {
+            self.pending_bytes = self.pending_bytes.saturating_sub(p.buffered_bytes);
+            self.evicted += 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// Push a shard (arrival time `now`). Returns the frame when it becomes complete.
@@ -230,6 +343,27 @@ impl FrameReassembler {
             return None;
         }
         let id = shard.frame_id;
+        if !self.pending.contains_key(&id) {
+            while self.pending.len() >= MAX_PENDING_FRAMES {
+                if !self.evict_oldest_pending() {
+                    break;
+                }
+            }
+        }
+        let incoming_len = shard.data.len();
+        while self.pending_bytes.saturating_add(incoming_len) > MAX_PENDING_BYTES {
+            // Do not evict the very frame we are about to insert into if it is the only one.
+            if self.pending.len() <= 1 && self.pending.contains_key(&id) {
+                break;
+            }
+            if !self.evict_oldest_pending() {
+                break;
+            }
+        }
+        if self.pending_bytes.saturating_add(incoming_len) > MAX_PENDING_BYTES && !self.pending.contains_key(&id) {
+            return None;
+        }
+
         let p = self.pending.entry(id).or_insert_with(|| Pending {
             blocks: shard.blocks,
             frame_len: shard.frame_len,
@@ -237,6 +371,7 @@ impl FrameReassembler {
             first_seen: now,
             states: HashMap::new(),
             blocks_done: 0,
+            buffered_bytes: 0,
         });
         if p.blocks != shard.blocks || p.frame_len != shard.frame_len || p.shard_len != shard.data.len() {
             return None; // inconsistent with first shard; ignore
@@ -247,63 +382,140 @@ impl FrameReassembler {
             shards: HashMap::new(),
             done: None,
         });
-        if st.k != shard.k || st.m != shard.m || st.done.is_some() {
+        if st.k != shard.k || st.m != shard.m || st.done.is_some() || st.shards.contains_key(&shard.index) {
             return None;
         }
+        let added = shard.data.len();
         st.shards.insert(shard.index, shard.data);
-        if st.shards.len() >= st.k as usize {
-            st.done = Self::recover_block(st);
-            if st.done.is_some() {
-                st.shards = HashMap::new();
-                p.blocks_done += 1;
-            }
+        p.buffered_bytes += added;
+        self.pending_bytes += added;
+
+        if st.shards.len() < st.k as usize {
+            return None;
         }
+
+        // Fast path: 1-block frame (95%+ of P-frames at 120Hz) writes directly into a pooled
+        // output buffer without allocating an intermediate `st.done` Vec and copying twice.
+        if p.blocks == 1 {
+            let cap = (st.k as usize) * p.shard_len;
+            let mut out = self.pool.take(cap);
+            if Self::recover_block_into(st, &mut out) {
+                if let Some(removed) = self.pending.remove(&id) {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(removed.buffered_bytes);
+                    out.truncate(removed.frame_len as usize);
+                }
+                self.record_done(id);
+                return Some(out);
+            }
+            self.pool.recycle(out);
+            return None;
+        }
+
+        let block_cap = (st.k as usize) * p.shard_len;
+        let mut block_buf = self.pool.take(block_cap);
+        let before_block_bytes = st.buffered_bytes();
+        if Self::recover_block_into(st, &mut block_buf) {
+            st.shards = HashMap::new();
+            st.done = Some(block_buf);
+            let after_block_bytes = st.buffered_bytes();
+            if after_block_bytes >= before_block_bytes {
+                let delta = after_block_bytes - before_block_bytes;
+                p.buffered_bytes += delta;
+                self.pending_bytes += delta;
+            } else {
+                let delta = before_block_bytes - after_block_bytes;
+                p.buffered_bytes = p.buffered_bytes.saturating_sub(delta);
+                self.pending_bytes = self.pending_bytes.saturating_sub(delta);
+            }
+            p.blocks_done += 1;
+        } else {
+            self.pool.recycle(block_buf);
+            return None;
+        }
+
         if p.blocks_done < p.blocks as usize {
             return None;
         }
-        let p = self.pending.remove(&id)?;
-        let mut out = Vec::new();
+
+        let mut p = self.pending.remove(&id)?;
+        self.pending_bytes = self.pending_bytes.saturating_sub(p.buffered_bytes);
+        let total_cap: usize = (0..p.blocks)
+            .filter_map(|b| p.states.get(&b).and_then(|s| s.done.as_ref()).map(Vec::len))
+            .sum();
+        let mut out = self.pool.take(total_cap);
         for b in 0..p.blocks {
-            out.extend_from_slice(p.states.get(&b)?.done.as_ref()?);
+            let Some(mut block_data) = p.states.get_mut(&b).and_then(|s| s.done.take()) else {
+                self.pool.recycle(out);
+                return None;
+            };
+            out.extend_from_slice(&block_data);
+            block_data.clear();
+            self.pool.recycle(block_data);
         }
         out.truncate(p.frame_len as usize);
+        self.record_done(id);
+        Some(out)
+    }
+
+    fn record_done(&mut self, id: u32) {
         self.done.push_back(id);
         if self.done.len() > DONE_MEMORY {
             self.done.pop_front();
         }
-        Some(out)
     }
 
-    fn recover_block(st: &BlockState) -> Option<Vec<u8>> {
+    fn recover_block_into(st: &BlockState, out: &mut Vec<u8>) -> bool {
+        out.clear();
         let k = st.k as usize;
-        let mut out = Vec::new();
         if (0..st.k).all(|i| st.shards.contains_key(&i)) {
             for i in 0..st.k {
-                out.extend_from_slice(&st.shards[&i]);
+                if let Some(d) = st.shards.get(&i) {
+                    out.extend_from_slice(d);
+                } else {
+                    out.clear();
+                    return false;
+                }
             }
-        } else {
-            let originals = st.shards.iter().filter(|(i, _)| **i < st.k).map(|(i, d)| (*i as usize, d.as_slice()));
-            let recovery = st
-                .shards
-                .iter()
-                .filter(|(i, _)| **i >= st.k)
-                .map(|(i, d)| ((*i - st.k) as usize, d.as_slice()));
-            let restored = reed_solomon_simd::decode(k, st.m as usize, originals, recovery).ok()?;
-            for i in 0..k {
-                match st.shards.get(&(i as u16)) {
-                    Some(d) => out.extend_from_slice(d),
-                    None => out.extend_from_slice(restored.get(&i)?),
+            return true;
+        }
+        let originals = st.shards.iter().filter(|(i, _)| **i < st.k).map(|(i, d)| (*i as usize, d.as_slice()));
+        let recovery = st
+            .shards
+            .iter()
+            .filter(|(i, _)| **i >= st.k)
+            .map(|(i, d)| ((*i - st.k) as usize, d.as_slice()));
+        let Ok(restored) = reed_solomon_simd::decode(k, st.m as usize, originals, recovery) else {
+            return false;
+        };
+        for i in 0..k {
+            match st.shards.get(&(i as u16)) {
+                Some(d) => out.extend_from_slice(d),
+                None => {
+                    if let Some(r) = restored.get(&i) {
+                        out.extend_from_slice(r);
+                    } else {
+                        out.clear();
+                        return false;
+                    }
                 }
             }
         }
-        Some(out)
+        true
     }
 
     /// Drop incomplete frames older than the timeout. Returns how many were evicted.
     pub fn evict_expired(&mut self, now: Instant) -> usize {
         let timeout = self.timeout;
         let before = self.pending.len();
-        self.pending.retain(|_, p| now.saturating_duration_since(p.first_seen) < timeout);
+        let mut freed = 0usize;
+        self.pending.retain(|_, p| {
+            let keep = now.saturating_duration_since(p.first_seen) < timeout;
+            if !keep {
+                freed += p.buffered_bytes;
+            }
+            keep
+        });
+        self.pending_bytes = self.pending_bytes.saturating_sub(freed);
         let n = before - self.pending.len();
         self.evicted += n as u64;
         n
@@ -371,6 +583,7 @@ mod tests {
         assert_eq!(r.evict_expired(t0 + Duration::from_millis(10)), 0);
         assert_eq!(r.evict_expired(t0 + Duration::from_millis(60)), 1);
         assert_eq!(r.pending_frames(), 0);
+        assert_eq!(r.pending_bytes(), 0);
         assert_eq!(r.evicted_frames(), 1);
     }
 
@@ -384,6 +597,7 @@ mod tests {
         for s in shards.iter().chain(shards.iter()) {
             if let Some(out) = r.push(s.clone(), now) {
                 assert_eq!(out, f);
+                r.recycle_buffer(out);
                 got += 1;
             }
         }
@@ -412,6 +626,78 @@ mod tests {
         }
         assert!(dropped > 100);
         assert_eq!(out.unwrap(), f);
+        assert_eq!(r.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn multiblock_large_keyframe_heavy_reorder_and_block_losses() {
+        // Simulate a ~512 KB 2800x1752 IDR keyframe (~8 blocks), lose up to `m` shards per block,
+        // and reverse/shuffle shard delivery across the entire frame.
+        let f = frame(512 * 1024 + 17);
+        let mut shards = encode_frame(99, &f, 0.08).unwrap();
+        assert!(shards[0].blocks >= 7);
+        // Drop the first `m` data shards of EVERY block so every block exercises Reed-Solomon decode.
+        let mut kept: Vec<Shard> = shards
+            .drain(..)
+            .filter(|s| s.index >= s.m)
+            .collect();
+        kept.reverse();
+        let mut r = FrameReassembler::new(Duration::from_secs(1));
+        let now = Instant::now();
+        let mut out = None;
+        for s in kept {
+            out = r.push(s, now).or(out);
+        }
+        assert_eq!(out.unwrap(), f);
+        assert_eq!(r.pending_frames(), 0);
+        assert_eq!(r.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn wrap_around_and_epoch_reset_and_bounded_memory() {
+        let mut r = FrameReassembler::new(Duration::from_secs(1));
+        let now = Instant::now();
+        // Wrap around u32::MAX -> 0..2 cleanly.
+        for id in [u32::MAX - 1, u32::MAX, 0, 1] {
+            let f = frame(4096);
+            let mut out = None;
+            for s in encode_frame(id, &f, 0.0).unwrap() {
+                out = r.push(s, now).or(out);
+            }
+            assert_eq!(out.unwrap(), f);
+        }
+        // Without reset_epoch(), frame_id=0 is in `done`; reset_epoch() allows restarting from 0.
+        let f0 = frame(3000);
+        r.reset_epoch();
+        let mut out = None;
+        for s in encode_frame(0, &f0, 0.0).unwrap() {
+            out = r.push(s, now).or(out);
+        }
+        assert_eq!(out.unwrap(), f0);
+
+        // Flood more than MAX_PENDING_FRAMES incomplete frames: pending count stays bounded.
+        for id in 100..(100 + MAX_PENDING_FRAMES as u32 + 25) {
+            let shards = encode_frame(id, &frame(4000), 0.0).unwrap();
+            assert!(shards.len() >= 2);
+            assert!(r.push(shards[0].clone(), now).is_none());
+        }
+        assert!(r.pending_frames() <= MAX_PENDING_FRAMES);
+        assert!(r.pending_bytes() <= MAX_PENDING_BYTES);
+        assert!(r.evicted_frames() >= 25);
+
+        // Oversized shard payload (> MAX_SHARD_PAYLOAD) must be rejected.
+        let bad = Shard {
+            frame_id: 9999,
+            block: 0,
+            blocks: 1,
+            k: 1,
+            m: 0,
+            index: 0,
+            frame_len: 2000,
+            data: vec![0u8; MAX_SHARD_PAYLOAD + 2],
+        };
+        assert_eq!(bad.validate(), Err(FecError::Malformed));
+        assert!(r.push(bad, now).is_none());
     }
 
     #[test]
@@ -434,3 +720,4 @@ mod tests {
         assert_eq!(Shard::from_bytes(&[0; 5]), Err(FecError::Malformed));
     }
 }
+

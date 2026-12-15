@@ -100,16 +100,16 @@ impl State {
     }
 
     pub fn registered_hosts(&self) -> usize {
-        self.inner.lock().unwrap().hosts.len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hosts.len()
     }
 
     pub fn sessions(&self) -> usize {
-        self.inner.lock().unwrap().sessions.len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sessions.len()
     }
 
     /// Remove expired registrations and idle relay sessions.
     pub fn sweep(&self, now: Instant) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = self.cfg.register_ttl;
         g.hosts.retain(|_, (_, t)| now.saturating_duration_since(*t) < ttl);
         let idle = self.cfg.session_idle;
@@ -120,7 +120,7 @@ impl State {
     /// via `udp`.
     pub async fn deliver(&self, out: Outbox, udp: &UdpSocket) {
         for (to, bytes) in out {
-            let tx = self.tcp_peers.lock().unwrap().get(&to).cloned();
+            let tx = self.tcp_peers.lock().unwrap_or_else(|e| e.into_inner()).get(&to).cloned();
             match tx {
                 Some(tx) => {
                     let _ = tx.try_send(bytes); // slow TCP peer: drop rather than block others
@@ -138,7 +138,7 @@ impl State {
             return vec![(from, ack.to_vec())];
         }
         let Ok(msg) = Msg::decode(data) else { return Vec::new() };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match msg {
             Msg::Register { host_id } => {
                 if !g.hosts.contains_key(&host_id) && g.hosts.len() >= self.cfg.max_registrations {
@@ -171,12 +171,11 @@ impl State {
                 if s.a != from && s.b != Some(from) {
                     return vec![err(from, ErrorCode::Full)]; // third party
                 }
-                let paired = s.b.is_some();
-                let ack = |to| (to, Msg::RelayJoinAck { token, paired }.encode());
+                let ack = |to| (to, Msg::RelayJoinAck { token, paired: s.b.is_some() }.encode());
                 let mut out = vec![ack(from)];
-                if paired {
+                if let Some(b) = s.b {
                     // Tell the first joiner too so both sides learn the session is live.
-                    let other = if s.a == from { s.b.unwrap() } else { s.a };
+                    let other = if s.a == from { b } else { s.a };
                     out.push(ack(other));
                 }
                 out
@@ -259,11 +258,16 @@ pub async fn serve_tcp(listener: TcpListener, state: Arc<State>, udp: Arc<UdpSoc
         tokio::spawn(async move {
             let (mut rd, mut wr) = stream.into_split();
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1024);
-            state.tcp_peers.lock().unwrap().insert(peer, tx);
+            state.tcp_peers.lock().unwrap_or_else(|e| e.into_inner()).insert(peer, tx);
             let writer = tokio::spawn(async move {
+                let mut f = Vec::with_capacity(2048);
                 while let Some(d) = rx.recv().await {
-                    let mut f = Vec::with_capacity(2 + d.len());
-                    f.extend_from_slice(&(d.len() as u16).to_be_bytes());
+                    let Ok(len) = u16::try_from(d.len()) else {
+                        continue;
+                    };
+                    f.clear();
+                    f.reserve(2 + d.len());
+                    f.extend_from_slice(&len.to_be_bytes());
                     f.extend_from_slice(&d);
                     if wr.write_all(&f).await.is_err() {
                         break;
@@ -287,7 +291,7 @@ pub async fn serve_tcp(listener: TcpListener, state: Arc<State>, udp: Arc<UdpSoc
                 let out = state.handle(peer, &buf, Instant::now());
                 state.deliver(out, &udp).await;
             }
-            state.tcp_peers.lock().unwrap().remove(&peer);
+            state.tcp_peers.lock().unwrap_or_else(|e| e.into_inner()).remove(&peer);
             writer.abort();
         });
     }

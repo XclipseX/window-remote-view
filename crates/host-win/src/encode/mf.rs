@@ -29,9 +29,12 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, SIZE};
 
-use super::{bgra_to_nv12, has_sps, scale_bgra_nearest, EncoderConfig, EncoderKind, VideoEncoder};
+use super::{
+    annexb_is_key, bgra_to_nv12, ensure_inband_csd, extradata_to_annexb, learn_csd_from_annexb,
+    scale_bgra_nearest, EncoderConfig, EncoderKind, VideoEncoder,
+};
 use crate::capture::CapturedFrame;
 use crate::{HostError, Result};
 
@@ -174,7 +177,36 @@ impl D3dPath {
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
             vctx.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            for filter in [
+                D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS,
+                D3D11_VIDEO_PROCESSOR_FILTER_CONTRAST,
+                D3D11_VIDEO_PROCESSOR_FILTER_HUE,
+                D3D11_VIDEO_PROCESSOR_FILTER_SATURATION,
+                D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+                D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+                D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING,
+                D3D11_VIDEO_PROCESSOR_FILTER_STEREO_ADJUSTMENT,
+            ] {
+                vctx.VideoProcessorSetStreamFilter(&vp, 0, filter, false, 0);
+            }
+            vctx.VideoProcessorSetStreamStereoFormat(
+                &vp,
+                0,
+                false,
+                D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_MONO,
+                false,
+                false,
+                D3D11_VIDEO_PROCESSOR_STEREO_FLIP_NONE,
+                0,
+            );
+            vctx.VideoProcessorSetStreamRotation(&vp, 0, false, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY);
+            vctx.VideoProcessorSetStreamAlpha(&vp, 0, false, 1.0);
+            vctx.VideoProcessorSetOutputAlphaFillMode(&vp, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
+            vctx.VideoProcessorSetOutputConstriction(&vp, false, SIZE::default());
+            let src_r = RECT { left: 0, top: 0, right: in_size.0 as i32, bottom: in_size.1 as i32 };
             let r = RECT { left: 0, top: 0, right: out_size.0 as i32, bottom: out_size.1 as i32 };
+            vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src_r));
             vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&r));
             vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&r));
             vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -241,22 +273,25 @@ impl D3dPath {
     fn convert(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         unsafe {
             let raw = src.as_raw();
-            let need_view = !matches!(&self.in_view, Some((p, _)) if *p == raw);
-            if need_view {
-                let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
-                    },
-                };
-                let mut view = None;
-                self.vdev
-                    .CreateVideoProcessorInputView(src, &self.venum, &vd, Some(&mut view))
-                    .map_err(|e| err("CreateVideoProcessorInputView", e))?;
-                self.in_view = Some((raw, view.ok_or_else(|| HostError::Encoder("input view null".into()))?));
-            }
-            let (_, in_view) = self.in_view.as_ref().unwrap();
+            let in_view = match &self.in_view {
+                Some((p, view)) if *p == raw => view.clone(),
+                _ => {
+                    let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                        },
+                    };
+                    let mut view = None;
+                    self.vdev
+                        .CreateVideoProcessorInputView(src, &self.venum, &vd, Some(&mut view))
+                        .map_err(|e| err("CreateVideoProcessorInputView", e))?;
+                    let view = view.ok_or_else(|| HostError::Encoder("input view null".into()))?;
+                    self.in_view = Some((raw, view.clone()));
+                    view
+                }
+            };
             let (tex, out_view) = &self.pool[self.next];
             self.next = (self.next + 1) % POOL;
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -266,7 +301,7 @@ impl D3dPath {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: ManuallyDrop::new(Some(in_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(in_view)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: ManuallyDrop::new(None),
@@ -301,6 +336,7 @@ pub struct MfEncoder {
     need_input: u32,
     pending: VecDeque<Vec<u8>>,
     frame_no: u64,
+    want_idr: bool,
     out_provides: bool,
     out_size: u32,
     seq_header: Vec<u8>,
@@ -512,6 +548,7 @@ impl MfEncoder {
                 need_input: 0,
                 pending: VecDeque::new(),
                 frame_no: 0,
+                want_idr: false,
                 out_provides,
                 out_size: info.cbSize.max(1 << 20),
                 seq_header: Vec::new(),
@@ -526,12 +563,17 @@ impl MfEncoder {
     }
 
     fn refresh_seq_header(&mut self) {
+        let hevc = self.kind == EncoderKind::MfHevcHw;
         unsafe {
             if let Ok(t) = self.transform.GetOutputCurrentType(0) {
                 if let Ok(n) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
                     let mut v = vec![0u8; n as usize];
                     if t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None).is_ok() {
-                        self.seq_header = v;
+                        if let Some(norm) = extradata_to_annexb(hevc, &v) {
+                            self.seq_header = norm;
+                        } else if !v.is_empty() {
+                            self.seq_header = v;
+                        }
                     }
                 }
             }
@@ -550,7 +592,10 @@ impl MfEncoder {
     /// Waits up to `deadline` for one MFT event (blocking on the pump thread's
     /// channel). Returns its type.
     fn next_event(&self, deadline: Instant) -> Result<Option<u32>> {
-        let rx = self.events.as_ref().expect("async only");
+        let rx = self
+            .events
+            .as_ref()
+            .ok_or_else(|| HostError::Encoder("MFT event receiver missing".into()))?;
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok((t, st)) => {
@@ -614,18 +659,21 @@ impl MfEncoder {
                 Err(e) => return Err(err("ProcessOutput", e)),
             }
             let Some(sample) = sample else { return Ok(()) };
-            let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             let mb = sample.ConvertToContiguousBuffer().map_err(|e| err("ConvertToContiguousBuffer", e))?;
             let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
             mb.Lock(&mut p, None, Some(&mut len)).map_err(|e| err("Lock", e))?;
-            let mut data = Vec::with_capacity(len as usize + self.seq_header.len());
+            let mut data = Vec::with_capacity(len as usize + self.seq_header.len().max(128));
             data.extend_from_slice(std::slice::from_raw_parts(p, len as usize));
             let _ = mb.Unlock();
             let hevc = self.kind == EncoderKind::MfHevcHw;
-            if key && !self.seq_header.is_empty() && !has_sps(&data, hevc) {
-                let mut with = self.seq_header.clone();
-                with.extend_from_slice(&data);
-                data = with;
+            if self.seq_header.is_empty() {
+                self.refresh_seq_header();
+            }
+            let is_idr = annexb_is_key(hevc, &data).unwrap_or(false);
+            if is_idr {
+                ensure_inband_csd(hevc, &mut data, &mut self.seq_header);
+            } else {
+                learn_csd_from_annexb(hevc, &data, &mut self.seq_header);
             }
             if !data.is_empty() {
                 self.pending.push_back(data);
@@ -708,15 +756,16 @@ impl MfEncoder {
 impl VideoEncoder for MfEncoder {
     fn encode(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Vec<u8>> {
         let _ = &self.device;
+        let want_idr = force_idr || self.want_idr || self.frame_no == 0;
         // Anything already produced (late output from a previous call).
         if let Some(p) = self.pending.pop_front() {
-            if !force_idr {
+            if !want_idr {
                 return Ok(p);
             }
             self.pending.clear();
         }
         let sample = self.make_sample(frame)?;
-        if force_idr {
+        if want_idr {
             self.set_u32(&CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
         unsafe {
@@ -754,13 +803,15 @@ impl VideoEncoder for MfEncoder {
                             }
                         }
                         Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                            // Still busy: drop this frame instead of failing the encoder.
+                            // Still busy: drop this frame instead of failing the encoder, keeping force_idr armed.
                             self.need_input = 0;
+                            self.want_idr = want_idr;
                             return Ok(self.pending.pop_front().unwrap_or_default());
                         }
                         Err(e) => return Err(err("ProcessInput", e)),
                     }
                 }
+                self.want_idr = false;
                 self.need_input = self.need_input.saturating_sub(1);
                 self.frame_no += 1;
                 // Low-latency encoders answer within a frame or two.
@@ -773,6 +824,7 @@ impl VideoEncoder for MfEncoder {
                 }
             } else {
                 self.transform.ProcessInput(0, &sample, 0).map_err(|e| err("ProcessInput", e))?;
+                self.want_idr = false;
                 self.frame_no += 1;
                 self.pull_output()?;
             }
@@ -798,6 +850,17 @@ impl VideoEncoder for MfEncoder {
             self.cfg.bitrate_bps = bps;
         }
         Ok(ok)
+    }
+
+    fn encoded_size(&self) -> Option<(u32, u32)> {
+        Some((self.cfg.width, self.cfg.height))
+    }
+
+    fn update_rate(&mut self, fps: u32, bitrate_bps: u32) -> bool {
+        if fps != self.cfg.fps {
+            return false;
+        }
+        matches!(self.set_bitrate(bitrate_bps), Ok(true))
     }
 }
 

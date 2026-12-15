@@ -170,18 +170,22 @@ abstract class FramedStreamLink(override val name: String) : DatagramLink {
 
     private fun writeLoop(output: OutputStream) {
         var reason: String? = null
+        var writeBuf = ByteArray(4096)
         try {
             while (!closed.get()) {
                 val data = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                val buf = ByteArray(4 + data.size)
-                buf[0] = (data.size ushr 24).toByte()
-                buf[1] = (data.size ushr 16).toByte()
-                buf[2] = (data.size ushr 8).toByte()
-                buf[3] = data.size.toByte()
-                System.arraycopy(data, 0, buf, 4, data.size)
-                output.write(buf) // một lần ghi/record để gói không bị tách trên bulk endpoint
+                val totalLen = 4 + data.size
+                if (writeBuf.size < totalLen) {
+                    writeBuf = ByteArray(maxOf(writeBuf.size * 2, totalLen))
+                }
+                writeBuf[0] = (data.size ushr 24).toByte()
+                writeBuf[1] = (data.size ushr 16).toByte()
+                writeBuf[2] = (data.size ushr 8).toByte()
+                writeBuf[3] = data.size.toByte()
+                System.arraycopy(data, 0, writeBuf, 4, data.size)
+                output.write(writeBuf, 0, totalLen) // một lần ghi/record để gói không bị tách trên bulk endpoint
                 output.flush()
-                cBytesOut.addAndGet(buf.size.toLong())
+                cBytesOut.addAndGet(totalLen.toLong())
                 val n = cDgOut.incrementAndGet()
                 if (n <= 5) RvLog.i("[$name] đã ghi datagram #$n ${data.size}B")
             }
