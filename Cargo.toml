@@ -10,3 +10,23 @@ version = "0.1.0"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# Optimize heavy crypto/FEC/DSP dependencies in dev/test builds so Argon2id handshakes
+# and Reed-Solomon FEC don't burn ~35s per test run without slowing workspace recompiles.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.snow]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.dev.package.sonora]
+opt-level = 3

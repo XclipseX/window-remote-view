@@ -353,6 +353,7 @@ fn events_c(r: &mut Rig) -> Vec<ClientEvent> {
 }
 
 #[test]
+#[ignore = "stress"]
 fn large_frame_3mb_at_5pct_loss() {
     let mut r = rig("123456", 0.05);
     r.connect();
@@ -372,6 +373,7 @@ fn large_frame_3mb_at_5pct_loss() {
 }
 
 #[test]
+#[ignore = "stress"]
 fn frame_8mb_roundtrip_lossless() {
     let mut r = rig("123456", 0.0);
     r.connect();

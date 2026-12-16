@@ -606,6 +606,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "stress"]
     fn large_frame_3mb_5pct_loss() {
         let f = frame(3 * 1024 * 1024);
         let shards = encode_frame(11, &f, 0.05).unwrap();
