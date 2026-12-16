@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rv_crypto::{derive_psk, HandshakeKind, Initiator, Keypair, Psk};
-use rv_proto::{codec_flags, AudioPacket, ControlMessage, ControlPacket, InputEvent, Packet, VideoPacket};
+use rv_proto::{
+    codec_flags, AudioPacket, ControlMessage, ControlPacket, InputEvent, MicConfig, MicState,
+    MicTelemetry, Packet, VideoPacket,
+};
 use rv_transport::fec::{FrameReassembler, Shard};
 
 use crate::channel::Channel;
@@ -93,6 +96,8 @@ pub enum ClientEvent {
     Frame(Frame),
     Audio(AudioPacket),
     Control(ControlMessage),
+    MicConfig(MicConfig),
+    MicTelemetry(MicTelemetry),
     /// No authenticated packet for [`crate::IDLE_TIMEOUT`] (detected in `tick`),
     /// or `start()` was called again. Call `start()` to reconnect.
     Disconnected,
@@ -453,6 +458,14 @@ impl<I: DatagramIo> ClientSession<I> {
                 message: ControlMessage::Pong { ts_us },
                 ..
             }) => self.on_pong(ts_us, now),
+            Packet::Control(ControlPacket {
+                message: ControlMessage::MicConfig(cfg),
+                ..
+            }) => self.events.push_back(ClientEvent::MicConfig(cfg)),
+            Packet::Control(ControlPacket {
+                message: ControlMessage::MicTelemetry(telem),
+                ..
+            }) => self.events.push_back(ClientEvent::MicTelemetry(telem)),
             Packet::Control(c) => self.on_control(c.message, now),
             Packet::Audio(a) => self.events.push_back(ClientEvent::Audio(a)),
             _ => {}
@@ -688,6 +701,21 @@ impl<I: DatagramIo> ClientSession<I> {
         ch.send_input(event, &mut self.io)?;
         self.last_tx = Instant::now();
         Ok(())
+    }
+
+    /// Seal and send one uplink microphone audio frame (client -> host).
+    pub fn send_audio(&mut self, pkt: &AudioPacket) -> Result<()> {
+        let State::Established(ch) = &mut self.state else {
+            return Err(SessionError::NotEstablished);
+        };
+        ch.send_packet(&Packet::Audio(pkt.clone()), &mut self.io)?;
+        self.last_tx = Instant::now();
+        Ok(())
+    }
+
+    /// Send a virtual microphone state report (`MicState`) to the host.
+    pub fn send_mic_state(&mut self, state: &MicState) -> Result<()> {
+        self.send_control(ControlMessage::MicState(state.clone()))
     }
 
     pub fn send_control(&mut self, msg: ControlMessage) -> Result<()> {

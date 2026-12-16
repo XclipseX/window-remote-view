@@ -20,6 +20,7 @@ pub mod gpu_sync;
 pub mod health;
 pub mod input;
 pub mod logfile;
+pub mod mic;
 pub mod service_proto;
 pub mod session_state;
 pub mod sysinfo;

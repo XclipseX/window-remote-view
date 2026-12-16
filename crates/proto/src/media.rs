@@ -14,6 +14,17 @@ pub const MAX_BLOCK_SHARDS: u32 = 32768;
 pub const MAX_AUDIO_PAYLOAD: usize = 1200;
 pub const AUDIO_HEADER_LEN: usize = 10;
 
+/// `channels_rate` base value for 48 kHz stereo audio (downlink host -> client).
+pub const AUDIO_CHANNELS_RATE_STEREO_48K: u8 = 0x21;
+/// `channels_rate` base value for 48 kHz mono audio (uplink client -> host mic).
+pub const AUDIO_CHANNELS_RATE_MONO_48K: u8 = 0x11;
+/// Bit 7 on `channels_rate`: frame represents Opus DTX silence / comfort noise.
+pub const AUDIO_FLAG_DTX_SILENCE: u8 = 0x80;
+/// Bit 6 on `channels_rate`: payload carries Opus in-band FEC data.
+pub const AUDIO_FLAG_HAS_FEC: u8 = 0x40;
+/// Mask for the base channel/sample-rate code in `channels_rate` (bits 0..=5).
+pub const AUDIO_CHANNELS_RATE_MASK: u8 = 0x3F;
+
 /// `codec_flags` bits.
 pub mod codec_flags {
     pub const CODEC_MASK: u8 = 0x0F;
@@ -122,6 +133,31 @@ pub struct AudioPacket {
 }
 
 impl AudioPacket {
+    /// Base channel/rate identifier with flag bits masked out.
+    pub fn base_channels_rate(&self) -> u8 {
+        self.channels_rate & AUDIO_CHANNELS_RATE_MASK
+    }
+
+    /// Returns `true` if this packet carries 48 kHz mono audio (uplink mic).
+    pub fn is_mono_48k(&self) -> bool {
+        self.base_channels_rate() == AUDIO_CHANNELS_RATE_MONO_48K
+    }
+
+    /// Returns `true` if this packet carries 48 kHz stereo audio (downlink).
+    pub fn is_stereo_48k(&self) -> bool {
+        self.base_channels_rate() == AUDIO_CHANNELS_RATE_STEREO_48K
+    }
+
+    /// Returns `true` if this frame is Opus DTX silence (bit 7 set or payload <= 2 bytes).
+    pub fn is_dtx_silence(&self) -> bool {
+        (self.channels_rate & AUDIO_FLAG_DTX_SILENCE) != 0 || self.payload.len() <= 2
+    }
+
+    /// Returns `true` if bit 6 (`AUDIO_FLAG_HAS_FEC`) is set on `channels_rate`.
+    pub fn has_fec(&self) -> bool {
+        (self.channels_rate & AUDIO_FLAG_HAS_FEC) != 0
+    }
+
     pub fn encode(&self, buf: &mut Vec<u8>) -> Result<()> {
         check_max("audio payload", self.payload.len(), MAX_AUDIO_PAYLOAD)?;
         atomic(buf, |buf| {

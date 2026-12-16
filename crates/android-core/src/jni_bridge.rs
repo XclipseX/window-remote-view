@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JStaticMethodID, JString, JValue};
+use jni::objects::{
+    GlobalRef, JByteArray, JClass, JObject, JShortArray, JStaticMethodID, JString, JValue,
+};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jclass, jfloat, jint, jlong, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
-use rv_proto::ControlMessage;
+use rv_proto::{ControlMessage, MicConfig, MicState, MicTelemetry, MIC_STATE_MSG_MAX_LEN};
 use rv_session::DatagramIo;
 
 use crate::glue::{kbps_to_quality, state, EventSink, HelloConfig, UiInput};
@@ -36,6 +38,8 @@ struct JavaCache {
     on_cursor_shape: Option<JStaticMethodID>,
     on_cursor_pos: Option<JStaticMethodID>,
     on_host_discovered: Option<JStaticMethodID>,
+    on_mic_config: Option<JStaticMethodID>,
+    on_mic_telemetry: Option<JStaticMethodID>,
 }
 
 static CACHE: OnceLock<JavaCache> = OnceLock::new();
@@ -73,6 +77,8 @@ fn init_cache(vm: JavaVM) -> jni::errors::Result<JavaCache> {
     let on_cursor_pos = optional_method(&mut env, &class, "onCursorPosFromNative", "(IIZ)V");
     let on_host_discovered =
         optional_method(&mut env, &class, "onHostDiscoveredFromNative", "(Ljava/lang/String;Ljava/lang/String;)V");
+    let on_mic_config = optional_method(&mut env, &class, "onMicConfigFromNative", "(ZIZZZI)V");
+    let on_mic_telemetry = optional_method(&mut env, &class, "onMicTelemetryFromNative", "(II)V");
     Ok(JavaCache {
         vm,
         class: global,
@@ -84,6 +90,8 @@ fn init_cache(vm: JavaVM) -> jni::errors::Result<JavaCache> {
         on_cursor_shape,
         on_cursor_pos,
         on_host_discovered,
+        on_mic_config,
+        on_mic_telemetry,
     })
 }
 
@@ -308,6 +316,48 @@ impl EventSink for JniSink {
                     JValue::Float(rtt_ms).as_jni(),
                     JValue::Int(bitrate_kbps).as_jni(),
                     JValue::Float(loss_percent).as_jni(),
+                ],
+            )
+        });
+    }
+
+    fn mic_config(&mut self, cfg: &MicConfig) {
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
+        let Some(id) = c.on_mic_config else { return };
+        c.call("mic_config", |env, cls| {
+            JavaCache::void(
+                env,
+                cls,
+                id,
+                &[
+                    JValue::Bool(jboolean::from(cfg.enabled)).as_jni(),
+                    JValue::Int(i32::from(cfg.bitrate_kbps)).as_jni(),
+                    JValue::Bool(jboolean::from(cfg.low_delay)).as_jni(),
+                    JValue::Bool(jboolean::from(cfg.fec)).as_jni(),
+                    JValue::Bool(jboolean::from(cfg.dtx)).as_jni(),
+                    JValue::Int(i32::from(cfg.aec_mode)).as_jni(),
+                ],
+            )
+        });
+    }
+
+    fn mic_telemetry(&mut self, telem: &MicTelemetry) {
+        if !self.is_active() {
+            return;
+        }
+        let c = self.cache;
+        let Some(id) = c.on_mic_telemetry else { return };
+        c.call("mic_telemetry", |env, cls| {
+            JavaCache::void(
+                env,
+                cls,
+                id,
+                &[
+                    JValue::Int(i32::from(telem.loss_permille)).as_jni(),
+                    JValue::Int(i32::from(telem.jitter_ms)).as_jni(),
                 ],
             )
         });
@@ -819,4 +869,73 @@ pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeSendTouch<'
     pressure: jint,
 ) {
     send_input(handle, UiInput::Touch { id, x, y, phase, pressure });
+}
+
+// --- Virtual Microphone (uplink Android -> Windows) ---
+
+/// Pushes `len` samples of 48 kHz mono s16le microphone PCM into the Rust
+/// `AudioDspPipeline` (AEC3/NS/AGC2/HPF + Opus encoder -> `ClientSession::send_audio`).
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativePushMicPcm<'l>(
+    env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    pcm16: JShortArray<'l>,
+    len: jint,
+) {
+    let Some(s) = lookup(handle) else { return };
+    if len <= 0 {
+        return;
+    }
+    let Ok(arr_len) = env.get_array_length(&pcm16) else { return };
+    if arr_len <= 0 {
+        return;
+    }
+    let copy_len = (len as usize).min(arr_len as usize);
+    if copy_len == 0 {
+        return;
+    }
+    let mut buf = vec![0i16; copy_len];
+    if env.get_short_array_region(&pcm16, 0, &mut buf).is_ok() {
+        let _ = s.tx.send(Command::PushMicPcm(buf));
+    }
+}
+
+/// Updates the active audio output route so software AEC3 is automatically
+/// bypassed whenever a headset (USB-C / Bluetooth / wired) is connected.
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeSetMicRoute<'l>(
+    _env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    is_headset: jboolean,
+) {
+    send_cmd(handle, Command::SetMicRoute { is_headset: is_headset != 0 });
+}
+
+/// Sends the client's current microphone capture state (`MicState`) to the host.
+#[no_mangle]
+pub extern "system" fn Java_com_remoteview_client_NativeBridge_nativeSendMicState<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    state: jint,
+    input_kind: jint,
+    message: JString<'l>,
+) {
+    let raw_msg: String = if message.is_null() {
+        String::new()
+    } else {
+        env.get_string(&message).map(Into::into).unwrap_or_default()
+    };
+    let mut end = raw_msg.len().min(MIC_STATE_MSG_MAX_LEN);
+    while !raw_msg.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let mic_state = MicState {
+        state: state.clamp(0, i32::from(u8::MAX)) as u8,
+        input_kind: input_kind.clamp(0, i32::from(u8::MAX)) as u8,
+        message: raw_msg[..end].to_string(),
+    };
+    send_cmd(handle, Command::SendMicState(mic_state));
 }

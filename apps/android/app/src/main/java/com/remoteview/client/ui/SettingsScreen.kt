@@ -46,6 +46,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.remoteview.client.BuildConfig
@@ -232,6 +238,10 @@ private fun CategoryContent(
             SwitchRow(R.string.settings_audio, R.string.settings_audio_hint, settings.audioEnabled) {
                 onChange(settings.copy(audioEnabled = it))
             }
+            if (Build.MANUFACTURER.equals("samsung", ignoreCase = true)) {
+                RowDivider()
+                SamsungBatteryMicHint()
+            }
         }
         Category.KEYBOARD -> {
             SwitchRow(R.string.settings_kb_auto, R.string.settings_kb_auto_hint, settings.autoKeyboard) {
@@ -398,4 +408,54 @@ private fun SwitchRow(titleRes: Int, hintRes: Int?, checked: Boolean, onCheckedC
         supportingContent = hintRes?.let { r -> { Text(stringResource(r)) } },
         trailingContent = { Switch(checked = checked, onCheckedChange = onCheckedChange) },
     )
+}
+
+@Composable
+private fun SamsungBatteryMicHint() {
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.m, vertical = Spacing.s),
+        verticalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+        ) {
+            Icon(
+                Icons.Rounded.BatteryAlert,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                stringResource(R.string.settings_mic_samsung_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Text(
+            stringResource(R.string.settings_mic_samsung_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedButton(
+            onClick = {
+                val appInfoIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { context.startActivity(appInfoIntent) }.onFailure {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            },
+                        )
+                    }
+                }
+            },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.settings_mic_samsung_button))
+        }
+    }
 }

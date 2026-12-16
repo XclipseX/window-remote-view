@@ -17,6 +17,13 @@
     <!-- Android 16+: quyền mạng cục bộ (CHƯA XÁC MINH tên/hành vi chính xác, xem README). -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
+    <!-- Micro ảo (Virtual Microphone) + Foreground Service (Android 14–17 While-In-Use). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Tự cập nhật: cài APK mới bằng PackageInstaller (người dùng cần cho phép "cài ứng dụng không rõ nguồn"). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -24,6 +31,7 @@
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <!-- Chẩn đoán: kiểm tra spacedesk có được cài hay không (Android 11+ cần khai báo visibility). -->
     <queries>
@@ -66,6 +74,11 @@
                 android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
                 android:resource="@xml/accessory_filter" />
         </activity>
+
+        <service
+            android:name=".service.RemoteViewSessionService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaPlayback" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

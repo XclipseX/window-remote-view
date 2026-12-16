@@ -1209,3 +1209,84 @@ fn gap_detection_gates_dependent_pframes_on_usb_and_lan() {
     }
 }
 
+#[test]
+fn virtual_mic_session_loopback() {
+    use rv_proto::{
+        AudioPacket, MicAecMode, MicConfig, MicInputKind, MicState, MicStateKind, MicTelemetry,
+        AUDIO_CHANNELS_RATE_MONO_48K, AUDIO_FLAG_HAS_FEC,
+    };
+
+    let mut r = rig("123456", 0.0);
+    let cfg = MicConfig {
+        enabled: true,
+        bitrate_kbps: 48,
+        low_delay: false,
+        fec: true,
+        dtx: true,
+        aec_mode: MicAecMode::SoftwareAec3.as_u8(),
+    };
+    let telem = MicTelemetry {
+        loss_permille: 25,
+        jitter_ms: 12,
+    };
+    let state = MicState {
+        state: MicStateKind::Active.as_u8(),
+        input_kind: MicInputKind::SpeakerPhone.as_u8(),
+        message: "capturing".into(),
+    };
+    let mic_pkt = AudioPacket {
+        seq_num: 42,
+        capture_ts_us: 123_456,
+        duration_ms: 10,
+        channels_rate: AUDIO_CHANNELS_RATE_MONO_48K | AUDIO_FLAG_HAS_FEC,
+        payload: vec![0x7E; 64],
+    };
+
+    // Before handshake: all mic send helpers must return NotEstablished.
+    assert!(matches!(r.host.send_mic_config(&cfg), Err(SessionError::NotEstablished)));
+    assert!(matches!(r.host.send_mic_telemetry(&telem), Err(SessionError::NotEstablished)));
+    assert!(matches!(r.client.send_mic_state(&state), Err(SessionError::NotEstablished)));
+    assert!(matches!(r.client.send_audio(&mic_pkt), Err(SessionError::NotEstablished)));
+
+    r.connect();
+    events_h(&mut r);
+    events_c(&mut r);
+
+    // Host -> Client: MicConfig and MicTelemetry
+    r.host.send_mic_config(&cfg).unwrap();
+    r.host.send_mic_telemetry(&telem).unwrap();
+    r.pump();
+    assert_eq!(
+        events_c(&mut r),
+        vec![
+            ClientEvent::MicConfig(cfg),
+            ClientEvent::MicTelemetry(telem),
+        ]
+    );
+
+    // Client -> Host: MicState and MicAudio
+    r.client.send_mic_state(&state).unwrap();
+    r.client.send_audio(&mic_pkt).unwrap();
+    r.pump();
+    assert_eq!(
+        events_h(&mut r),
+        vec![
+            HostSessionEvent::MicState(state.clone()),
+            HostSessionEvent::MicAudio(mic_pkt.clone()),
+        ]
+    );
+
+    // Legacy poll_event skips MicAudio/MicState and still returns following Input events.
+    r.client.send_mic_state(&state).unwrap();
+    r.client.send_audio(&mic_pkt).unwrap();
+    r.client.send_input(InputEvent::SecureAttention).unwrap();
+    r.pump();
+    assert_eq!(
+        r.host.poll_event(),
+        Some(HostEvent::Input {
+            seq: 0,
+            event: InputEvent::SecureAttention,
+        })
+    );
+    assert!(r.host.poll_event().is_none());
+}

@@ -2,7 +2,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rv_crypto::{derive_psk, AttemptLimiter, HandshakeKind, Keypair, Psk, Responder};
-use rv_proto::{codec_flags, AudioPacket, ControlMessage, InputEvent, Packet, VideoPacket};
+use rv_proto::{
+    codec_flags, AudioPacket, ControlMessage, InputEvent, MicConfig, MicState, MicTelemetry,
+    Packet, VideoPacket,
+};
 use rv_transport::fec;
 
 use crate::channel::{random_session_id, Channel};
@@ -46,6 +49,10 @@ pub enum HostSessionEvent {
         event: InputEvent,
     },
     Control(ControlMessage),
+    /// Uplink microphone audio frame from the client.
+    MicAudio(AudioPacket),
+    /// Uplink microphone status report from the client.
+    MicState(MicState),
     /// The client went silent for [`crate::IDLE_TIMEOUT`] or was replaced by a
     /// new handshake. Stop streaming; a new msg1 is accepted at any time.
     /// Emitted from `tick`, so the caller must call `HostSession::tick`.
@@ -171,7 +178,9 @@ impl<I: DatagramIo> HostSession<I> {
                 }
                 HostSessionEvent::Input { seq, event } => return Some(HostEvent::Input { seq, event }),
                 HostSessionEvent::Control(c) => return Some(HostEvent::Control(c)),
-                HostSessionEvent::Disconnected => {} // not representable; use poll_session_event
+                HostSessionEvent::MicAudio(_)
+                | HostSessionEvent::MicState(_)
+                | HostSessionEvent::Disconnected => {} // not representable; use poll_session_event
             }
         }
     }
@@ -215,6 +224,7 @@ impl<I: DatagramIo> HostSession<I> {
                 seq: p.input_seq,
                 event: p.event,
             }),
+            Packet::Audio(a) => self.events.push_back(HostSessionEvent::MicAudio(a)),
             Packet::Control(c) => match c.message {
                 ControlMessage::Keepalive => {}
                 ControlMessage::Ping { ts_us } => {
@@ -234,6 +244,9 @@ impl<I: DatagramIo> HostSession<I> {
                         }
                     }
                     self.events.push_back(HostSessionEvent::Control(ControlMessage::RequestIdr));
+                }
+                ControlMessage::MicState(s) => {
+                    self.events.push_back(HostSessionEvent::MicState(s));
                 }
                 msg => {
                     if let ControlMessage::FeedbackStats { loss_permille, .. } = &msg {
@@ -459,6 +472,16 @@ impl<I: DatagramIo> HostSession<I> {
         ch.send_control(msg, &mut self.io)?;
         self.last_tx = now;
         Ok(())
+    }
+
+    /// Send a virtual microphone configuration (`MicConfig`) to the client.
+    pub fn send_mic_config(&mut self, cfg: &MicConfig) -> Result<()> {
+        self.send_control(ControlMessage::MicConfig(cfg.clone()))
+    }
+
+    /// Send uplink microphone network telemetry (`MicTelemetry`) to the client.
+    pub fn send_mic_telemetry(&mut self, telem: &MicTelemetry) -> Result<()> {
+        self.send_control(ControlMessage::MicTelemetry(telem.clone()))
     }
 
     pub fn send_control(&mut self, msg: ControlMessage) -> Result<()> {

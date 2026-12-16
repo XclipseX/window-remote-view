@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub const DEFAULT_MIC_MODE: &str = "off";
+pub const DEFAULT_MIC_AEC_MODE: &str = "software";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -109,6 +112,12 @@ pub struct Config {
     pub audio_volume: u32,
     /// Mute audio sent to the client without muting the laptop speaker.
     pub audio_muted: bool,
+    /// Virtual Microphone source mode: `"off"`, `"auto"`, `"usb"`, or `"lan"`.
+    pub mic_mode: String,
+    /// Mute the Virtual Microphone uplink without tearing down capture.
+    pub mic_muted: bool,
+    /// Virtual Microphone AEC mode: `"software"`, `"hardware"`, or `"off"`.
+    pub mic_aec_mode: String,
     pub autostart: bool,
     /// Legacy toggle kept for config.json back-compat; the app now always starts the USB host on launch.
     pub auto_share: bool,
@@ -136,6 +145,9 @@ impl Default for Config {
             audio_device: None,
             audio_volume: 100,
             audio_muted: false,
+            mic_mode: DEFAULT_MIC_MODE.to_string(),
+            mic_muted: false,
+            mic_aec_mode: DEFAULT_MIC_AEC_MODE.to_string(),
             autostart: true,
             auto_share: true,
             minimize_to_tray: true,
@@ -292,11 +304,17 @@ mod tests {
         let c = Config::default();
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&s).unwrap(), c);
+        assert_eq!(c.mic_mode, "off");
+        assert!(!c.mic_muted);
+        assert_eq!(c.mic_aec_mode, "software");
         // partial / older files still load
         let p: Config = serde_json::from_str(r#"{"fps":120}"#).unwrap();
         assert_eq!(p.fps, 120);
         assert_eq!(p.idle_fps, 10);
         assert_eq!(p.quality, 85);
+        assert_eq!(p.mic_mode, "off");
+        assert!(!p.mic_muted);
+        assert_eq!(p.mic_aec_mode, "software");
     }
 
     #[test]
@@ -306,16 +324,24 @@ mod tests {
         assert!(d.autostart);
         assert_eq!(d.display, Display::Virtual);
         assert_eq!(Preset::detect(&d), Some(Preset::Auto));
-        // A config.json written before `auto_share` / presets existed still loads.
+        // A config.json written before `auto_share` / presets / mic existed still loads.
         let old = r#"{"mode":"usb","resolution":null,"fps":60,"quality":80,"codec":"auto","encoder":"auto","display":"virtual","monitor":null,"autostart":true,"minimize_to_tray":false,"vdd_auto_declined":false,"auto_update_check":true,"host_path":null}"#;
         let c: Config = serde_json::from_str(old).unwrap();
         assert!(c.auto_share);
         assert!(c.autostart);
         assert_eq!((c.fps, c.quality), (60, 80));
+        assert_eq!(c.mic_mode, "off");
+        assert!(!c.mic_muted);
+        assert_eq!(c.mic_aec_mode, "software");
         assert_eq!(Preset::detect(&c), None); // custom
-        // Explicit opt-out survives a round trip.
-        let off: Config = serde_json::from_str(r#"{"auto_share":false}"#).unwrap();
-        assert!(!off.auto_share);
+        // Explicit opt-out and mic overrides survive a round trip.
+        let custom: Config =
+            serde_json::from_str(r#"{"auto_share":false,"mic_mode":"auto","mic_muted":true,"mic_aec_mode":"hardware"}"#)
+                .unwrap();
+        assert!(!custom.auto_share);
+        assert_eq!(custom.mic_mode, "auto");
+        assert!(custom.mic_muted);
+        assert_eq!(custom.mic_aec_mode, "hardware");
     }
 
     #[test]

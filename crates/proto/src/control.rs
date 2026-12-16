@@ -29,6 +29,9 @@ pub mod op_code {
     pub const SHOW_WINDOWS_KEYBOARD: u8 = 0x13;
     pub const EXTERNAL_KEYBOARD: u8 = 0x14;
     pub const BENCH_COMMAND: u8 = 0x15;
+    pub const MIC_CONFIG: u8 = 0x16;
+    pub const MIC_STATE: u8 = 0x17;
+    pub const MIC_TELEMETRY: u8 = 0x18;
 }
 
 /// `BenchCommand::action` values (host -> client benchmark control).
@@ -48,6 +51,109 @@ pub mod codec_mask {
     pub const H264: u16 = 1 << 0;
     pub const H265: u16 = 1 << 1;
     pub const AV1: u16 = 1 << 2;
+}
+
+/// Maximum UTF-8 byte length of [`MicState::message`].
+pub const MIC_STATE_MSG_MAX_LEN: usize = 128;
+
+/// Acoustic Echo Cancellation mode requested by the host in [`MicConfig`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicAecMode {
+    SoftwareAec3 = 0,
+    HardwareVoiceComm = 1,
+    Off = 2,
+}
+
+impl MicAecMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::SoftwareAec3),
+            1 => Some(Self::HardwareVoiceComm),
+            2 => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Operational state of the client microphone reported in [`MicState`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicStateKind {
+    Off = 0,
+    Active = 1,
+    Muted = 2,
+    PausedByOs = 3,
+    Error = 4,
+}
+
+impl MicStateKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::Active),
+            2 => Some(Self::Muted),
+            3 => Some(Self::PausedByOs),
+            4 => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Active audio input route on the client reported in [`MicState`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicInputKind {
+    SpeakerPhone = 0,
+    Headset = 1,
+}
+
+impl MicInputKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::SpeakerPhone),
+            1 => Some(Self::Headset),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Host -> client: virtual microphone configuration (`op_code::MIC_CONFIG`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicConfig {
+    pub enabled: bool,
+    pub bitrate_kbps: u16,
+    pub low_delay: bool,
+    pub fec: bool,
+    pub dtx: bool,
+    pub aec_mode: u8,
+}
+
+/// Client -> host: virtual microphone status & route report (`op_code::MIC_STATE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicState {
+    pub state: u8,
+    pub input_kind: u8,
+    pub message: String,
+}
+
+/// Host -> client: uplink mic network telemetry for dynamic Opus FEC tuning (`op_code::MIC_TELEMETRY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicTelemetry {
+    pub loss_permille: u16,
+    pub jitter_ms: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +242,12 @@ pub enum ControlMessage {
     /// action refers to, `secs` the planned phase length (informational). 4-byte payload.
     /// Clients that predate it fail to decode the op and ignore the datagram.
     BenchCommand { action: u8, phase: u8, secs: u16 },
+    /// Host -> client: virtual microphone configuration.
+    MicConfig(MicConfig),
+    /// Client -> host: virtual microphone state & route report.
+    MicState(MicState),
+    /// Host -> client: uplink microphone loss & jitter telemetry.
+    MicTelemetry(MicTelemetry),
 }
 
 /// Longest accepted `DeviceInfo` name in bytes.
@@ -151,6 +263,18 @@ fn check_quality(q: u8) -> Result<()> {
     } else {
         Err(ProtoError::InvalidValue("quality must be in 1..=100"))
     }
+}
+
+/// Truncates `s` to at most `max_bytes` bytes without splitting a UTF-8 character.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 impl ControlMessage {
@@ -178,6 +302,9 @@ impl ControlMessage {
             Self::ShowWindowsKeyboard { .. } => SHOW_WINDOWS_KEYBOARD,
             Self::ExternalKeyboard { .. } => EXTERNAL_KEYBOARD,
             Self::BenchCommand { .. } => BENCH_COMMAND,
+            Self::MicConfig(_) => MIC_CONFIG,
+            Self::MicState(_) => MIC_STATE,
+            Self::MicTelemetry(_) => MIC_TELEMETRY,
         }
     }
 
@@ -307,6 +434,24 @@ impl ControlMessage {
                     buf.push(*phase);
                     put_u16(buf, *secs);
                 }
+                Self::MicConfig(cfg) => {
+                    buf.push(u8::from(cfg.enabled));
+                    put_u16(buf, cfg.bitrate_kbps);
+                    buf.push(u8::from(cfg.low_delay));
+                    buf.push(u8::from(cfg.fec));
+                    buf.push(u8::from(cfg.dtx));
+                    buf.push(cfg.aec_mode);
+                }
+                Self::MicState(st) => {
+                    buf.push(st.state);
+                    buf.push(st.input_kind);
+                    let msg = truncate_utf8(&st.message, MIC_STATE_MSG_MAX_LEN);
+                    buf.extend_from_slice(msg.as_bytes());
+                }
+                Self::MicTelemetry(telem) => {
+                    put_u16(buf, telem.loss_permille);
+                    put_u16(buf, telem.jitter_ms);
+                }
             }
             check_max("control payload", buf.len() - start, MAX_CONTROL_PAYLOAD)
         })
@@ -423,6 +568,33 @@ impl ControlMessage {
             SHOW_WINDOWS_KEYBOARD => Self::ShowWindowsKeyboard { show: r.bool()? },
             EXTERNAL_KEYBOARD => Self::ExternalKeyboard { present: r.bool()? },
             BENCH_COMMAND => Self::BenchCommand { action: r.u8()?, phase: r.u8()?, secs: r.u16()? },
+            MIC_CONFIG => Self::MicConfig(MicConfig {
+                enabled: r.bool()?,
+                bitrate_kbps: r.u16()?,
+                low_delay: r.bool()?,
+                fec: r.bool()?,
+                dtx: r.bool()?,
+                aec_mode: r.u8()?,
+            }),
+            MIC_STATE => {
+                let state = r.u8()?;
+                let input_kind = r.u8()?;
+                let rem = r.remaining();
+                check_max("mic state message", rem, MIC_STATE_MSG_MAX_LEN)?;
+                let msg_bytes = r.take(rem)?;
+                let message = core::str::from_utf8(msg_bytes)
+                    .map_err(|_| ProtoError::InvalidUtf8)?
+                    .to_owned();
+                Self::MicState(MicState {
+                    state,
+                    input_kind,
+                    message,
+                })
+            }
+            MIC_TELEMETRY => Self::MicTelemetry(MicTelemetry {
+                loss_permille: r.u16()?,
+                jitter_ms: r.u16()?,
+            }),
             other => return Err(ProtoError::UnknownOpCode(other)),
         };
         r.finish()?;

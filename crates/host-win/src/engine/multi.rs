@@ -471,6 +471,8 @@ impl Client {
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                     ctx.sh.set_ready(true);
+                    let mic_link = crate::mic::source_arbiter::MicSourceLink::from_link_str(self.link);
+                    ctx.mic.set_link_connected(mic_link, true);
                     self.dirty = true;
                 }
                 HostSessionEvent::Disconnected => {
@@ -504,6 +506,8 @@ impl Client {
                     } else {
                         *ctx.sh.peer_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
+                    let mic_link = crate::mic::source_arbiter::MicSourceLink::from_link_str(self.link);
+                    ctx.mic.set_link_connected(mic_link, false);
                     ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
                     self.dirty = true;
                 }
@@ -668,6 +672,15 @@ impl Client {
                 }
                 HostSessionEvent::Control(ControlMessage::ShowWindowsKeyboard { show }) => {
                     std::thread::spawn(move || crate::textfocus::set_windows_keyboard(show));
+                }
+                HostSessionEvent::MicAudio(pkt) => {
+                    let mic_link = crate::mic::source_arbiter::MicSourceLink::from_link_str(self.link);
+                    ctx.mic.push_audio(mic_link, pkt);
+                }
+                HostSessionEvent::MicState(st) => {
+                    let mic_link = crate::mic::source_arbiter::MicSourceLink::from_link_str(self.link);
+                    ctx.mic.on_client_state(mic_link, st);
+                    self.dirty = true;
                 }
                 HostSessionEvent::Control(_) => {}
             }
@@ -950,6 +963,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
     let mut pending_video: Option<VideoOut> = None;
     let mut last_activity = Instant::now();
     let mut last_stats_emit = Instant::now();
+    let mut last_mic_vu_emit = Instant::now();
     let mut last_bench_tick = Instant::now();
     let mut last_stats: Option<(f64, u64, f64)> = None;
     let stats_epoch = Instant::now();
@@ -1136,6 +1150,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
                     inj.release_all();
                 }
             }
+            ctx.mic.set_link_connected(crate::mic::source_arbiter::MicSourceLink::Usb, false);
             ctx.sh.usb_slot_free.store(true, Ordering::Relaxed);
             sync_needed = true;
         }
@@ -1152,6 +1167,7 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             lan = None;
             *ctx.sh.lan_peer_name.lock().unwrap_or_else(|e| e.into_inner()) = None;
             ctx.sh.reliable_link.store(true, Ordering::Relaxed);
+            ctx.mic.set_link_connected(crate::mic::source_arbiter::MicSourceLink::Lan, false);
             ctx.sh.dev_refresh.store(true, Ordering::Relaxed);
             sync_needed = true;
         }
@@ -1284,6 +1300,31 @@ pub(super) fn run_both(ctx: &mut Ctx) -> Result<(), String> {
             if let Some(c) = usb.iter_mut().chain(lan.iter_mut()).find(|c| c.established) {
                 let _ = c.session.send_control(ControlMessage::RequestLog);
                 info!("đã gửi yêu cầu lấy log từ thiết bị Android ({})", c.link);
+            }
+        }
+        if ctx.mic.take_config_dirty() {
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                if c.established {
+                    let mic_link = crate::mic::source_arbiter::MicSourceLink::from_link_str(c.link);
+                    let cfg = ctx.mic.mic_config_for(mic_link);
+                    let _ = c.session.send_mic_config(&cfg);
+                }
+            }
+            ctx.emit_status_quiet();
+        }
+        if let Some((src, telem)) = ctx.mic.take_telemetry() {
+            for c in usb.iter_mut().chain(lan.iter_mut()) {
+                if c.established
+                    && crate::mic::source_arbiter::MicSourceLink::from_link_str(c.link) == src
+                {
+                    let _ = c.session.send_mic_telemetry(&telem);
+                }
+            }
+        }
+        if last_mic_vu_emit.elapsed() >= Duration::from_millis(250) {
+            last_mic_vu_emit = Instant::now();
+            if ctx.mic.status_snapshot().active_source != "none" {
+                ctx.emit_status_quiet();
             }
         }
 

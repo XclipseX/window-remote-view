@@ -3,7 +3,8 @@
 //! on the host.
 
 use rv_proto::{
-    codec_flags, codec_mask, phase, ControlMessage, InputEvent, TouchPoint, MAX_TEXT_BYTES,
+    codec_flags, codec_mask, phase, ControlMessage, InputEvent, MicConfig, MicTelemetry,
+    TouchPoint, MAX_TEXT_BYTES,
 };
 use rv_session::ClientEvent;
 
@@ -126,6 +127,7 @@ pub fn kbps_to_quality(kbps: i32) -> u8 {
 pub const FLAG_KEYFRAME: i32 = 1;
 
 /// Audio codec ids for `onAudioFromNative`: 0 = PCM s16le, 1 = Opus.
+pub const AUDIO_CODEC_PCM: i32 = 0;
 pub const AUDIO_CODEC_OPUS: i32 = 1;
 
 /// Parsed `helloJson` from `DisplayCaps.helloJson` (+ `otp`).
@@ -359,6 +361,10 @@ pub enum Outgoing {
     CursorShape { w: i32, h: i32, hot_x: i32, hot_y: i32, rgba: Vec<u8> },
     /// Host cursor position (`NativeBridge.onCursorPosFromNative`), `x`/`y` in 0..=65535.
     CursorPos { x: i32, y: i32, visible: bool },
+    /// Host microphone configuration (`NativeBridge.onMicConfigFromNative`).
+    MicConfig(MicConfig),
+    /// Host microphone uplink telemetry (`NativeBridge.onMicTelemetryFromNative`).
+    MicTelemetry(MicTelemetry),
 }
 
 /// Receiver of [`Outgoing`] (JNI callbacks in production, a recorder in tests).
@@ -370,6 +376,9 @@ pub trait EventSink {
     /// Cursor callbacks are optional (older Kotlin builds lack them).
     fn cursor_shape(&mut self, _w: i32, _h: i32, _hot_x: i32, _hot_y: i32, _rgba: &[u8]) {}
     fn cursor_pos(&mut self, _x: i32, _y: i32, _visible: bool) {}
+    /// Virtual microphone callbacks are optional (older Kotlin builds lack them).
+    fn mic_config(&mut self, _cfg: &MicConfig) {}
+    fn mic_telemetry(&mut self, _telem: &MicTelemetry) {}
 }
 
 pub fn deliver(sink: &mut dyn EventSink, o: &Outgoing) {
@@ -379,6 +388,8 @@ pub fn deliver(sink: &mut dyn EventSink, o: &Outgoing) {
         Outgoing::State { state, message } => sink.state(*state, message.as_deref()),
         Outgoing::CursorShape { w, h, hot_x, hot_y, rgba } => sink.cursor_shape(*w, *h, *hot_x, *hot_y, rgba),
         Outgoing::CursorPos { x, y, visible } => sink.cursor_pos(*x, *y, *visible),
+        Outgoing::MicConfig(cfg) => sink.mic_config(cfg),
+        Outgoing::MicTelemetry(telem) => sink.mic_telemetry(telem),
     }
 }
 
@@ -441,6 +452,15 @@ pub fn deliver_client_event(sink: &mut dyn EventSink, ev: ClientEvent) -> Option
         ClientEvent::Control(ControlMessage::BenchCommand { action, phase, secs }) => {
             let msg = format!("{action} {phase} {secs}");
             sink.state(state::BENCH, Some(&msg));
+            None
+        }
+        ClientEvent::MicConfig(cfg) | ClientEvent::Control(ControlMessage::MicConfig(cfg)) => {
+            sink.mic_config(&cfg);
+            None
+        }
+        ClientEvent::MicTelemetry(telem)
+        | ClientEvent::Control(ControlMessage::MicTelemetry(telem)) => {
+            sink.mic_telemetry(&telem);
             None
         }
         ClientEvent::Control(_) => None,
@@ -516,6 +536,13 @@ pub fn translate_event(ev: ClientEvent) -> Vec<Outgoing> {
             state: state::BENCH,
             message: Some(format!("{action} {phase} {secs}")),
         }],
+        ClientEvent::MicConfig(cfg) | ClientEvent::Control(ControlMessage::MicConfig(cfg)) => {
+            vec![Outgoing::MicConfig(cfg)]
+        }
+        ClientEvent::MicTelemetry(telem)
+        | ClientEvent::Control(ControlMessage::MicTelemetry(telem)) => {
+            vec![Outgoing::MicTelemetry(telem)]
+        }
         ClientEvent::Control(_) => Vec::new(),
         ClientEvent::Disconnected => vec![Outgoing::State {
             state: state::DISCONNECTED,
@@ -761,5 +788,26 @@ mod tests {
             let kbps = 5_000 + (((q as f32 - 1.0) / 99.0) * 115_000.0) as i32;
             assert_eq!(kbps_to_quality(kbps), q, "quality={q}, kbps={kbps}");
         }
+    }
+
+    #[test]
+    fn mic_events_translate() {
+        let cfg = MicConfig {
+            enabled: true,
+            bitrate_kbps: 48,
+            low_delay: false,
+            fec: true,
+            dtx: true,
+            aec_mode: 0,
+        };
+        assert_eq!(
+            translate_event(ClientEvent::MicConfig(cfg.clone())),
+            vec![Outgoing::MicConfig(cfg)]
+        );
+        let telem = MicTelemetry { loss_permille: 45, jitter_ms: 14 };
+        assert_eq!(
+            translate_event(ClientEvent::MicTelemetry(telem.clone())),
+            vec![Outgoing::MicTelemetry(telem)]
+        );
     }
 }

@@ -109,6 +109,17 @@ class MainActivity : ComponentActivity() {
             if (hint != null && screen == Screen.HOME) usbError = hint
         }
 
+    @Volatile private var activityResumed = false
+
+    private val micPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            val audioGranted = result[Manifest.permission.RECORD_AUDIO] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            RvLog.i("kết quả xin quyền micro/thông báo: $result (audioGranted=$audioGranted)")
+            session?.onMicPermissionResult(audioGranted)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -167,6 +178,19 @@ class MainActivity : ComponentActivity() {
             }
             override fun onCursorPos(x: Int, y: Int, visible: Boolean) {
                 session?.onCursorPos(x, y, visible)
+            }
+            override fun onMicConfig(
+                enabled: Boolean,
+                bitrateKbps: Int,
+                lowDelay: Boolean,
+                fec: Boolean,
+                dtx: Boolean,
+                aecMode: Int,
+            ) {
+                session?.onMicConfig(enabled, bitrateKbps, lowDelay, fec, dtx, aecMode)
+            }
+            override fun onMicTelemetry(lossPermille: Int, jitterMs: Int) {
+                session?.onMicTelemetry(lossPermille, jitterMs)
             }
         }
         RvLog.i("MainActivity.onCreate, API ${Build.VERSION.SDK_INT}, native=${NativeBridge.available}, intent=${intent?.action}")
@@ -286,8 +310,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         update.onResume()
         refreshAccessory()
+        session?.onActivityResumed()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
     }
 
     /**
@@ -326,7 +357,10 @@ class MainActivity : ComponentActivity() {
                         val otp = if (currentAoaLink != null) {
                             accOtp ?: AccessoryLink.otpOf(AccessoryLink.findAccessory(this))
                         } else adbOtp
-                        val s = SessionController(this, settings, usbDisplay = true, otp = otp)
+                        val s = SessionController(this, settings, usbDisplay = true, otp = otp).also {
+                            it.isActivityResumed = { activityResumed }
+                            it.onRequestMicPermission = { requestMicPermissions() }
+                        }
                         s.onEstablished = {
                             if (session === s) {
                                 aoaZeroByteFails = 0
@@ -458,7 +492,10 @@ class MainActivity : ComponentActivity() {
             pinPrompt = PinPrompt(error = null, target = target, usbDisplay = usbDisplay)
             return
         }
-        val s = SessionController(this, settings, usbDisplay = usbDisplay, otp = pin)
+        val s = SessionController(this, settings, usbDisplay = usbDisplay, otp = pin).also {
+            it.isActivityResumed = { activityResumed }
+            it.onRequestMicPermission = { requestMicPermissions() }
+        }
         s.onNativeFailed = { msg ->
             runOnUiThread {
                 if (session === s) {
@@ -800,6 +837,32 @@ class MainActivity : ComponentActivity() {
         if (perms.isNotEmpty()) {
             RvLog.i("xin quyền mạng: ${perms.joinToString()}")
             try { permissionLauncher.launch(perms.toTypedArray()) } catch (e: Exception) { RvLog.w("không mở được hộp thoại quyền", e) }
+        }
+    }
+
+    private fun requestMicPermissions() {
+        val perms = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            perms += Manifest.permission.RECORD_AUDIO
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            perms += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (perms.isEmpty()) {
+            session?.onMicPermissionResult(audioGranted = true)
+            return
+        }
+        RvLog.i("xin quyền micro/thông báo: ${perms.joinToString()}")
+        try {
+            micPermissionLauncher.launch(perms.toTypedArray())
+        } catch (e: Exception) {
+            RvLog.w("không mở được hộp thoại xin quyền micro", e)
+            session?.onMicPermissionResult(audioGranted = false)
         }
     }
 

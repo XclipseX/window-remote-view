@@ -9,10 +9,10 @@ import java.nio.ByteBuffer
 
 /**
  * Giao diện JNI tới lõi Rust (`librv_core.so`, crate `crates/android-core`): phiên Noise/E2EE, ghép gói video (FEC),
- * đóng gói input. Mỗi hàm `external` khớp một symbol `Java_com_remoteview_client_NativeBridge_<tên>`.
+ * đóng gói input, và đường âm thanh 2 chiều (giải mã Opus chiều xuống cho AEC3 + nén Opus chiều lên cho Virtual Mic).
+ * Mỗi hàm `external` khớp một symbol `Java_com_remoteview_client_NativeBridge_<tên>`.
  * CI build bằng cargo-ndk -> app/src/main/jniLibs/arm64-v8a/librv_core.so.
  * Hỗ trợ cả đường USB ([nativeConnectLink]) và đường LAN UDP ([nativeConnect]).
- * Opus được giải mã trong Kotlin (AudioPlayer, MediaCodec), lõi Rust chỉ chuyển nguyên gói.
  * Frame video đi qua direct ByteBuffer bọc thẳng bộ nhớ Rust (không cấp phát ByteArray mỗi khung).
  */
 @Keep
@@ -41,6 +41,19 @@ object NativeBridge {
 
         /** Vị trí con trỏ host, x,y chuẩn hóa 0..65535 trên khung hình video. */
         fun onCursorPos(x: Int, y: Int, visible: Boolean) {}
+
+        /** Cấu hình Virtual Microphone do Windows host gửi (`MIC_CONFIG 0x16`). */
+        fun onMicConfig(
+            enabled: Boolean,
+            bitrateKbps: Int,
+            lowDelay: Boolean,
+            fec: Boolean,
+            dtx: Boolean,
+            aecMode: Int,
+        ) {}
+
+        /** Thống kê mất gói / jitter chiều lên của micro từ Windows host (`MIC_TELEMETRY 0x18`). */
+        fun onMicTelemetry(lossPermille: Int, jitterMs: Int) {}
     }
 
     const val FLAG_KEYFRAME = 1
@@ -96,6 +109,14 @@ object NativeBridge {
     external fun nativeReportDecodeUs(handle: Long, decodeUs: Int)
     /** Yêu cầu host đổi chất lượng/độ phân giải/FPS trong phiên (width/height = 0 giữ nguyên). */
     external fun nativeSetStreamQuality(handle: Long, quality: Int, width: Int, height: Int, fps: Int)
+
+    // --- Virtual Microphone (Android Mic -> Windows 11) ---
+    /** Đẩy 1 khung PCM 16-bit mono 48 kHz ([len] = 480 mẫu = 10 ms) sang lõi Rust (AEC3 + Opus + gửi). */
+    external fun nativePushMicPcm(handle: Long, pcm16: ShortArray, len: Int)
+    /** Báo tuyến tai nghe ([isHeadset] = true -> bypass software AEC3). */
+    external fun nativeSetMicRoute(handle: Long, isHeadset: Boolean)
+    /** Gửi gói `MIC_STATE (0x17)` báo trạng thái micro lên Windows host. */
+    external fun nativeSendMicState(handle: Long, state: Int, inputKind: Int, message: String)
 
     // --- Liên kết datagram qua USB (AOA / ADB reverse): Kotlin chuyển byte, Rust lo giao thức ---
     /**
@@ -202,6 +223,23 @@ object NativeBridge {
     @JvmStatic @Keep
     fun onStatsFromNative(rttMs: Float, bitrateKbps: Int, lossPercent: Float) {
         callbacks?.onStats(rttMs, bitrateKbps, lossPercent)
+    }
+
+    @JvmStatic @Keep
+    fun onMicConfigFromNative(
+        enabled: Boolean,
+        bitrateKbps: Int,
+        lowDelay: Boolean,
+        fec: Boolean,
+        dtx: Boolean,
+        aecMode: Int,
+    ) {
+        callbacks?.onMicConfig(enabled, bitrateKbps, lowDelay, fec, dtx, aecMode)
+    }
+
+    @JvmStatic @Keep
+    fun onMicTelemetryFromNative(lossPermille: Int, jitterMs: Int) {
+        callbacks?.onMicTelemetry(lossPermille, jitterMs)
     }
 }
 

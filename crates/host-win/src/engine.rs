@@ -2572,6 +2572,8 @@ struct Ctx {
     usb_lost_at: Option<Instant>,
     /// Both mode: per-client summary appended to every `status` event (`clients`); empty otherwise.
     clients_json: Vec<serde_json::Value>,
+    /// Virtual microphone pipeline (Jitter Buffer + Opus decode + Drift Compensator + VB-CABLE sink).
+    mic: Arc<crate::mic::MicRuntime>,
 }
 
 impl Ctx {
@@ -2605,6 +2607,10 @@ impl Ctx {
 
     fn emit_status(&self) {
         info!("status: {} link={} peer={:?} otp={} - {}", self.state.as_str(), self.link, self.peer, self.otp, self.message);
+        self.emit_status_quiet();
+    }
+
+    fn emit_status_quiet(&self) {
         if control::json_mode() {
             let mut v = control::status_json(self.state, self.link, self.peer.as_deref(), &self.otp, &self.message);
             if !self.clients_json.is_empty() {
@@ -2620,6 +2626,7 @@ impl Ctx {
                 .collect::<Vec<_>>());
             v["lan_pairing"] = serde_json::Value::String(if self.sh.lan_open.load(Ordering::Relaxed) { "open".into() } else { "pin".into() });
             v["build"] = serde_json::Value::String(crate::sysinfo::GIT_SHA.to_string());
+            v["mic"] = self.mic.status_json();
             control::emit(&v);
         }
     }
@@ -2646,6 +2653,11 @@ impl Ctx {
                 sh.audio_muted.store(muted, Ordering::Relaxed);
                 sh.audio_volume.store(volume.min(200), Ordering::Relaxed);
                 info!("audio -> {}% muted={muted}", volume.min(200));
+            }
+            Command::SetMic { mode, muted, aec } => {
+                let changed = self.mic.apply_set_mic(mode.as_deref(), muted, aec.as_deref());
+                info!("mic -> mode={mode:?} muted={muted:?} aec={aec:?} (changed={changed})");
+                self.emit_status();
             }
             Command::SetResolution { width, height } => {
                 sh.width.store(width, Ordering::Relaxed);
@@ -2879,6 +2891,8 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     let (mut established, mut streaming, mut connecting) = (false, false, false);
     let mut last_tick = Instant::now();
     let mut last_stats_emit = Instant::now();
+    let mut last_mic_vu_emit = Instant::now();
+    let mic_link = crate::mic::source_arbiter::MicSourceLink::from_link_str(link);
     let mut last_bench_tick = Instant::now();
     let mut last_stats: Option<(f64, u64, f64)> = None;
     let stats_epoch = Instant::now();
@@ -2901,6 +2915,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
     loop {
         let (stop, otp_changed) = ctx.poll_commands();
         if stop {
+            ctx.mic.set_link_connected(mic_link, false);
             ctx.sh.set_ready(false);
             return Ok(End::Stop);
         }
@@ -2997,6 +3012,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                         ctx.usb_lost_at = Some(Instant::now());
                         ctx.usb_backoff_until = Instant::now();
                     }
+                    ctx.mic.set_link_connected(mic_link, false);
                     ctx.sh.set_ready(false);
                     return Ok(End::Reopen);
                 }
@@ -3076,6 +3092,10 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     ctx.sh.idr.store(true, Ordering::Relaxed);
                     ctx.sh.cursor_reset.store(true, Ordering::Relaxed);
                     ctx.sh.set_ready(true);
+                    ctx.mic.set_link_connected(mic_link, true);
+                    let cfg = ctx.mic.mic_config_for(mic_link);
+                    let _ = session.send_mic_config(&cfg);
+                    let _ = ctx.mic.take_config_dirty();
                 }
                 HostSessionEvent::Disconnected => {
                     info!("client disconnected; waiting for a new connection");
@@ -3087,6 +3107,7 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                     if let Some(est) = &lan_established {
                         est.store(false, Ordering::SeqCst);
                     }
+                    ctx.mic.set_link_connected(mic_link, false);
                     ctx.sh.set_ready(false);
                     let _ = ctx.sh.set_paused(false);
                     // The client may vanish with fingers down (cable pulled, app killed): lift every
@@ -3234,6 +3255,13 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
                 HostSessionEvent::Control(ControlMessage::ShowWindowsKeyboard { show }) => {
                     std::thread::spawn(move || crate::textfocus::set_windows_keyboard(show));
                 }
+                HostSessionEvent::MicAudio(pkt) => {
+                    ctx.mic.push_audio(mic_link, pkt);
+                }
+                HostSessionEvent::MicState(st) => {
+                    ctx.mic.on_client_state(mic_link, st);
+                    ctx.emit_status_quiet();
+                }
                 HostSessionEvent::Control(_) => {}
             }
         }
@@ -3325,6 +3353,21 @@ fn run_session(ctx: &mut Ctx, transport: Transport, link: &'static str) -> Resul
         if ctx.sh.log_request.swap(false, Ordering::SeqCst) {
             let _ = session.send_control(ControlMessage::RequestLog);
             info!("đã gửi yêu cầu lấy log từ thiết bị Android");
+        }
+        if ctx.mic.take_config_dirty() {
+            let cfg = ctx.mic.mic_config_for(mic_link);
+            let _ = session.send_mic_config(&cfg);
+        }
+        if let Some((src, telem)) = ctx.mic.take_telemetry() {
+            if src == mic_link {
+                let _ = session.send_mic_telemetry(&telem);
+            }
+        }
+        if last_mic_vu_emit.elapsed() >= Duration::from_millis(250) {
+            last_mic_vu_emit = Instant::now();
+            if ctx.mic.status_snapshot().active_source != "none" {
+                ctx.emit_status_quiet();
+            }
         }
         bench_drain_outbox(|m| session.send_control(m).is_ok());
         if crate::bench::active() && last_bench_tick.elapsed() >= Duration::from_secs(1) {
@@ -3705,6 +3748,14 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         drop(cmdtx);
     }
 
+    let _playback_guard = match crate::mic::device_guard::DefaultPlaybackGuard::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            warn!("mic-guard: DefaultPlaybackGuard unavailable ({e})");
+            None
+        }
+    };
+    let mic = Arc::new(crate::mic::MicRuntime::start(Arc::new(AtomicBool::new(false))));
     let mut ctx = Ctx {
         args: a,
         sh,
@@ -3730,6 +3781,7 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         usb_backoff_until: Instant::now(),
         usb_lost_at: None,
         clients_json: Vec::new(),
+        mic,
     };
     info!("capture size {w}x{h}");
 

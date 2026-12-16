@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RELEASE_URL: &str = "https://github.com/XclipseX/window-remote-view/releases/tag/latest-build";
+const VBCABLE_URL: &str = "https://vb-audio.com/Cable/";
 const MAX_LOGS: usize = 2000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,6 +123,12 @@ pub struct App {
     window_hidden: bool,
     /// "Benchmark" page state (scripted run, test pattern window, last result).
     bench: crate::bench::BenchUi,
+    /// Latest Virtual Microphone status/telemetry from the host.
+    mic_status: MicStatus,
+    /// Send persisted `set_mic` once the host emits its first status event.
+    mic_sync_pending: bool,
+    /// Feedback when launching VBCABLE_ControlPanel fails.
+    mic_panel_hint: Option<String>,
 }
 
 /// Coalesces rapid quality-slider drags into a single `SetQuality` command
@@ -329,6 +336,9 @@ impl App {
             minimize_first_frame: minimized && !demo,
             window_hidden: false,
             bench: Default::default(),
+            mic_status: MicStatus::default(),
+            mic_sync_pending: false,
+            mic_panel_hint: None,
         };
         if !demo {
             app.refresh_outputs();
@@ -607,6 +617,8 @@ impl App {
         self.status = None;
         self.error = None;
         self.stats = StatsEvent::default();
+        self.mic_status = MicStatus::default();
+        self.mic_sync_pending = true;
         self.fps_hist.clear();
         self.last_stats_log = None;
         self.log(LogLevel::Info, format!("Bắt đầu chia sẻ ({})", self.cfg.mode.name()));
@@ -641,6 +653,8 @@ impl App {
             self.scan_on.store(true, Ordering::Relaxed);
         }
         self.status = None;
+        self.mic_status = MicStatus::default();
+        self.mic_sync_pending = false;
         self.pin = None;
         self.devices.clear();
         self.fps_hist.clear();
@@ -709,6 +723,12 @@ impl App {
                     self.log(LogLevel::Info, "vdd: gửi lệnh tạo lại màn hình ảo theo thiết bị cho host".into());
                     self.send(HostCmd::ResetDisplay);
                 }
+                if std::mem::take(&mut self.mic_sync_pending) {
+                    self.send(HostCmd::set_mic(&self.cfg.mic_mode, self.cfg.mic_muted, &self.cfg.mic_aec_mode));
+                }
+                if let Some(mic) = s.mic.clone() {
+                    self.mic_status = mic;
+                }
                 if let Some(otp) = &s.otp {
                     self.pin = Some(otp.clone());
                 }
@@ -741,6 +761,9 @@ impl App {
                         ),
                     );
                 }
+                if let Some(mic) = s.mic.clone() {
+                    self.mic_status = mic;
+                }
                 self.stats = s;
             }
             HostEvent::Devices { items } => self.set_devices(items),
@@ -754,6 +777,9 @@ impl App {
                     self.bench.on_unknown_cmd();
                 }
                 self.log(level, msg)
+            }
+            HostEvent::Mic(m) => {
+                self.mic_status = m;
             }
             HostEvent::Bench(b) => {
                 for c in self.bench.on_event(&b, Instant::now()) {
@@ -950,8 +976,11 @@ impl App {
                         peer: None,
                         otp: None,
                         message: self.error.clone(),
+                        mic: None,
                     });
                     self.stats = StatsEvent::default();
+                    self.mic_status = MicStatus::default();
+                    self.mic_sync_pending = true;
                 }
                 UiMsg::SpawnFailed(e) => {
                     let msg = format!("Không chạy được tiến trình host: {e}");
@@ -1116,6 +1145,31 @@ impl App {
     fn tick_demo(&mut self) {
         let Some(d) = &mut self.demo else { return };
         let el = d.started.elapsed().as_secs_f32();
+        let demo_mic = MicStatus {
+            mode: self.cfg.mic_mode.clone(),
+            active_source: if self.cfg.mic_mode == "off" { String::new() } else { "usb".into() },
+            muted: self.cfg.mic_muted,
+            aec_mode: self.cfg.mic_aec_mode.clone(),
+            client_state: if self.cfg.mic_mode == "off" {
+                "off".into()
+            } else if self.cfg.mic_muted {
+                "muted".into()
+            } else {
+                "active".into()
+            },
+            input_kind: "speaker_phone".into(),
+            message: String::new(),
+            vu_level: if self.cfg.mic_mode == "off" || self.cfg.mic_muted {
+                0.0
+            } else {
+                ((el * 3.5).sin().abs() * 0.72).clamp(0.0, 1.0)
+            },
+            jitter_ms: 6,
+            loss_permille: 0,
+            vbcable_installed: true,
+            vbcable_max_latency_samples: 1536,
+            vbcable_latency_warning: false,
+        };
         let mk = |state, msg: &str| {
             HostEvent::Status(StatusEvent {
                 lan: Default::default(),
@@ -1124,6 +1178,7 @@ impl App {
                 peer: Some("Galaxy Tab S10+".into()),
                 otp: Some("482915".into()),
                 message: Some(msg.into()),
+                mic: Some(demo_mic.clone()),
             })
         };
         let mut evs = Vec::new();
@@ -1136,6 +1191,7 @@ impl App {
                 peer: None,
                 otp: Some("482915".into()),
                 message: Some("Đang chờ thiết bị".into()),
+                mic: Some(demo_mic.clone()),
             }));
             evs.push(HostEvent::Devices {
                 items: vec![DeviceItem {
@@ -1176,6 +1232,7 @@ impl App {
                 frame_ms_mean: 17.1,
                 frame_ms_std: 2.8 + 0.4 * w.abs(),
                 frame_ms_var: 7.8 + 2.0 * w.abs(),
+                mic: Some(demo_mic.clone()),
             }));
         }
         for e in evs {
@@ -1538,6 +1595,172 @@ impl App {
         });
     }
 
+
+    /// Virtual Microphone (Android Mic → Windows VB-CABLE) controls & live telemetry.
+    fn mic_card(&mut self, ui: &mut egui::Ui, id_prefix: &str, commit_changes: bool) {
+        let before = self.cfg.clone();
+        let mic = self.mic_status.clone();
+        card(ui, |ui| {
+            // Header row + VB-CABLE installation badge + Donationware attribution
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Micro Android (Virtual Microphone)").strong());
+                let (badge_color, badge_text) = if mic.vbcable_installed {
+                    (Color32::from_rgb(52, 190, 100), "VB-CABLE: Đã cài")
+                } else {
+                    (Color32::from_rgb(235, 170, 40), "VB-CABLE: Chưa cài")
+                };
+                egui::Frame::new()
+                    .fill(badge_color.gamma_multiply(0.18))
+                    .stroke(Stroke::new(1.0_f32, badge_color))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(badge_text).size(12.5).strong().color(badge_color));
+                    });
+                if !mic.vbcable_installed && ui.small_button("Tải / cài VB-CABLE").clicked() {
+                    util::open_url(VBCABLE_URL);
+                }
+                ui.weak("Donationware — vb-cable.com");
+            });
+
+            // Red warning banner if VB-CABLE MaxLatency is at default 7168 samples (~149 ms)
+            if mic.vbcable_latency_warning {
+                let samples = if mic.vbcable_max_latency_samples > 0 {
+                    mic.vbcable_max_latency_samples
+                } else {
+                    7168
+                };
+                let est_ms = (samples as f32) / 48.0;
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(225, 70, 70).gamma_multiply(0.16))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(225, 70, 70)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(
+                            Color32::from_rgb(225, 70, 70),
+                            RichText::new(format!(
+                                "Cảnh báo độ trễ VB-CABLE: đang ở {samples} mẫu (~{est_ms:.0} ms)"
+                            ))
+                            .strong(),
+                        );
+                        ui.label(
+                            "Mở VBCABLE_ControlPanel (Run as Administrator) → Options → hạ MaxLatency xuống 1024–1536 mẫu (48000 Hz) rồi khởi động lại máy hoặc thiết bị âm thanh.",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Mở VBCABLE Control Panel").clicked() {
+                                if util::launch_vbcable_control_panel() {
+                                    self.mic_panel_hint = None;
+                                } else {
+                                    self.mic_panel_hint = Some(
+                                        "Không tìm thấy VBCABLE_ControlPanel.exe; hãy mở trong thư mục cài VB-CABLE bằng quyền Administrator hoặc tải tại vb-cable.com.".into(),
+                                    );
+                                    util::open_url(VBCABLE_URL);
+                                }
+                            }
+                            if ui.small_button("Hướng dẫn / Tải VB-CABLE").clicked() {
+                                util::open_url(VBCABLE_URL);
+                            }
+                        });
+                        if let Some(hint) = &self.mic_panel_hint {
+                            ui.weak(hint);
+                        }
+                    });
+            }
+
+            egui::Grid::new(format!("{id_prefix}_grid"))
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    // Source selector
+                    ui.label("Nguồn micro");
+                    ui.horizontal_wrapped(|ui| {
+                        for (val, label) in [
+                            ("auto", "Tự động (USB > Wi-Fi)"),
+                            ("usb", "USB"),
+                            ("lan", "Wi-Fi"),
+                            ("off", "Tắt"),
+                        ] {
+                            let sel = self.cfg.mic_mode == val;
+                            if ui.selectable_label(sel, label).clicked() && !sel {
+                                self.cfg.mic_mode = val.to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    // Quick Mute / Unmute + Live VU meter
+                    ui.label("Mức âm / Tắt tiếng");
+                    ui.horizontal(|ui| {
+                        let (mute_label, mute_fill) = if self.cfg.mic_muted {
+                            ("Đã tắt tiếng (Bật lại)", Color32::from_rgb(214, 62, 62))
+                        } else {
+                            ("Tắt tiếng nhanh", ui.visuals().widgets.inactive.weak_bg_fill)
+                        };
+                        let text_color = if self.cfg.mic_muted {
+                            Color32::WHITE
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let btn = egui::Button::new(RichText::new(mute_label).strong().color(text_color))
+                            .fill(mute_fill);
+                        if ui.add(btn).clicked() {
+                            self.cfg.mic_muted = !self.cfg.mic_muted;
+                        }
+                        let active_vu = if self.cfg.mic_muted || self.cfg.mic_mode == "off" {
+                            0.0
+                        } else {
+                            mic.vu_level.clamp(0.0, 1.0)
+                        };
+                        draw_vu_meter(ui, active_vu);
+                    });
+                    ui.end_row();
+
+                    // AEC mode selector
+                    ui.label("Khử vọng (AEC)");
+                    egui::ComboBox::from_id_salt(format!("{id_prefix}_aec"))
+                        .selected_text(mic_aec_label(&self.cfg.mic_aec_mode))
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for (val, label) in [
+                                ("software", "AEC3 phần mềm (khuyên dùng)"),
+                                ("hardware", "Hardware AEC (họp)"),
+                                ("off", "Tắt"),
+                            ] {
+                                let sel = self.cfg.mic_aec_mode == val;
+                                if ui.selectable_label(sel, label).clicked() && !sel {
+                                    self.cfg.mic_aec_mode = val.to_string();
+                                }
+                            }
+                        });
+                    ui.end_row();
+                });
+
+            // Live telemetry row
+            ui.horizontal_wrapped(|ui| {
+                let (st_color, st_text) = mic_state_display(&mic.client_state, &self.cfg.mic_mode, self.cfg.mic_muted);
+                ui.label(RichText::new(format!("Trạng thái: {st_text}")).color(st_color).strong());
+                ui.weak(format!("Nguồn đang thu: {}", mic_source_label(&mic.active_source)));
+                ui.weak(format!("Đầu vào: {}", mic_input_label(&mic.input_kind)));
+                ui.weak(format!("Jitter: {} ms", mic.jitter_ms));
+                ui.weak(format!("Mất gói: {}‰", mic.loss_permille));
+            });
+            if !mic.message.is_empty() {
+                let msg_color = match mic.client_state.as_str() {
+                    "error" => Color32::from_rgb(225, 70, 70),
+                    "paused_by_os" => Color32::from_rgb(235, 170, 40),
+                    _ => ui.visuals().weak_text_color(),
+                };
+                ui.colored_label(msg_color, &mic.message);
+            }
+            ui.weak("Trong Discord / Meet / Zoom / OBS, chọn đầu vào micro là \"CABLE Output (VB-Audio Virtual Cable)\". AEC3 phần mềm giữ nguyên chế độ loa stereo (MODE_NORMAL) trên Samsung.");
+        });
+        if commit_changes && self.cfg != before {
+            self.on_cfg_changed(&before);
+        }
+    }
+
     fn page_home(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if matches!(self.upd, UpdateState::Available(_) | UpdateState::Downloading(..) | UpdateState::Installing(_) | UpdateState::Inaccessible) {
@@ -1571,6 +1794,7 @@ impl App {
                 }
             }
             self.quick_card(ui);
+            self.mic_card(ui, "home_mic", true);
             if self.view() == View::Streaming {
                 self.stats_strip(ui);
             }
@@ -1765,6 +1989,7 @@ impl App {
                 });
                 ui.weak("Âm lượng và tắt tiếng áp dụng ngay. Đổi nguồn âm thanh áp dụng ở lần chia sẻ kế tiếp. Để tách riêng âm thanh sang tablet (tắt tiếng loa laptop), hãy chọn một thiết bị phát phụ hoặc cài VB-Cable rồi chọn ở mục Nguồn âm thanh.");
             });
+            self.mic_card(ui, "settings_mic", false);
             card(ui, |ui| {
                 ui.label(RichText::new("Hệ thống").strong());
                 if util::autostart_supported() {
@@ -1839,6 +2064,12 @@ impl App {
                 muted: self.cfg.audio_muted,
                 volume: self.cfg.audio_volume,
             });
+        }
+        if self.cfg.mic_mode != before.mic_mode
+            || self.cfg.mic_muted != before.mic_muted
+            || self.cfg.mic_aec_mode != before.mic_aec_mode
+        {
+            self.send(HostCmd::set_mic(&self.cfg.mic_mode, self.cfg.mic_muted, &self.cfg.mic_aec_mode));
         }
         if self.cfg.resolution != before.resolution {
             let (width, height) = self.cfg.resolution.unwrap_or((0, 0));
@@ -2193,6 +2424,77 @@ impl App {
     }
 }
 
+
+fn mic_aec_label(aec: &str) -> &'static str {
+    match aec {
+        "hardware" => "Hardware AEC (họp)",
+        "off" => "Tắt",
+        _ => "AEC3 phần mềm (khuyên dùng)",
+    }
+}
+
+fn mic_source_label(src: &str) -> &'static str {
+    match src {
+        "usb" => "USB",
+        "lan" => "Wi-Fi",
+        _ => "--",
+    }
+}
+
+fn mic_input_label(kind: &str) -> &'static str {
+    match kind {
+        "headset" => "Tai nghe (bypass AEC)",
+        "speaker_phone" => "Loa ngoài + Mic máy",
+        _ => "--",
+    }
+}
+
+fn mic_state_display(client_state: &str, cfg_mode: &str, cfg_muted: bool) -> (Color32, &'static str) {
+    match client_state {
+        "active" => (Color32::from_rgb(52, 190, 100), "Đang thu"),
+        "muted" => (Color32::from_rgb(235, 170, 40), "Đã tắt tiếng"),
+        "paused_by_os" => (Color32::from_rgb(235, 170, 40), "Tạm dừng bởi Android"),
+        "error" => (Color32::from_rgb(225, 70, 70), "Lỗi"),
+        "off" => (Color32::from_rgb(130, 135, 150), "Tắt"),
+        _ if cfg_mode == "off" => (Color32::from_rgb(130, 135, 150), "Tắt"),
+        _ if cfg_muted => (Color32::from_rgb(235, 170, 40), "Đã tắt tiếng"),
+        _ => (Color32::from_rgb(130, 135, 150), "Đang chờ thiết bị"),
+    }
+}
+
+/// Segmented VU meter (`0.0..=1.0`) with green / yellow / red zones.
+fn draw_vu_meter(ui: &mut egui::Ui, level: f32) {
+    let clamped = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+    let width = ui.available_width().clamp(110.0, 220.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), ui.visuals().extreme_bg_color);
+    const SEGMENTS: usize = 20;
+    let gap = 2.0_f32;
+    let pad = 3.0_f32;
+    let inner_w = (rect.width() - pad * 2.0 - gap * (SEGMENTS.saturating_sub(1) as f32)).max(1.0);
+    let seg_w = inner_w / SEGMENTS as f32;
+    let lit = (clamped * SEGMENTS as f32).round() as usize;
+    for i in 0..SEGMENTS {
+        let frac = (i + 1) as f32 / SEGMENTS as f32;
+        let on_color = if frac <= 0.6 {
+            Color32::from_rgb(52, 190, 100)
+        } else if frac <= 0.85 {
+            Color32::from_rgb(235, 170, 40)
+        } else {
+            Color32::from_rgb(225, 70, 70)
+        };
+        let fill = if i < lit { on_color } else { on_color.gamma_multiply(0.16) };
+        let x0 = rect.left() + pad + (i as f32) * (seg_w + gap);
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x0, rect.top() + pad),
+            Vec2::new(seg_w, (rect.height() - pad * 2.0).max(2.0)),
+        );
+        painter.rect_filled(seg_rect, CornerRadius::same(2), fill);
+    }
+    ui.weak(format!("{:.0}%", clamped * 100.0));
+}
+
 fn fmt_t(d: Duration) -> String {
     let s = d.as_secs();
     format!("{:02}:{:02}", s / 60, s % 60)
@@ -2337,4 +2639,21 @@ mod tests {
         assert_eq!(d.flush_now(), Some(75));
         assert_eq!(d.flush_now(), None);
     }
+
+    #[test]
+    fn mic_label_helpers() {
+        assert_eq!(mic_aec_label("software"), "AEC3 phần mềm (khuyên dùng)");
+        assert_eq!(mic_aec_label("hardware"), "Hardware AEC (họp)");
+        assert_eq!(mic_aec_label("off"), "Tắt");
+        assert_eq!(mic_source_label("usb"), "USB");
+        assert_eq!(mic_source_label("lan"), "Wi-Fi");
+        assert_eq!(mic_source_label(""), "--");
+        assert_eq!(mic_input_label("headset"), "Tai nghe (bypass AEC)");
+        assert_eq!(mic_input_label("speaker_phone"), "Loa ngoài + Mic máy");
+        assert_eq!(mic_state_display("active", "auto", false).1, "Đang thu");
+        assert_eq!(mic_state_display("paused_by_os", "auto", false).1, "Tạm dừng bởi Android");
+        assert_eq!(mic_state_display("", "off", false).1, "Tắt");
+        assert_eq!(mic_state_display("", "auto", true).1, "Đã tắt tiếng");
+    }
 }
+

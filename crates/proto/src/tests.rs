@@ -257,6 +257,36 @@ fn all_controls() -> Vec<ControlMessage> {
         ControlMessage::ExternalKeyboard { present: false },
         ControlMessage::BenchCommand { action: 1, phase: 0, secs: 90 },
         ControlMessage::BenchCommand { action: 3, phase: 255, secs: u16::MAX },
+        ControlMessage::MicConfig(MicConfig {
+            enabled: true,
+            bitrate_kbps: 48,
+            low_delay: false,
+            fec: true,
+            dtx: true,
+            aec_mode: MicAecMode::SoftwareAec3.as_u8(),
+        }),
+        ControlMessage::MicConfig(MicConfig {
+            enabled: false,
+            bitrate_kbps: 64,
+            low_delay: true,
+            fec: false,
+            dtx: false,
+            aec_mode: MicAecMode::Off.as_u8(),
+        }),
+        ControlMessage::MicState(MicState {
+            state: MicStateKind::Active.as_u8(),
+            input_kind: MicInputKind::SpeakerPhone.as_u8(),
+            message: "ok".into(),
+        }),
+        ControlMessage::MicState(MicState {
+            state: MicStateKind::PausedByOs.as_u8(),
+            input_kind: MicInputKind::Headset.as_u8(),
+            message: String::new(),
+        }),
+        ControlMessage::MicTelemetry(MicTelemetry {
+            loss_permille: 35,
+            jitter_ms: 14,
+        }),
     ]
 }
 
@@ -404,7 +434,7 @@ fn fuzz_random_bytes_never_panic() {
         for t in types {
             let _ = Packet::decode(t, &data);
         }
-        for sub in 0..=0x12u8 {
+        for sub in 0..=0x18u8 {
             let _ = InputEvent::decode_payload(sub, &data);
             let _ = ControlMessage::decode_payload(sub, &data);
         }
@@ -471,3 +501,218 @@ fn decoder_bounds_reject_truncated_and_oversized_lengths() {
     assert!(matches!(VideoPacket::decode(&vid), Err(ProtoError::Truncated { .. })));
 }
 
+#[test]
+fn audio_mono_stereo_flags_and_dtx_helpers() {
+    let stereo = AudioPacket {
+        seq_num: 1,
+        capture_ts_us: 10_000,
+        duration_ms: 10,
+        channels_rate: AUDIO_CHANNELS_RATE_STEREO_48K,
+        payload: vec![1, 2, 3, 4],
+    };
+    assert_eq!(stereo.base_channels_rate(), 0x21);
+    assert!(stereo.is_stereo_48k());
+    assert!(!stereo.is_mono_48k());
+    assert!(!stereo.is_dtx_silence());
+    assert!(!stereo.has_fec());
+    rt(&stereo, AudioPacket::encode, AudioPacket::decode);
+
+    let mono_fec = AudioPacket {
+        seq_num: 2,
+        capture_ts_us: 20_000,
+        duration_ms: 10,
+        channels_rate: AUDIO_CHANNELS_RATE_MONO_48K | AUDIO_FLAG_HAS_FEC,
+        payload: vec![0xAA; 60],
+    };
+    assert_eq!(mono_fec.base_channels_rate(), AUDIO_CHANNELS_RATE_MONO_48K);
+    assert!(mono_fec.is_mono_48k());
+    assert!(!mono_fec.is_stereo_48k());
+    assert!(mono_fec.has_fec());
+    assert!(!mono_fec.is_dtx_silence());
+    let mut wire = Vec::new();
+    mono_fec.encode(&mut wire).unwrap();
+    assert_eq!(wire.len(), AUDIO_HEADER_LEN + 60);
+    assert_eq!(wire[7], AUDIO_CHANNELS_RATE_MONO_48K | AUDIO_FLAG_HAS_FEC);
+    rt(&mono_fec, AudioPacket::encode, AudioPacket::decode);
+
+    // DTX via explicit flag bit 7
+    let dtx_flag = AudioPacket {
+        seq_num: 3,
+        capture_ts_us: 30_000,
+        duration_ms: 10,
+        channels_rate: AUDIO_CHANNELS_RATE_MONO_48K | AUDIO_FLAG_DTX_SILENCE,
+        payload: vec![0; 10],
+    };
+    assert!(dtx_flag.is_mono_48k());
+    assert!(dtx_flag.is_dtx_silence());
+    assert!(!dtx_flag.has_fec());
+
+    // DTX via Opus <= 2 byte payload even without flag bit
+    for len in [0usize, 1, 2] {
+        let dtx_short = AudioPacket {
+            seq_num: 4,
+            capture_ts_us: 40_000,
+            duration_ms: 10,
+            channels_rate: AUDIO_CHANNELS_RATE_MONO_48K,
+            payload: vec![0xF8; len],
+        };
+        assert!(dtx_short.is_dtx_silence(), "payload len {len} must count as DTX silence");
+    }
+    let non_dtx = AudioPacket {
+        seq_num: 5,
+        capture_ts_us: 50_000,
+        duration_ms: 10,
+        channels_rate: AUDIO_CHANNELS_RATE_MONO_48K,
+        payload: vec![0xF8; 3],
+    };
+    assert!(!non_dtx.is_dtx_silence());
+}
+
+#[test]
+fn mic_enums_roundtrip() {
+    for (v, e) in [
+        (0u8, MicAecMode::SoftwareAec3),
+        (1, MicAecMode::HardwareVoiceComm),
+        (2, MicAecMode::Off),
+    ] {
+        assert_eq!(e.as_u8(), v);
+        assert_eq!(MicAecMode::from_u8(v), Some(e));
+    }
+    assert_eq!(MicAecMode::from_u8(3), None);
+
+    for (v, e) in [
+        (0u8, MicStateKind::Off),
+        (1, MicStateKind::Active),
+        (2, MicStateKind::Muted),
+        (3, MicStateKind::PausedByOs),
+        (4, MicStateKind::Error),
+    ] {
+        assert_eq!(e.as_u8(), v);
+        assert_eq!(MicStateKind::from_u8(v), Some(e));
+    }
+    assert_eq!(MicStateKind::from_u8(5), None);
+
+    for (v, e) in [
+        (0u8, MicInputKind::SpeakerPhone),
+        (1, MicInputKind::Headset),
+    ] {
+        assert_eq!(e.as_u8(), v);
+        assert_eq!(MicInputKind::from_u8(v), Some(e));
+    }
+    assert_eq!(MicInputKind::from_u8(2), None);
+}
+
+#[test]
+fn mic_control_layout_and_boundaries() {
+    assert_eq!(op_code::MIC_CONFIG, 0x16);
+    assert_eq!(op_code::MIC_STATE, 0x17);
+    assert_eq!(op_code::MIC_TELEMETRY, 0x18);
+
+    // Exact wire layouts
+    let mut b = Vec::new();
+    ControlMessage::MicConfig(MicConfig {
+        enabled: true,
+        bitrate_kbps: 0x0102,
+        low_delay: true,
+        fec: false,
+        dtx: true,
+        aec_mode: MicAecMode::HardwareVoiceComm.as_u8(),
+    })
+    .encode_payload(&mut b)
+    .unwrap();
+    assert_eq!(b, [1, 1, 2, 1, 0, 1, 1]);
+
+    b.clear();
+    ControlMessage::MicTelemetry(MicTelemetry {
+        loss_permille: 0x0102,
+        jitter_ms: 0x0304,
+    })
+    .encode_payload(&mut b)
+    .unwrap();
+    assert_eq!(b, [1, 2, 3, 4]);
+
+    // MicState message at exact 128-byte limit roundtrips unchanged
+    let exact_128 = MicState {
+        state: MicStateKind::Error.as_u8(),
+        input_kind: MicInputKind::Headset.as_u8(),
+        message: "x".repeat(MIC_STATE_MSG_MAX_LEN),
+    };
+    rt(
+        &ControlPacket {
+            ctrl_seq: 9,
+            message: ControlMessage::MicState(exact_128),
+        },
+        ControlPacket::encode,
+        ControlPacket::decode,
+    );
+
+    // MicState message > 128 bytes is safely truncated on encode at UTF-8 char boundary
+    let long_utf8 = format!("{}ế", "a".repeat(MIC_STATE_MSG_MAX_LEN - 1)); // 127 + 3 = 130 bytes
+    let mut enc = Vec::new();
+    ControlPacket {
+        ctrl_seq: 10,
+        message: ControlMessage::MicState(MicState {
+            state: MicStateKind::Error.as_u8(),
+            input_kind: MicInputKind::SpeakerPhone.as_u8(),
+            message: long_utf8,
+        }),
+    }
+    .encode(&mut enc)
+    .unwrap();
+    let (decoded, _) = ControlPacket::decode(&enc).unwrap();
+    match decoded.message {
+        ControlMessage::MicState(st) => {
+            assert!(st.message.len() <= MIC_STATE_MSG_MAX_LEN);
+            assert_eq!(st.message, "a".repeat(MIC_STATE_MSG_MAX_LEN - 1));
+        }
+        other => panic!("unexpected message: {other:?}"),
+    }
+
+    // MicState decode rejects > 128 bytes, invalid UTF-8, and short buffers
+    let mut over = vec![1u8, 0u8];
+    over.resize(2 + MIC_STATE_MSG_MAX_LEN + 1, b'a');
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_STATE, &over),
+        Err(ProtoError::TooLarge { .. })
+    ));
+    assert_eq!(
+        ControlMessage::decode_payload(op_code::MIC_STATE, &[1, 0, 0xFF, 0xFE]),
+        Err(ProtoError::InvalidUtf8)
+    );
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_STATE, &[]),
+        Err(ProtoError::Truncated { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_STATE, &[1]),
+        Err(ProtoError::Truncated { .. })
+    ));
+
+    // MicConfig decode rejections: truncated, trailing, invalid bool
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_CONFIG, &[1, 0, 48, 0, 1, 1]),
+        Err(ProtoError::Truncated { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_CONFIG, &[1, 0, 48, 0, 1, 1, 0, 0]),
+        Err(ProtoError::LengthMismatch { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_CONFIG, &[2, 0, 48, 0, 1, 1, 0]),
+        Err(ProtoError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_CONFIG, &[1, 0, 48, 2, 1, 1, 0]),
+        Err(ProtoError::InvalidValue(_))
+    ));
+
+    // MicTelemetry decode rejections: truncated, trailing
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_TELEMETRY, &[0, 1, 0]),
+        Err(ProtoError::Truncated { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode_payload(op_code::MIC_TELEMETRY, &[0, 1, 0, 2, 0]),
+        Err(ProtoError::LengthMismatch { .. })
+    ));
+}

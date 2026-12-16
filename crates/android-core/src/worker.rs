@@ -9,10 +9,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rv_crypto::Keypair;
-use rv_proto::ControlMessage;
+use rv_proto::{ControlMessage, MicState};
 use rv_session::{ClientSession, DatagramIo, USB_HOST_ID};
 
-use crate::glue::{deliver_client_event, log_chunks, state, EventSink, HelloConfig, InputTranslator, UiInput};
+use crate::audio_dsp::AudioDspPipeline;
+use crate::glue::{
+    deliver_client_event, log_chunks, state, EventSink, HelloConfig, InputTranslator, UiInput,
+    AUDIO_CODEC_OPUS, AUDIO_CODEC_PCM,
+};
 
 const RX_POOL_MAX_BUFS: usize = 128;
 const RX_POOL_MAX_BUF_CAP: usize = 65_536;
@@ -29,6 +33,12 @@ pub enum Command {
     DecodeUs(u32),
     /// Upload a log file to the host as `LogChunk`s (paced by the worker loop).
     UploadLog { name: String, data: Vec<u8> },
+    /// Push 48 kHz mono s16le microphone PCM captured on Android into AEC3 + Opus uplink.
+    PushMicPcm(Vec<i16>),
+    /// Update output route so software AEC3 bypasses when a headset is connected.
+    SetMicRoute { is_headset: bool },
+    /// Report current Android microphone capture state to the host (`MicState`).
+    SendMicState(MicState),
     Shutdown,
 }
 
@@ -222,6 +232,7 @@ struct LoopState {
     video_gate_cfg: Option<(u8, u16, u16)>,
     video_gate_await_key: bool,
     rx_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    audio_dsp: AudioDspPipeline,
 }
 
 /// Process a single command; returns `true` when the worker should shut down.
@@ -288,6 +299,21 @@ fn handle_cmd<I: DatagramIo>(
             decode_us.store(us, Ordering::Relaxed);
         }
         Command::UploadLog { name, data } => st.upload.extend(log_chunks(&name, &data)),
+        Command::PushMicPcm(pcm) => {
+            for pkt in st.audio_dsp.push_mic_pcm(&pcm) {
+                if let Err(e) = client.send_audio(&pkt) {
+                    log::debug!("mic audio dropped: {e}");
+                }
+            }
+        }
+        Command::SetMicRoute { is_headset } => {
+            st.audio_dsp.set_headset_route(is_headset);
+        }
+        Command::SendMicState(mic_state) => {
+            if let Err(e) = client.send_mic_state(&mic_state) {
+                log::debug!("mic state dropped: {e}");
+            }
+        }
         Command::Shutdown => return true,
     }
     false
@@ -353,6 +379,7 @@ fn run<I: DatagramIo, S: EventSink>(
         video_gate_cfg: None,
         video_gate_await_key: true,
         rx_pool,
+        audio_dsp: AudioDspPipeline::new(),
     };
 
     loop {
@@ -433,6 +460,7 @@ fn run<I: DatagramIo, S: EventSink>(
                     timeout_reported = false;
                     st.total_dg = 0;
                     attempt = 0;
+                    st.audio_dsp.reset_on_disconnect();
                     let _ = client.start();
                 }
                 rv_session::ClientEvent::Frame(f) => {
@@ -456,8 +484,34 @@ fn run<I: DatagramIo, S: EventSink>(
                     if established_at.is_some() {
                         st.heard_since_established = true;
                     }
+                    if let rv_session::ClientEvent::Audio(a) = ev {
+                        let pts_us = i64::from(a.capture_ts_us);
+                        if let Some(pcm_bytes) = st.audio_dsp.decode_downlink_and_feed_render(&a.payload) {
+                            sink.audio(pcm_bytes, pts_us, AUDIO_CODEC_PCM);
+                        } else {
+                            sink.audio(&a.payload, pts_us, AUDIO_CODEC_OPUS);
+                        }
+                    }
+                    continue;
+                }
+                rv_session::ClientEvent::MicConfig(cfg) => {
+                    if established_at.is_some() {
+                        st.heard_since_established = true;
+                    }
+                    st.audio_dsp.apply_mic_config(cfg.clone());
+                }
+                rv_session::ClientEvent::MicTelemetry(telem) => {
+                    if established_at.is_some() {
+                        st.heard_since_established = true;
+                    }
+                    st.audio_dsp.apply_mic_telemetry(telem.clone());
                 }
                 rv_session::ClientEvent::Control(ctrl) => {
+                    if let ControlMessage::MicConfig(cfg) = ctrl {
+                        st.audio_dsp.apply_mic_config(cfg.clone());
+                    } else if let ControlMessage::MicTelemetry(telem) = ctrl {
+                        st.audio_dsp.apply_mic_telemetry(telem.clone());
+                    }
                     if established_at.is_some() {
                         st.heard_since_established = true;
                     }
@@ -479,6 +533,7 @@ fn run<I: DatagramIo, S: EventSink>(
         if now.duration_since(last_tick) >= TICK {
             last_tick = now;
             client.tick(now);
+            st.audio_dsp.feed_render_silence_if_idle();
             if established_at.is_none() && now.duration_since(last_start) >= handshake_retry_after(attempt) {
                 last_start = now;
                 attempt = attempt.saturating_add(1);
@@ -611,6 +666,12 @@ mod tests {
         fn cursor_pos(&mut self, x: i32, y: i32, visible: bool) {
             self.events.lock().unwrap().push(Outgoing::CursorPos { x, y, visible });
         }
+        fn mic_config(&mut self, cfg: &rv_proto::MicConfig) {
+            self.events.lock().unwrap().push(Outgoing::MicConfig(cfg.clone()));
+        }
+        fn mic_telemetry(&mut self, telem: &rv_proto::MicTelemetry) {
+            self.events.lock().unwrap().push(Outgoing::MicTelemetry(telem.clone()));
+        }
     }
 
     fn cfg(otp: &str) -> HelloConfig {
@@ -656,7 +717,9 @@ mod tests {
                     HostEvent::Established { .. } => {
                         host.send_control(ControlMessage::DisplayConfigChange { w: 1280, h: 800, fps: 60 }).unwrap();
                         host.send_video_frame(1, 1000, &frame, true).unwrap();
-                        host.send_audio(0, 2000, 10, 0x21, vec![9; 40]).unwrap();
+                        let mut enc = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::LowDelay).unwrap();
+                        let opus_frame = enc.encode_vec(&[500i16; 960], 400).unwrap();
+                        host.send_audio(0, 2000, 10, 0x21, opus_frame).unwrap();
                         sent_video = true;
                         w.send(Command::Input(UiInput::Touch { id: 1, x: 100, y: 200, phase: 0, pressure: 512 }));
                     }
@@ -680,7 +743,7 @@ mod tests {
         w.shutdown();
         let g = rec.events.lock().unwrap();
         assert!(g.contains(&Outgoing::Video { data: frame, pts_us: 1000, flags: 1 }));
-        assert!(g.contains(&Outgoing::Audio { data: vec![9; 40], pts_us: 2000, codec: 1 }));
+        assert!(g.iter().any(|o| matches!(o, Outgoing::Audio { data, pts_us: 2000, codec: AUDIO_CODEC_PCM } if data.len() == 480 * 2 * 2)));
         assert!(g.iter().any(|o| matches!(o, Outgoing::State { state: 10, .. })));
         assert_eq!(g.last(), Some(&Outgoing::State { state: state::CLOSED, message: None }));
     }

@@ -45,6 +45,29 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+/// Attempts to launch `VBCABLE_ControlPanel.exe` on Windows so the user can lower `MaxLatency`.
+/// Returns `true` if the executable was found and spawned.
+pub fn launch_vbcable_control_panel() -> bool {
+    #[cfg(windows)]
+    {
+        const CANDIDATES: &[&str] = &[
+            r"C:\Program Files\VB\CABLE\VBCABLE_ControlPanel.exe",
+            r"C:\Program Files (x86)\VB\CABLE\VBCABLE_ControlPanel.exe",
+            r"C:\Program Files\VB\CABLE\VBCABLE_ControlPanel_x64.exe",
+        ];
+        for path in CANDIDATES {
+            if std::path::Path::new(path).is_file() && std::process::Command::new(path).spawn().is_ok() {
+                return true;
+            }
+        }
+        std::process::Command::new("VBCABLE_ControlPanel.exe").spawn().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Programmatic app icon: blue rounded square with a white "screen" and a play wedge.
 pub fn icon_rgba(size: u32) -> Vec<u8> {
     let mut px = vec![0u8; (size * size * 4) as usize];

@@ -83,6 +83,12 @@ pub enum Command {
     /// Idle frame-rate cap while the screen is static and there is no input (0 = off).
     SetIdleFps(u32),
     SetAudio { muted: bool, volume: u32 },
+    /// Virtual microphone control (`{"cmd":"set_mic","mode":"off|auto|usb|lan","muted":false,"aec":"software|hardware|off"}`).
+    SetMic {
+        mode: Option<String>,
+        muted: Option<bool>,
+        aec: Option<String>,
+    },
     SetResolution { width: u32, height: u32 },
     RequestIdr,
     RequestLog,
@@ -139,6 +145,33 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 return Err("volume must be in 0..=200".into());
             }
             Ok(Command::SetAudio { muted, volume: vol as u32 })
+        }
+        "set_mic" => {
+            let mode = match v.get("mode") {
+                None | Some(Value::Null) => None,
+                Some(x) => {
+                    let s = x.as_str().ok_or("mode must be string")?;
+                    if !matches!(s, "off" | "auto" | "usb" | "lan") {
+                        return Err("mode must be one of off|auto|usb|lan".into());
+                    }
+                    Some(s.to_string())
+                }
+            };
+            let muted = match v.get("muted") {
+                None | Some(Value::Null) => None,
+                Some(x) => Some(x.as_bool().ok_or("muted must be bool")?),
+            };
+            let aec = match v.get("aec") {
+                None | Some(Value::Null) => None,
+                Some(x) => {
+                    let s = x.as_str().ok_or("aec must be string")?;
+                    if !matches!(s, "software" | "hardware" | "off") {
+                        return Err("aec must be one of software|hardware|off".into());
+                    }
+                    Some(s.to_string())
+                }
+            };
+            Ok(Command::SetMic { mode, muted, aec })
         }
         "set_resolution" => {
             let (w, h) = (get_u64(&v, "width")?, get_u64(&v, "height")?);
@@ -417,6 +450,24 @@ mod tests {
             Ok(Command::Connect { serial: "1-5".into() })
         );
         assert_eq!(parse_command(r#"{"cmd":"connect"}"#), Ok(Command::Connect { serial: String::new() }));
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_mic","mode":"auto","muted":false,"aec":"software"}"#),
+            Ok(Command::SetMic {
+                mode: Some("auto".into()),
+                muted: Some(false),
+                aec: Some("software".into()),
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_mic","muted":true}"#),
+            Ok(Command::SetMic {
+                mode: None,
+                muted: Some(true),
+                aec: None,
+            })
+        );
+        assert!(parse_command(r#"{"cmd":"set_mic","mode":"bluetooth"}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"set_mic","aec":"magic"}"#).is_err());
     }
 
     #[test]

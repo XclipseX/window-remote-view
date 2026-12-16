@@ -74,6 +74,12 @@ pub fn list_audio_outputs() -> Vec<AudioDevice> {
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| id.clone());
+            // Layer 3 hard-blacklist: never offer VB-CABLE as a downlink loopback capture target.
+            if crate::mic::device_guard::is_vbcable_endpoint_name(&name)
+                || crate::mic::device_guard::is_vbcable_mmdevice(&dev)
+            {
+                continue;
+            }
             let is_default = default_id.as_deref() == Some(id.as_str());
             out.push(AudioDevice { id, name, is_default });
         }
@@ -154,7 +160,7 @@ impl LoopbackCapture {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let follow_default = device_id.filter(|s| !s.is_empty()).is_none();
-            let device = match device_id.filter(|s| !s.is_empty()) {
+            let candidate = match device_id.filter(|s| !s.is_empty()) {
                 Some(id) => {
                     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
                     match enumerator.GetDevice(PCWSTR(wide.as_ptr())) {
@@ -163,6 +169,32 @@ impl LoopbackCapture {
                     }
                 }
                 None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+            };
+            // Layer 3 hard-blacklist: NEVER loopback-capture CABLE Input / VB-CABLE endpoints
+            // (prevents acoustic feedback loops when Virtual Microphone is active).
+            let device = if crate::mic::device_guard::is_vbcable_mmdevice(&candidate) {
+                crate::control::log(
+                    crate::control::Level::Warn,
+                    "audio: loopback refused VB-CABLE endpoint (anti-feedback blacklist); selecting real speaker",
+                );
+                let col = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+                let count = col.GetCount().unwrap_or(0);
+                let mut real_dev: Option<IMMDevice> = None;
+                for i in 0..count {
+                    if let Ok(d) = col.Item(i) {
+                        if !crate::mic::device_guard::is_vbcable_mmdevice(&d) {
+                            real_dev = Some(d);
+                            break;
+                        }
+                    }
+                }
+                real_dev.ok_or_else(|| {
+                    HostError::Os(
+                        "no non-VB-CABLE playback endpoint available for loopback capture".into(),
+                    )
+                })?
+            } else {
+                candidate
             };
 
             // Ask for 48 kHz stereo f32 explicitly; AUTOCONVERTPCM lets the

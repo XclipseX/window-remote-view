@@ -437,4 +437,19 @@
     <string name="update_cancel">Hủy</string>
     <string name="update_banner_title">Có bản cập nhật mới</string>
     <string name="update_banner_sub">Chạm để tải và cài đặt</string>
+
+    <!-- Micro ảo (Virtual Microphone) -->
+    <string name="mic_notif_channel_name">Micro ảo (Virtual Microphone)</string>
+    <string name="mic_notif_channel_desc">Giữ luồng thu âm micro hoạt động ổn định khi kết nối với Windows</string>
+    <string name="mic_notif_title_active">Remote View — Micro đang bật</string>
+    <string name="mic_notif_title_muted">Remote View — Micro đang tắt tiếng</string>
+    <string name="mic_notif_title_paused">Remote View — Micro tạm dừng (OS)</string>
+    <string name="mic_notif_body_speaker">Đang thu qua micro máy (AEC3 phần mềm)</string>
+    <string name="mic_notif_body_headset">Đang thu qua tai nghe (tự bypass AEC3)</string>
+    <string name="mic_notif_action_mute">Tắt tiếng</string>
+    <string name="mic_notif_action_unmute">Bật tiếng</string>
+    <string name="mic_notif_action_stop">Tắt mic</string>
+    <string name="settings_mic_samsung_title">Lưu ý pin Samsung (One UI) cho Micro ảo</string>
+    <string name="settings_mic_samsung_body">Để One UI không đóng băng luồng micro khi tắt màn hình, hãy vào Cài đặt ứng dụng &gt; Pin và chọn "Không hạn chế" (Unrestricted).</string>
+    <string name="settings_mic_samsung_button">Mở cài đặt pin ứng dụng</string>
 </resources>

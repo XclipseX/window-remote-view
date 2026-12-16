@@ -93,6 +93,7 @@ Protocol differences (all additive):
 {"cmd":"connect","serial":"1-5"}
 {"cmd":"bench","action":"start"}
 {"cmd":"bench","action":"phase","name":"gradient","variant":"B","amf_input":"bgra","game_priority":false}
+{"cmd":"set_mic","mode":"off|auto|usb|lan","muted":false,"aec":"software|hardware|off"}
 {"cmd":"bench","action":"stop"}
 {"cmd":"stop"}
 ```
@@ -242,3 +243,31 @@ the beacon source IP when it is on one of its own subnets, else the advertised I
   (video token bucket 4x bitrate in 160..600 Mbps, control/audio/handshake unpaced) by `rv-lan-pacer`.
 * Client re-sends the handshake msg3 up to 3x (300 ms apart) until the host answers; the host ignores
   duplicates silently.
+
+## Virtual Microphone (Android Mic -> Windows, Phase 1 MVP)
+
+**stdin** `{"cmd":"set_mic","mode":"off|auto|usb|lan","muted":false,"aec":"software|hardware|off"}`:
+* All fields after `cmd` are optional (omitted fields keep their current value).
+* `mode`: `off` (disabled), `auto` (Single Active Mic Source: prefers USB over LAN in `--both`, automatic failover with 10 ms linear crossfade to `0.0`), `usb`, or `lan`.
+* `muted`: boolean mute toggle (immediately zeroes host output and sends `MicConfig(enabled=false)`).
+* `aec`: `software` (Rust AEC3 in `android-core`, default), `hardware` (`VOICE_COMMUNICATION` fallback), or `off`.
+
+**stdout** `status.mic` (additive object included on every `status` event):
+```json
+"mic": {
+  "mode": "auto",
+  "active_source": "usb",
+  "muted": false,
+  "aec_mode": "software",
+  "client_state": "active",
+  "input_kind": "speaker_phone",
+  "message": "",
+  "vu_level": 0.0,
+  "jitter_ms": 0,
+  "loss_permille": 0,
+  "vbcable_installed": false,
+  "vbcable_max_latency_samples": 0,
+  "vbcable_latency_warning": false
+}
+```
+* `vbcable_latency_warning` is `true` whenever VB-CABLE is installed and its `MaxLatency` registry value is `>= 4096` samples (including the factory default `7168` samples ≈ 149 ms); the GUI warns the user and guides lowering it to `1024–1536` samples.

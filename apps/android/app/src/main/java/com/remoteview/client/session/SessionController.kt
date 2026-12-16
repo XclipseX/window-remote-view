@@ -16,7 +16,15 @@ import com.remoteview.client.NativeBridge
 import com.remoteview.client.NativeInputSink
 import com.remoteview.client.RvLog
 import com.remoteview.client.StreamSettings
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import com.remoteview.client.audio.AudioPlayer
+import com.remoteview.client.audio.AudioRouteClassifier
+import com.remoteview.client.audio.AudioRouteMonitor
+import com.remoteview.client.audio.MicCapture
+import com.remoteview.client.audio.MicConfig
+import com.remoteview.client.service.RemoteViewSessionService
 import com.remoteview.client.bench.HostBench
 import com.remoteview.client.decoder.DecoderPolicy
 import com.remoteview.client.decoder.LowLatencyDecoder
@@ -50,7 +58,18 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/** Nối decoder + presenter + watchdog + ADPF + input với nhau cho một phiên. */
+/** Trạng thái Virtual Microphone hiện tại trong phiên (UI/chẩn đoán có thể quan sát). */
+data class MicUiState(
+    val state: Int = MicCapture.STATE_OFF,
+    val muted: Boolean = false,
+    val isHeadset: Boolean = false,
+    val aecMode: Int = MicCapture.AEC_MODE_SOFTWARE_AEC3,
+    val lossPermille: Int = 0,
+    val jitterMs: Int = 0,
+    val message: String = "",
+)
+
+/** Nối decoder + presenter + watchdog + ADPF + input + Virtual Mic với nhau cho một phiên. */
 class SessionController(
     private val activity: Activity,
     private val settings: StreamSettings,
@@ -130,6 +149,27 @@ class SessionController(
     var onEstablished: (() -> Unit)? = null
     /** Gọi trên main thread khi AOA mở nhưng không nhận được byte nào và phát hiện ADB reverse đang chờ trên host. */
     var onAoaSilentFallback: ((AdbReverseLink) -> Unit)? = null
+    /** Kiểm tra MainActivity có đang ở trạng thái resumed hay không (tuân thủ While-In-Use Android 14–17). */
+    var isActivityResumed: () -> Boolean = { false }
+    /** Yêu cầu MainActivity mở hộp thoại xin quyền RECORD_AUDIO (+ POST_NOTIFICATIONS trên Android 13+). */
+    var onRequestMicPermission: (() -> Unit)? = null
+
+    private val _micState = MutableStateFlow(MicUiState())
+    val micState: StateFlow<MicUiState> = _micState
+    private var micCapture: MicCapture? = null
+    private var audioRouteMonitor: AudioRouteMonitor? = null
+    @Volatile private var lastMicConfig: MicConfig? = null
+    @Volatile private var micMuted = false
+    @Volatile private var micUserStopped = false
+    @Volatile private var micPermissionRequested = false
+    private val micServiceListener = object : RemoteViewSessionService.ActionListener {
+        override fun onToggleMuteFromNotification() {
+            mainHandler.post { toggleMuteMic() }
+        }
+        override fun onStopMicFromNotification() {
+            mainHandler.post { stopMicFromUser() }
+        }
+    }
 
     @Volatile private var established = false
     /** true khi đã bắt tay xong (có handle + state ESTABLISHED): dùng cho nút "Gửi log lên máy tính". */
@@ -1203,6 +1243,11 @@ class SessionController(
                 if (NativeBridge.available && h != 0L) NativeBridge.nativeRequestKeyFrame(h)
                 armConfigFallback()
                 if (surface != null && videoStarted) refreshAdpf() // TID luồng Rust đã có sau nativeConnect
+                audioRouteMonitor?.let { mon ->
+                    if (NativeBridge.available && h != 0L) {
+                        runCatching { NativeBridge.nativeSetMicRoute(h, mon.isHeadset) }
+                    }
+                }
                 onEstablished?.invoke()
             }
             NativeBridge.STATE_DISPLAY_CONFIG -> {
@@ -1293,7 +1338,247 @@ class SessionController(
         }
     }
 
-    /** Activity ra nền (onStop): dừng âm thanh (surface bị hủy -> video cũng dừng). */
+    // ---------------------------------------------------------------- Virtual Microphone
+
+    /** Callback từ thread `rv-session` của Rust khi host gửi `MIC_CONFIG (0x16)`. */
+    fun onMicConfig(
+        enabled: Boolean,
+        bitrateKbps: Int,
+        lowDelay: Boolean,
+        fec: Boolean,
+        dtx: Boolean,
+        aecMode: Int,
+    ) {
+        val gen = nativeGeneration.get()
+        val cfg = MicConfig(
+            enabled = enabled,
+            bitrateKbps = bitrateKbps,
+            lowDelay = lowDelay,
+            fec = fec,
+            dtx = dtx,
+            aecMode = aecMode,
+        )
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (!released && gen == nativeGeneration.get()) handleMicConfig(cfg)
+        } else {
+            mainHandler.post {
+                if (!released && gen == nativeGeneration.get()) handleMicConfig(cfg)
+            }
+        }
+    }
+
+    /** Callback từ thread `rv-session` của Rust khi host gửi `MIC_TELEMETRY (0x18)`. */
+    fun onMicTelemetry(lossPermille: Int, jitterMs: Int) {
+        if (released) return
+        _micState.value = _micState.value.copy(
+            lossPermille = lossPermille,
+            jitterMs = jitterMs,
+        )
+    }
+
+    /** Kết quả xin quyền `RECORD_AUDIO` từ [com.remoteview.client.MainActivity]. */
+    fun onMicPermissionResult(audioGranted: Boolean) {
+        if (released) return
+        if (audioGranted) {
+            val cfg = lastMicConfig
+            if (cfg != null && cfg.enabled && !micUserStopped) {
+                handleMicConfig(cfg)
+            }
+        } else {
+            RvLog.w("mic: người dùng từ chối quyền RECORD_AUDIO")
+            val msg = "Chưa cấp quyền ghi âm (RECORD_AUDIO) trên Android"
+            _micState.value = _micState.value.copy(state = MicCapture.STATE_ERROR, message = msg)
+            sendMicStateToNative(MicCapture.STATE_ERROR, msg)
+        }
+    }
+
+    /** Gọi từ `MainActivity.onResume()`: kích hoạt Foreground Service nếu mic đang chờ While-In-Use. */
+    fun onActivityResumed() {
+        if (released) return
+        val cap = micCapture
+        if (cap != null && cap.isRunning && !RemoteViewSessionService.isRunning) {
+            RemoteViewSessionService.startOrUpdate(
+                context = activity,
+                isActivityResumed = true,
+                muted = micMuted,
+                pausedByOs = _micState.value.state == MicCapture.STATE_PAUSED_BY_OS,
+                isHeadset = audioRouteMonitor?.isHeadset == true,
+            )
+        }
+    }
+
+    /** Tắt/bật tiếng micro nhanh (từ thông báo hoặc UI). */
+    fun toggleMuteMic() {
+        if (released) return
+        micMuted = !micMuted
+        micCapture?.setMuted(micMuted)
+        _micState.value = _micState.value.copy(muted = micMuted)
+        if (RemoteViewSessionService.isRunning) {
+            RemoteViewSessionService.startOrUpdate(
+                context = activity,
+                isActivityResumed = isActivityResumed(),
+                muted = micMuted,
+                pausedByOs = _micState.value.state == MicCapture.STATE_PAUSED_BY_OS,
+                isHeadset = audioRouteMonitor?.isHeadset == true,
+            )
+        }
+    }
+
+    /** Người dùng bấm "Tắt mic" trên thông báo: dừng thu âm và báo `MicState::Off` lên host. */
+    fun stopMicFromUser() {
+        if (released) return
+        micUserStopped = true
+        stopMicInternal(reason = "Đã tắt mic từ thông báo Android")
+    }
+
+    private fun handleMicConfig(cfg: MicConfig) {
+        RvLog.i(
+            "mic: nhận MicConfig enabled=${cfg.enabled} bitrate=${cfg.bitrateKbps}kbps " +
+                "lowDelay=${cfg.lowDelay} fec=${cfg.fec} dtx=${cfg.dtx} aecMode=${cfg.aecMode}",
+        )
+        lastMicConfig = cfg
+        _micState.value = _micState.value.copy(aecMode = cfg.aecMode)
+        if (!cfg.enabled) {
+            micUserStopped = false
+            stopMicInternal(reason = "")
+            return
+        }
+        micUserStopped = false
+        val hasAudioPerm = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasAudioPerm) {
+            if (!micPermissionRequested) {
+                micPermissionRequested = true
+                RvLog.i("mic: chưa có quyền RECORD_AUDIO -> yêu cầu người dùng cấp quyền")
+                onRequestMicPermission?.invoke()
+            } else {
+                val msg = "Chưa cấp quyền ghi âm (RECORD_AUDIO) trên Android"
+                _micState.value = _micState.value.copy(state = MicCapture.STATE_ERROR, message = msg)
+                sendMicStateToNative(MicCapture.STATE_ERROR, msg)
+            }
+            return
+        }
+
+        val monitor = audioRouteMonitor ?: AudioRouteMonitor(activity) { isHeadset ->
+            mainHandler.post {
+                if (released) return@post
+                _micState.value = _micState.value.copy(isHeadset = isHeadset)
+                val h = nativeHandle
+                if (NativeBridge.available && h != 0L) {
+                    runCatching { NativeBridge.nativeSetMicRoute(h, isHeadset) }
+                }
+                if (RemoteViewSessionService.isRunning) {
+                    RemoteViewSessionService.startOrUpdate(
+                        context = activity,
+                        isActivityResumed = isActivityResumed(),
+                        muted = micMuted,
+                        pausedByOs = _micState.value.state == MicCapture.STATE_PAUSED_BY_OS,
+                        isHeadset = isHeadset,
+                    )
+                }
+                val cur = _micState.value
+                if (cur.state != MicCapture.STATE_OFF) {
+                    sendMicStateToNative(cur.state, cur.message)
+                }
+            }
+        }.also {
+            audioRouteMonitor = it
+            it.start()
+        }
+
+        val isHeadset = monitor.isHeadset
+        _micState.value = _micState.value.copy(isHeadset = isHeadset)
+        val h = nativeHandle
+        if (NativeBridge.available && h != 0L) {
+            runCatching { NativeBridge.nativeSetMicRoute(h, isHeadset) }
+        }
+
+        RemoteViewSessionService.actionListener = micServiceListener
+        RemoteViewSessionService.startOrUpdate(
+            context = activity,
+            isActivityResumed = isActivityResumed(),
+            muted = micMuted,
+            pausedByOs = false,
+            isHeadset = isHeadset,
+        )
+
+        val existing = micCapture
+        if (existing == null) {
+            val cap = MicCapture(
+                context = activity,
+                onPcmFrame = { pcm, len ->
+                    val handle = nativeHandle
+                    if (!released && NativeBridge.available && handle != 0L) {
+                        runCatching { NativeBridge.nativePushMicPcm(handle, pcm, len) }
+                    }
+                },
+                onStateChanged = { state, msg ->
+                    mainHandler.post {
+                        if (!released) onMicCaptureStateChanged(state, msg)
+                    }
+                },
+            )
+            micCapture = cap
+            if (!cap.start(cfg.aecMode, micMuted)) {
+                micCapture = null
+                RemoteViewSessionService.stop(activity)
+            }
+        } else {
+            if (!existing.isRunning) {
+                existing.start(cfg.aecMode, micMuted)
+            } else {
+                existing.updateAecMode(cfg.aecMode)
+            }
+        }
+    }
+
+    private fun onMicCaptureStateChanged(state: Int, message: String) {
+        val pausedByOs = state == MicCapture.STATE_PAUSED_BY_OS
+        val muted = state == MicCapture.STATE_MUTED || micMuted
+        _micState.value = _micState.value.copy(
+            state = state,
+            muted = muted,
+            message = message,
+        )
+        sendMicStateToNative(state, message)
+        if (state == MicCapture.STATE_OFF || state == MicCapture.STATE_ERROR) {
+            RemoteViewSessionService.stop(activity)
+        } else if (RemoteViewSessionService.isRunning || isActivityResumed()) {
+            RemoteViewSessionService.startOrUpdate(
+                context = activity,
+                isActivityResumed = isActivityResumed(),
+                muted = muted,
+                pausedByOs = pausedByOs,
+                isHeadset = audioRouteMonitor?.isHeadset == true,
+            )
+        }
+    }
+
+    private fun sendMicStateToNative(state: Int, message: String) {
+        val h = nativeHandle
+        if (!NativeBridge.available || h == 0L) return
+        val inputKind = AudioRouteClassifier.inputKindForRoute(audioRouteMonitor?.isHeadset == true)
+        runCatching { NativeBridge.nativeSendMicState(h, state, inputKind, message) }
+            .onFailure { RvLog.w("mic: nativeSendMicState lỗi", it) }
+    }
+
+    private fun stopMicInternal(reason: String) {
+        val hadMic = micCapture != null || audioRouteMonitor != null || RemoteViewSessionService.isRunning
+        micCapture?.stop(reason)
+        micCapture = null
+        audioRouteMonitor?.stop()
+        audioRouteMonitor = null
+        if (RemoteViewSessionService.actionListener === micServiceListener) {
+            RemoteViewSessionService.actionListener = null
+        }
+        RemoteViewSessionService.stop(activity)
+        _micState.value = _micState.value.copy(state = MicCapture.STATE_OFF, message = reason)
+        if (hadMic) {
+            sendMicStateToNative(MicCapture.STATE_OFF, reason)
+        }
+    }
+
+    /** Activity ra nền (onStop): dừng âm thanh (surface bị hủy -> video cũng dừng); Virtual Mic chạy tiếp qua FGS nếu đang bật. */
     fun onAppBackground() {
         audio?.stop(); audio = null
     }
@@ -1329,6 +1614,7 @@ class SessionController(
         mods.releaseAll()
         hardKb.stop()
         mainHandler.removeCallbacksAndMessages(null)
+        stopMicInternal(reason = "")
         onSurfaceDestroyed()
         audio?.stop(); audio = null
         val oldLink: DatagramLink?

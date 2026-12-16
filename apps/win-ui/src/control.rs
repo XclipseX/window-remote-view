@@ -1,6 +1,14 @@
 //! Protocol between the UI and `rv-host --json-status` (JSON lines).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn null_to_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -24,6 +32,38 @@ pub enum Link {
     None,
 }
 
+/// Virtual Microphone status reported by the host (additive; absent on older hosts).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct MicStatus {
+    #[serde(deserialize_with = "null_to_default")]
+    pub mode: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub active_source: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub muted: bool,
+    #[serde(deserialize_with = "null_to_default")]
+    pub aec_mode: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub client_state: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub input_kind: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub message: String,
+    #[serde(deserialize_with = "null_to_default")]
+    pub vu_level: f32,
+    #[serde(deserialize_with = "null_to_default")]
+    pub jitter_ms: u16,
+    #[serde(deserialize_with = "null_to_default")]
+    pub loss_permille: u16,
+    #[serde(deserialize_with = "null_to_default")]
+    pub vbcable_installed: bool,
+    #[serde(deserialize_with = "null_to_default")]
+    pub vbcable_max_latency_samples: u32,
+    #[serde(deserialize_with = "null_to_default")]
+    pub vbcable_latency_warning: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct StatusEvent {
     /// Wi-Fi/LAN health reported by the host (additive; absent on older hosts).
@@ -38,6 +78,9 @@ pub struct StatusEvent {
     pub otp: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// Virtual Microphone telemetry/state reported by the host (additive; absent on older hosts).
+    #[serde(default)]
+    pub mic: Option<MicStatus>,
 }
 
 /// Wi-Fi/LAN info added to `status` events (all optional for backward compatibility).
@@ -88,6 +131,9 @@ pub struct StatsEvent {
     pub frame_ms_std: f32,
     #[serde(default)]
     pub frame_ms_var: f32,
+    /// Optional Virtual Microphone telemetry piggybacked on live stats ticks.
+    #[serde(default)]
+    pub mic: Option<MicStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -168,6 +214,7 @@ pub enum HostEvent {
     Devices { items: Vec<DeviceItem> },
     Log { level: LogLevel, msg: String },
     Bench(BenchEvent),
+    Mic(MicStatus),
 }
 
 /// Commands sent to the host on stdin.
@@ -178,6 +225,7 @@ pub enum HostCmd {
     SetFps { fps: u32 },
     SetIdleFps { fps: u32 },
     SetAudio { muted: bool, volume: u32 },
+    SetMic { mode: String, muted: bool, aec: String },
     SetResolution { width: u32, height: u32 },
     RequestIdr,
     RequestLog,
@@ -214,6 +262,14 @@ pub enum HostCmd {
 }
 
 impl HostCmd {
+    pub fn set_mic(mode: &str, muted: bool, aec: &str) -> Self {
+        HostCmd::SetMic {
+            mode: mode.to_string(),
+            muted,
+            aec: aec.to_string(),
+        }
+    }
+
     pub fn bench(action: &'static str) -> Self {
         HostCmd::Bench { action, name: None, variant: None, amf_input: None, game_priority: None, amf_pipeline: None, amf_depth: None, gpu_sync: None, intra_refresh_frames: None, amf_drain: None }
     }
@@ -244,6 +300,42 @@ mod tests {
                 assert_eq!(s.link, Link::Usb);
                 assert_eq!(s.peer, None);
                 assert_eq!(s.otp.as_deref(), Some("123456"));
+                assert_eq!(s.mic, None);
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_status_with_mic() {
+        let l = r#"{"event":"status","state":"streaming","link":"usb","peer":"Tab S10+","mic":{"mode":"auto","active_source":"usb","muted":false,"aec_mode":"software","client_state":"active","input_kind":"speaker_phone","message":"","vu_level":0.42,"jitter_ms":8,"loss_permille":5,"vbcable_installed":true,"vbcable_max_latency_samples":7168,"vbcable_latency_warning":true}}"#;
+        match parse_event(l) {
+            Some(HostEvent::Status(s)) => {
+                let m = s.mic.expect("mic status present");
+                assert_eq!(m.mode, "auto");
+                assert_eq!(m.active_source, "usb");
+                assert!(!m.muted);
+                assert_eq!(m.aec_mode, "software");
+                assert_eq!(m.client_state, "active");
+                assert_eq!(m.input_kind, "speaker_phone");
+                assert!((m.vu_level - 0.42).abs() < 1e-5);
+                assert_eq!(m.jitter_ms, 8);
+                assert_eq!(m.loss_permille, 5);
+                assert!(m.vbcable_installed);
+                assert_eq!(m.vbcable_max_latency_samples, 7168);
+                assert!(m.vbcable_latency_warning);
+            }
+            o => panic!("{o:?}"),
+        }
+        // Partial / null fields inside mic still parse cleanly.
+        let partial = r#"{"event":"status","state":"waiting","mic":{"mode":"off","active_source":null,"message":null}}"#;
+        match parse_event(partial) {
+            Some(HostEvent::Status(s)) => {
+                let m = s.mic.expect("partial mic status");
+                assert_eq!(m.mode, "off");
+                assert_eq!(m.active_source, "");
+                assert_eq!(m.message, "");
+                assert!(!m.vbcable_installed);
             }
             o => panic!("{o:?}"),
         }
@@ -325,6 +417,10 @@ mod tests {
     #[test]
     fn cmd_lines() {
         assert_eq!(HostCmd::SetQuality { quality: 80 }.to_line(), "{\"cmd\":\"set_quality\",\"quality\":80}\n");
+        assert_eq!(
+            HostCmd::set_mic("auto", false, "software").to_line(),
+            "{\"cmd\":\"set_mic\",\"mode\":\"auto\",\"muted\":false,\"aec\":\"software\"}\n"
+        );
         assert_eq!(HostCmd::RequestIdr.to_line(), "{\"cmd\":\"request_idr\"}\n");
         assert_eq!(HostCmd::RequestLog.to_line(), "{\"cmd\":\"request_log\"}\n");
         assert_eq!(HostCmd::NewOtp.to_line(), "{\"cmd\":\"new_otp\"}\n");

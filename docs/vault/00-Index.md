@@ -1,6 +1,6 @@
 ---
 type: index
-updated: 2026-12-14
+updated: 2026-12-16
 ---
 # Project Index (Map of Content)
 
@@ -43,6 +43,7 @@ updated: 2026-12-14
 - [[bugs/2026-12-09-usb-aoa-2d01-driver-ok-false-positive-and-adb-fallback]] – USB AOA `18D1:2D01` (bật Gỡ lỗi USB) báo `Input/Output Error`/`Access denied`, GUI tưởng `driver_ok=true`, dự phòng ADB reverse lệch kênh
 
 ## Recent sessions
+- [[sessions/2026-12-16]] (triển khai Virtual Microphone GĐ1 MVP: `rv-proto` v2 mic opcodes/flags, `sonora` AEC3 + `MODE_NORMAL`, Android FGS + `MicCapture`/`AudioRouteMonitor`, Windows `VirtualMicSink`/`WasapiCableSink` + `device_guard` + Jitter/Drift/Failover, UI `Micro Android` trong `win-ui`)
 - [[../handoff/11-PROMPT-GEMINI-VIRTUAL-MIC-MVP]] – prompt triển khai GĐ1 Virtual Microphone Android → Windows 11 (VB-CABLE + `sonora` AEC3 + `libopus` + `device_guard`, dựa trên [[../handoff/10-PROMPT-DEEP-RESEARCH-ANDROID-MIC]])
 - [[sessions/2026-12-14]] (sửa màn đen 0 khung giải mã: bỏ chặn vĩnh viễn AMF HEVC, chèn CSD Annex-B in-band vào mọi IDR + quét NAL `is_key`, cắt vòng lặp LTPO 60↔120 Hz & cập nhật rate tại chỗ, epoch gating + ReplayWindow 4096, cố định ADB reverse listener + AOA `MI_00`, tối ưu Zero-GPU-Impact)
 - [[sessions/2026-12-09]] (sửa lỗi USB AOA `18D1:2D01` thiếu WinUSB `MI_00` + tự dự phòng ADB reverse trên Android)
