@@ -1,0 +1,143 @@
+# Log Android (Galaxy Tab S10+), chủ máy dán ngày 2026-12-11, build có commit baa2b26 + 07085a2 + 10ced7e + 8e901cf.
+# Các dòng "decoder caps: c2.mtk.avc.decoder.lowlatency main10=true vendor=[...]" lặp lại nguyên văn đã được rút gọn thành "decoder caps: <danh sách vendor key MTK, giống nhau mọi lần>".
+20:21:11.072 I RvApp.onCreate pid=8426
+20:21:11.140 I quyền mạng (onCreate): sdk=37 thiếu=không
+20:21:11.150 I MainActivity.onCreate, API 37, native=true, intent=android.intent.action.MAIN
+20:21:11.159 I LAN: gắn tiến trình vào mạng Wi-Fi/Ethernet (116), mặc định=118, ok=false
+20:21:11.166 I accessory đang cắm: desc='ASUS-VIVOBOOK-S' serial=hợp lệ auto=true
+20:21:11.166 I startUsbDisplay: accessory=true otpTựĐộng=true
+20:21:11.167 I LinkSelector -> Usb
+20:21:11.188 I bàn phím vật lý trên thiết bị: không
+20:21:11.189 I attachLink: aoa, native=true, otp=tự động
+20:21:11.189 I AOA: tìm thấy accessory 'RemoteView/RemoteViewHost' desc='ASUS-VIVOBOOK-S' ver='2'
+20:21:11.190 I AOA: đã đăng ký receiver (API 37)
+20:21:11.191 I AOA: đã có quyền, mở accessory
+20:21:11.192 I AOA: openAccessory OK (fd=136)
+20:21:11.195 I [aoa] stream mở, bắt đầu thread ghi và tạo phiên
+20:21:11.196 I liên kết aoa đã mở -> tạo phiên native
+20:21:11.266 I nativeConnectLink -> handle=1
+20:21:11.267 I [aoa] đã ghi datagram #1 54B
+20:21:11.279 I adpf: đăng ký tids=[8477] active=true targetMs=8.333333
+20:21:11.407 I native state=0 msg=
+20:21:13.276 I adpf: đóng (không có khung 1997ms)
+20:21:14.770 W AOA: không nhận phản hồi (0 byte, lần kiểm tra #1) nhưng phát hiện ADB reverse -> chuyển sang ADB reverse
+20:21:14.771 W usb: mất liên kết (AOA không phản hồi, chuyển sang ADB reverse) -> giữ phiên, chờ nối lại
+20:21:14.771 W [aoa] đóng liên kết: chủ động
+20:21:14.773 I attachLink: adb, native=true, otp=tự động
+20:21:14.774 I liên kết adb đã mở -> tạo phiên native
+20:21:14.790 I nativeConnectLink -> handle=2
+20:21:14.837 I native state=1 msg=
+20:21:14.841 I native state=10 msg=2800x1752@60
+20:21:14.842 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:21:14.872 I decoder caps: <danh sách vendor key MTK>
+20:21:14.898 I decoder tier='mtk-0' applied=[latency=1,color=709/sdr,vendor.mtk.vdec.cpu.boost.mode.value=1,vendor.mtk.ext.vdec.vpp.disabled.value=1,vendor.mtk.ext.vdec.vpp.motion.intpl.disabled.value=1,vendor.mtk.ext.vdec.vpp.quality.tuner.disabled.value=1,vendor.mtk.ext.vdec.vpp.resolution.scaler.disabled.value=1]
+20:21:14.899 I decoder caps: c2.mtk.avc.decoder.lowlatency 2800x1752 achievable fps=[47.90025974025974, 105.12623376623377] supported fps=[1.0, 217.0348051948052] (yêu cầu 60)
+20:21:14.899 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=8567
+20:21:14.921 I native state=14 msg=1
+20:21:14.921 I laptop báo bàn phím rời: có
+20:21:16.134 I native state=10 msg=2800x1752@120
+20:21:16.135 I native state=11 msg=h264 2800x1752@120 59919kbps
+20:21:16.185 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@120 tid=8606
+20:21:16.254 I decoder output format: mime=video/raw 2800x1752 color-format=2130708361 color-range=2(limited) color-standard=1 color-transfer=3 crop=0,0,2799,1751
+20:21:16.784 I display: BỎ ghim mode (rate=0,0 fps < 45.0 trong 1002ms) -> mode=1 60.0Hz refreshRate=60.0 pref=0
+20:21:17.523 I native state=10 msg=2800x1752@60
+20:21:17.523 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:21:17.585 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=8630
+20:21:17.938 I native state=14 msg=1
+20:21:18.036 W chờ keyframe 250ms (lần xin lại #1) -> xin IDR
+20:21:18.479 W decoder: backlog 8 khung (cũ nhất 863ms) -> bỏ 4 khung trước IDR gần nhất, giữ 4
+20:21:18.537 W chờ keyframe 751ms (lần xin lại #2) -> xin IDR
+20:21:18.856 W decoder: backlog 8 khung (cũ nhất 757ms) -> bỏ 5 khung trước IDR gần nhất, giữ 3
+20:21:19.539 W chờ keyframe 1753ms (lần xin lại #3) -> xin IDR
+20:21:19.700 W decoder: backlog 12 khung (cũ nhất 1125ms) -> bỏ 11 khung trước IDR gần nhất, giữ 1
+20:21:20.541 W chờ keyframe 2755ms (lần xin lại #4) -> xin IDR
+20:21:20.726 W decoder: backlog 12 khung (cũ nhất 1119ms) -> bỏ 11 khung trước IDR gần nhất, giữ 1
+20:21:21.543 W chờ keyframe 3757ms (lần xin lại #5) -> xin IDR
+20:21:21.667 W decoder: backlog 11 khung (cũ nhất 992ms) -> bỏ 10 khung trước IDR gần nhất, giữ 1
+20:21:21.795 W tự phục hồi hình #1: 4209ms không có khung giải mã (decoder=c2.mtk.avc.decoder.lowlatency started=true cfg=2800x1752@60 framesSubmitted=45 in=0 out=0 dropped=41) -> xin IDR + flush decoder
+20:21:21.889 I decoder output format: mime=video/raw 1278x800 color-format=2130708361 color-range=2(limited) color-standard=1 color-transfer=3 crop=0,0,1277,799
+20:21:22.059 I tự phục hồi hình: đã có khung giải mã trở lại sau 1 lần thử
+20:21:37.802 I LAN: gắn tiến trình vào mạng Wi-Fi/Ethernet (116), mặc định=118, ok=false
+20:21:37.865 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=8760
+20:21:38.250 I native state=4 msg=
+20:21:39.028 I native state=1 msg=
+20:21:39.034 I native state=4 msg=
+20:21:39.047 I native state=1 msg=
+20:21:39.052 I native state=10 msg=2800x1752@60
+20:21:39.053 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:21:40.450 I native state=10 msg=2800x1752@120
+20:21:40.450 I native state=11 msg=h264 2800x1752@120 59919kbps
+20:21:40.532 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@120 tid=8849
+20:21:41.349 I endSession
+--- Chủ máy chuyển sang LAN ---
+20:21:42.012 I connectLan: target=10.199.149.252:47800, native=true, otp=đã nhập
+20:21:42.015 I LAN: gắn tiến trình vào mạng cùng subnet với 10.199.149.252 (116), mặc định=118, ok=false
+20:21:42.045 I nativeConnect(10.199.149.252:47800) -> handle=3
+20:21:42.222 I native state=1 msg=
+20:21:42.222 I native state=10 msg=2800x1752@60
+20:21:42.223 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:21:42.274 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=8892
+20:21:42.280 I native state=14 msg=1
+20:21:42.840 W chờ keyframe 251ms (lần xin lại #1) -> xin IDR
+20:21:43.340 W chờ keyframe 751ms (lần xin lại #2) -> xin IDR
+20:21:43.432 I native state=10 msg=2800x1752@120
+20:21:43.432 I native state=11 msg=h264 2800x1752@120 59919kbps
+20:21:43.504 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@120 tid=8914
+20:21:43.560 I decoder output format: mime=video/raw 2800x1752 ...
+20:21:44.927 I native state=10 msg=2800x1752@60
+20:21:44.928 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:21:45.014 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=8940
+20:21:45.170 I native state=14 msg=1
+20:21:45.343 W chờ keyframe 250ms (lần xin lại #1) -> xin IDR
+20:21:45.844 W chờ keyframe 751ms (lần xin lại #2) -> xin IDR
+20:21:45.878 W decoder: backlog 8 khung (cũ nhất 844ms) -> bỏ 6 khung trước IDR gần nhất, giữ 2
+20:21:46.376 W decoder: backlog 8 khung (cũ nhất 679ms) -> bỏ 4 khung trước IDR gần nhất, giữ 4
+20:21:46.848 W chờ keyframe 1755ms (lần xin lại #3) -> xin IDR
+20:21:47.026 W decoder: backlog 11 khung (cũ nhất 1013ms) -> bỏ 10 khung trước IDR gần nhất, giữ 1
+20:21:47.876 W chờ keyframe 2783ms (lần xin lại #4) -> xin IDR
+20:21:48.083 W decoder: backlog 12 khung (cũ nhất 1145ms) -> bỏ 11 khung trước IDR gần nhất, giữ 1
+20:21:48.877 W chờ keyframe 3784ms (lần xin lại #5) -> xin IDR
+20:21:49.057 W decoder: backlog 11 khung (cũ nhất 1095ms) -> bỏ 10 khung trước IDR gần nhất, giữ 1
+20:21:49.127 W tự phục hồi hình #1: 4112ms không có khung giải mã (decoder=c2.mtk.avc.decoder.lowlatency started=true cfg=2800x1752@60 framesSubmitted=45 in=0 out=0 dropped=41) -> xin IDR + flush decoder
+20:21:49.323 I decoder output format: mime=video/raw 1278x800 ...
+20:21:49.394 I tự phục hồi hình: đã có khung giải mã trở lại sau 1 lần thử
+20:22:08.225 I native state=13 msg=1 25933 43951 13668 2394 1
+20:22:13.300 I native state=13 msg=0 0 0 0 0 0
+20:22:33.281 I native state=11 msg=h264 2800x1752@60 32741kbps
+20:22:38.162 I native state=11 msg=h264 2800x1752@60 34787kbps
+20:22:40.677 I endSession
+--- Chủ máy quay lại USB ---
+20:22:41.627 I startUsbDisplay: accessory=true otpTựĐộng=true
+20:22:41.652 I attachLink: aoa, native=true, otp=tự động
+20:22:41.654 I AOA: openAccessory OK (fd=148)
+20:22:41.675 I nativeConnectLink -> handle=4
+20:22:45.180 W AOA: không nhận phản hồi (0 byte, lần kiểm tra #1) nhưng phát hiện ADB reverse -> chuyển sang ADB reverse
+20:22:45.183 I attachLink: adb, native=true, otp=tự động
+20:22:45.211 I nativeConnectLink -> handle=5
+20:22:47.230 W [adb] thread đọc kết thúc: đầu kia đã đóng
+20:22:47.232 W usb: mất kết nối (đổi vai trò sạc?) → chờ thiết bị… (đầu kia đã đóng)
+20:22:47.540 I usb: nối lại sau 308 ms -> mở liên kết adb
+20:22:47.578 I nativeConnectLink -> handle=6
+20:22:49.588 W [adb] thread đọc kết thúc: đầu kia đã đóng
+20:22:49.898 I usb: nối lại sau 307 ms -> mở liên kết adb
+20:22:49.937 I nativeConnectLink -> handle=7
+20:22:49.949 I native state=1 msg=
+20:22:49.956 I native state=10 msg=2800x1752@60
+20:22:49.957 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:22:49.998 I [adb] nhận datagram #4 16442B
+20:22:50.040 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=9250
+20:22:50.057 I native state=14 msg=1
+20:22:51.282 I native state=10 msg=2800x1752@120
+20:22:51.283 I native state=11 msg=h264 2800x1752@120 59919kbps
+20:22:51.386 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@120 tid=9268
+20:22:51.707 I display: BỎ ghim mode (rate=0,0 fps < 45.0 trong 1003ms) -> mode=1 60.0Hz refreshRate=60.0 pref=0
+20:22:52.718 I native state=10 msg=2800x1752@60
+20:22:52.719 I native state=11 msg=h264 2800x1752@60 40926kbps
+20:22:52.801 I decoder start=true name=c2.mtk.avc.decoder.lowlatency tier=mtk-0 hwPref=true direct=true 2800x1752@60 tid=9287
+20:22:53.033 I native state=14 msg=1
+20:22:53.548 W decoder: backlog 8 khung (cũ nhất 731ms) -> bỏ 2 khung trước IDR gần nhất, giữ 6
+20:22:54.479 W decoder: backlog 16 khung không có IDR -> bỏ hết, chờ IDR
+20:22:56.059 W decoder: backlog 16 khung không có IDR -> bỏ hết, chờ IDR
+... (lặp lại "backlog 16 khung không có IDR -> bỏ hết, chờ IDR" khoảng mỗi 1,6 s tới 20:23:45, chỉ một lần 20:23:23.890 có IDR) ...
+20:23:45.742 W decoder: backlog 16 khung không có IDR -> bỏ hết, chờ IDR
+20:23:46.202 I endSession

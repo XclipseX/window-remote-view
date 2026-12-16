@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/proto", "crates/crypto", "crates/transport", "crates/session", "server/signal-relay", "crates/usb-link", "crates/host-win", "crates/android-core", "apps/win-ui"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
